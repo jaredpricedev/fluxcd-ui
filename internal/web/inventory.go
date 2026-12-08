@@ -1,8 +1,8 @@
 package web
 
 import (
-	"github.com/mycroft/fluxcd-ui/internal/flux"
-	"github.com/mycroft/fluxcd-ui/internal/store"
+	"github.com/jaredpricedev/fluxcd-ui/internal/flux"
+	"github.com/jaredpricedev/fluxcd-ui/internal/store"
 )
 
 // collapseAbove is the inventory size above which groups start collapsed,
@@ -17,12 +17,13 @@ var healthOrder = []store.Health{
 
 // inventoryView is the managed objects section of a drawer.
 type inventoryView struct {
-	Path    string // the object's /objects/... path
-	Count   int
-	Groups  []inventoryGroup
-	Enabled bool // health checks are enabled
-	Checked bool // health was checked
-	Summary []healthCount
+	Path      string // the object's /objects/... path
+	ClusterQS string // optional ?cluster=... suffix
+	Count     int
+	Groups    []inventoryGroup
+	Enabled   bool // health checks are enabled
+	Checked   bool // health was checked
+	Summary   []healthCount
 }
 
 type inventoryGroup struct {
@@ -44,8 +45,8 @@ type healthCount struct {
 }
 
 // newInventoryView builds the section; health is nil until checked.
-func newInventoryView(path string, d flux.Detail, enabled bool, health map[string]store.ObjectHealth) inventoryView {
-	v := inventoryView{Path: path, Count: d.InventoryCount(), Enabled: enabled, Checked: health != nil}
+func newInventoryView(path, clusterQS string, d flux.Detail, enabled bool, health map[string]store.ObjectHealth) inventoryView {
+	v := inventoryView{Path: path, ClusterQS: clusterQS, Count: d.InventoryCount(), Enabled: enabled, Checked: health != nil}
 	counts := map[store.Health]int{}
 	for _, g := range d.Inventory {
 		ig := inventoryGroup{Kind: g.Kind, APIVersion: g.APIVersion}

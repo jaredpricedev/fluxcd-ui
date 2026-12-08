@@ -9,7 +9,7 @@ import (
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	"github.com/mycroft/fluxcd-ui/internal/flux"
+	"github.com/jaredpricedev/fluxcd-ui/internal/flux"
 )
 
 // ResolveDependencies fills in the state of the objects d depends on, and

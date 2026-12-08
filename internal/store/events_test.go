@@ -11,7 +11,7 @@ import (
 	toolscache "k8s.io/client-go/tools/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
-	"github.com/mycroft/fluxcd-ui/internal/flux"
+	"github.com/jaredpricedev/fluxcd-ui/internal/flux"
 )
 
 var t0 = time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC)

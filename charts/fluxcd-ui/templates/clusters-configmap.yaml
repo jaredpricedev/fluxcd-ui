@@ -1,0 +1,12 @@
+{{- if .Values.multiCluster.clusters -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "fluxcd-ui.fullname" . }}-clusters
+  labels:
+    {{- include "fluxcd-ui.labels" . | nindent 4 }}
+data:
+  clusters.yaml: |
+    clusters:
+      {{- toYaml .Values.multiCluster.clusters | nindent 6 }}
+{{- end }}

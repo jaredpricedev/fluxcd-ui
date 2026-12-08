@@ -17,6 +17,7 @@
     <table class="w-full text-left text-sm">
       <thead class="bg-slate-50 text-xs font-medium tracking-wide text-slate-500 uppercase dark:bg-slate-900/60 dark:text-slate-400">
         <tr>
+          {{- if .Actions}}<th scope="col" class="w-8 pl-4 py-2"><span class="sr-only">Select</span></th>{{end}}
           <th scope="col" class="px-4 py-2 font-medium">Name</th>
           {{- range .Kind.Columns}}
           <th scope="col" class="px-4 py-2 font-medium">{{.}}</th>
@@ -46,7 +47,7 @@
 
 {{define "rows" -}}
 <tbody id="rows-{{.Kind.ID}}" class="divide-y divide-slate-100 dark:divide-slate-800"
-       hx-get="/fragments/rows/{{.Kind.ID}}" hx-trigger="sse:{{.Kind.ID}}" hx-include="#filters" hx-swap="outerHTML" hx-disinherit="*">
+       hx-get="/fragments/rows/{{.Kind.ID}}{{.ClusterQS}}" hx-trigger="sse:{{.Kind.ID}}" hx-include="#filters" hx-swap="outerHTML" hx-disinherit="*">
   {{- if .Err}}
   <tr><td colspan="{{.Colspan}}" class="px-4 py-3 text-sm text-red-600 dark:text-red-400">Listing failed: {{.Err}}</td></tr>
   {{- else if not .State.Synced}}
@@ -55,9 +56,23 @@
   </td></tr>
   {{- else}}
   {{- range .Rows}}
-  <tr class="cursor-pointer align-top hover:bg-slate-50 focus:bg-indigo-50 focus:outline-none dark:hover:bg-slate-800/40 dark:focus:bg-indigo-500/10" tabindex="0"
-      hx-get="/objects/{{.Kind}}/{{.Namespace}}/{{.Name}}" hx-target="#drawer" hx-swap="innerHTML">
-    <td class="px-4 py-2 whitespace-nowrap"><span class="text-slate-400 dark:text-slate-500">{{.Namespace}}/</span><span class="font-medium">{{.Name}}</span></td>
+  <tr class="group cursor-pointer align-top hover:bg-slate-50 focus:bg-indigo-50 focus:outline-none dark:hover:bg-slate-800/40 dark:focus:bg-indigo-500/10" tabindex="0"
+      data-inspect="{{.Kind}}/{{.Namespace}}/{{.Name}}"
+      hx-get="/objects/{{.Kind}}/{{.Namespace}}/{{.Name}}{{$.ClusterQS}}" hx-target="#drawer" hx-swap="innerHTML">
+    {{- if $.Actions}}
+    <td class="w-8 pl-4 py-2" data-no-row-open>
+      <input type="checkbox" data-bulk-item value="{{.Kind}}/{{.Namespace}}/{{.Name}}" aria-label="Select {{.Namespace}}/{{.Name}}"
+             class="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 dark:border-slate-700 dark:bg-slate-800">
+    </td>
+    {{- end}}
+    <td class="px-4 py-2 whitespace-nowrap">
+      <div class="flex items-center gap-1.5">
+        <button type="button" data-star="{{.Kind}}/{{.Namespace}}/{{.Name}}" data-star-label="{{.Namespace}}/{{.Name}}" data-no-row-open
+                class="text-slate-300 opacity-0 transition-opacity hover:text-amber-400 group-hover:opacity-100 data-[starred=true]:text-amber-400 data-[starred=true]:opacity-100 dark:text-slate-600"
+                title="Pin to Watchlist" aria-label="Pin to Watchlist">★</button>
+        <span class="text-slate-400 dark:text-slate-500">{{.Namespace}}/</span><span class="font-medium">{{.Name}}</span>
+      </div>
+    </td>
     {{- range .Cells}}
     {{- if and .Source .Source.Checked}}
     <td class="max-w-xs px-4 py-2 text-slate-600 dark:text-slate-300" title="{{.Source.Summary}}">

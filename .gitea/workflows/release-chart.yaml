@@ -8,7 +8,7 @@ on:
 env:
   CHART: charts/fluxcd-ui
   REGISTRY: registry.mkz.me
-  REPOSITORY: oci://registry.mkz.me/mycroft/charts
+  REPOSITORY: oci://ghcr.io/jaredpricedev/charts
 
 jobs:
   publish:

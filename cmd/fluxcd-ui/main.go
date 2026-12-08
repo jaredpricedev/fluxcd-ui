@@ -1,5 +1,6 @@
-// Command fluxcd-ui serves a web UI listing Flux objects and their
-// reconciliation state.
+// Command fluxcd-ui serves a multi-cluster web UI for Flux CD with Keycloak
+// OIDC authentication, 1-click root-cause diagnostics, interactive topology,
+// and OCI + SemVer promotions.
 package main
 
 import (
@@ -11,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -20,31 +22,96 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/config"
 	ctrllog "sigs.k8s.io/controller-runtime/pkg/log"
 
-	"github.com/mycroft/fluxcd-ui/internal/authz"
-	"github.com/mycroft/fluxcd-ui/internal/store"
-	"github.com/mycroft/fluxcd-ui/internal/web"
+	"github.com/jaredpricedev/fluxcd-ui/internal/audit"
+	"github.com/jaredpricedev/fluxcd-ui/internal/authz"
+	"github.com/jaredpricedev/fluxcd-ui/internal/cluster"
+	"github.com/jaredpricedev/fluxcd-ui/internal/demo"
+	"github.com/jaredpricedev/fluxcd-ui/internal/oidc"
+	"github.com/jaredpricedev/fluxcd-ui/internal/promote"
+	"github.com/jaredpricedev/fluxcd-ui/internal/store"
+	"github.com/jaredpricedev/fluxcd-ui/internal/web"
 )
 
 var version = "dev"
 
+type appConfig struct {
+	addr            string
+	fluxNamespace   string
+	clusterName     string
+	clusterTier     string
+	clustersConfig  string
+	contexts        string
+	secretNS        string
+	secretSelector  string
+	demoMode        bool
+	authorization   string
+	subjectPrefix   string
+	adminGroups     string
+	operatorGroups  string
+	viewerGroups    string
+	operatorCanProd bool
+	oidcCfg         oidc.Config
+	ociCfg          promote.OCIConfig
+	gitCfg          promote.GitConfig
+	webOpts         web.Options
+}
+
 func main() {
-	addr := flag.String("addr", ":8080", "HTTP listen address")
+	var cfg appConfig
+	flag.StringVar(&cfg.addr, "addr", ":8080", "HTTP listen address")
 	logLevel := flag.String("log-level", "info", "log level: debug, info, warn or error")
 	logFormat := flag.String("log-format", "text", "log format: text or json")
-	enableActions := flag.Bool("enable-actions", false, "allow suspending, resuming and reconciling objects (requires patch RBAC)")
-	signOutURL := flag.String("sign-out-url", "", "sign-out endpoint of the authenticating proxy, linked next to the user's name, e.g. /outpost.goauthentik.io/sign_out (authentik) or /oauth2/sign_out (oauth2-proxy)")
-	userHeader := flag.String("user-header", "", "request header carrying the user name set by an authenticating proxy, e.g. X-authentik-username; when set, actions require it")
-	groupsHeader := flag.String("groups-header", "", "request header carrying the user's groups set by the proxy, e.g. X-authentik-groups")
-	groupsSeparator := flag.String("groups-separator", ",", `separator of the groups header ("|" for authentik)`)
-	authorization := flag.String("authorization", "none", `who may act: "none" (every user) or "rbac" (Kubernetes RBAC, via SubjectAccessReviews)`)
-	subjectPrefix := flag.String("subject-prefix", "fluxcd-ui:", "prefix added to user and group names before checking RBAC")
-	fluxNamespace := flag.String("flux-namespace", "flux-system", "namespace of the Flux controllers, whose logs the drawer shows")
-	controllerLogs := flag.Bool("controller-logs", true, "offer the Flux controllers' logs about an object in its drawer (requires reading pods and pods/log in --flux-namespace)")
-	artifactBrowser := flag.Bool("artifact-browser", true, "offer to browse the files of a source's artifact (anyone who can reach the UI can then read them)")
-	diffEnabled := flag.Bool("diff", true, "offer to diff a Kustomization's source with the cluster (requires reaching source-controller's artifacts, and read access to the managed objects)")
-	yamlView := flag.Bool("yaml-view", true, "offer each object as YAML in its drawer (anyone who can reach the UI can then read the Flux objects, including a HelmRelease's inline values)")
-	releaseContent := flag.Bool("helm-release-content", false, "offer the values and manifest of a HelmRelease's current Helm release to users allowed to inspect it (requires reading Secrets wherever releases are stored; values may hold credentials)")
-	managedStatus := flag.Bool("managed-objects-status", true, "show the health of the objects a Kustomization or HelmRelease manages (requires read access to them, e.g. the built-in view ClusterRole)")
+	flag.BoolVar(&cfg.webOpts.Actions, "enable-actions", false, "allow suspending, resuming, reconciling, promoting, and freezing objects")
+	flag.StringVar(&cfg.webOpts.SignOutURL, "sign-out-url", "", "sign-out endpoint of an authenticating proxy")
+	flag.StringVar(&cfg.webOpts.UserHeader, "user-header", "", "request header carrying the user name set by an authenticating proxy")
+	flag.StringVar(&cfg.webOpts.GroupsHeader, "groups-header", "", "request header carrying the user's groups set by the proxy")
+	flag.StringVar(&cfg.webOpts.GroupsSeparator, "groups-separator", ",", `separator of the groups header ("|" for authentik)`)
+	flag.StringVar(&cfg.authorization, "authorization", "none", `who may act: "none", "groups" (Keycloak/OIDC group roles), or "rbac" (Kubernetes RBAC)`)
+	flag.StringVar(&cfg.subjectPrefix, "subject-prefix", "fluxcd-ui:", "prefix added to user and group names before checking K8s RBAC")
+	flag.StringVar(&cfg.adminGroups, "admin-groups", "", "comma-separated Keycloak/OIDC groups with full admin rights (including prod promotions & freezes)")
+	flag.StringVar(&cfg.operatorGroups, "operator-groups", "", "comma-separated Keycloak/OIDC groups with operator rights (reconcile, suspend, inspect, non-prod promote)")
+	flag.StringVar(&cfg.viewerGroups, "viewer-groups", "", "comma-separated Keycloak/OIDC groups with read-only access")
+	flag.BoolVar(&cfg.operatorCanProd, "operator-can-promote-prod", false, "allow operator-groups to promote and freeze production clusters")
+
+	// Native Keycloak / OIDC flags.
+	flag.StringVar(&cfg.oidcCfg.IssuerURL, "oidc-issuer-url", "", "OIDC issuer URL (e.g. https://keycloak.example.com/realms/platform)")
+	flag.StringVar(&cfg.oidcCfg.ClientID, "oidc-client-id", "", "OIDC client ID")
+	flag.StringVar(&cfg.oidcCfg.ClientSecret, "oidc-client-secret", os.Getenv("OIDC_CLIENT_SECRET"), "OIDC client secret (or OIDC_CLIENT_SECRET env)")
+	flag.StringVar(&cfg.oidcCfg.ClientSecretFile, "oidc-client-secret-file", "", "path to file containing OIDC client secret")
+	flag.StringVar(&cfg.oidcCfg.PublicURL, "oidc-public-url", "", "external base URL of fluxcd-ui for OIDC callbacks (e.g. https://flux.example.com)")
+	oidcScopes := flag.String("oidc-scopes", "openid,profile,email", "comma-separated OIDC scopes")
+	flag.StringVar(&cfg.oidcCfg.UsernameClaim, "oidc-username-claim", "preferred_username", "OIDC claim for username")
+	flag.StringVar(&cfg.oidcCfg.GroupsClaim, "oidc-groups-claim", "groups", "OIDC claim for groups (Keycloak realm/client roles are also read)")
+	oidcAllowed := flag.String("oidc-allowed-groups", "", "comma-separated Keycloak/OIDC groups allowed to access the UI (e.g. k8s-engineers,k8s-admins)")
+	flag.StringVar(&cfg.oidcCfg.SessionSecret, "oidc-session-secret", os.Getenv("OIDC_SESSION_SECRET"), "secret used to encrypt OIDC session cookies (or OIDC_SESSION_SECRET env)")
+	flag.BoolVar(&cfg.oidcCfg.InsecureSkipVerify, "oidc-insecure-skip-verify", false, "skip TLS verification when contacting the OIDC provider")
+
+	// Multi-cluster flags.
+	flag.StringVar(&cfg.fluxNamespace, "flux-namespace", "flux-system", "namespace of the Flux controllers")
+	flag.StringVar(&cfg.clusterName, "cluster-name", "default", "display name of the cluster in single-cluster mode")
+	flag.StringVar(&cfg.clusterTier, "cluster-tier", "dev", "environment tier in single-cluster mode: dev, staging, or prod")
+	flag.StringVar(&cfg.clustersConfig, "clusters-config", "", "path to multi-cluster YAML config file")
+	flag.StringVar(&cfg.contexts, "kubeconfig-contexts", "", `multi-cluster shorthand: "name:context[:tier],..."`)
+	flag.StringVar(&cfg.secretNS, "cluster-secret-namespace", "", "namespace to discover remote cluster kubeconfig Secrets from")
+	flag.StringVar(&cfg.secretSelector, "cluster-secret-selector", "fluxcd-ui.jaredpricedev.io/cluster=true", "label selector for remote cluster kubeconfig Secrets")
+	flag.BoolVar(&cfg.demoMode, "demo", false, "run with a realistic 3-cluster (dev/staging/prod) in-memory demo fleet")
+
+	// Promotion flags (OCI Registry v2 & GitOps PR).
+	flag.StringVar(&cfg.ociCfg.Username, "oci-username", os.Getenv("OCI_USERNAME"), "OCI registry username for direct tag promotion")
+	flag.StringVar(&cfg.ociCfg.Password, "oci-password", os.Getenv("OCI_PASSWORD"), "OCI registry password/token for direct tag promotion")
+	flag.BoolVar(&cfg.ociCfg.Insecure, "oci-insecure", false, "use plain HTTP for OCI registry promotions")
+	flag.StringVar(&cfg.gitCfg.Provider, "git-provider", "", "Git provider for promotion PRs: github, gitlab, or gitea")
+	flag.StringVar(&cfg.gitCfg.BaseURL, "git-base-url", "", "Git API base URL (optional for github/gitlab; required for gitea)")
+	flag.StringVar(&cfg.gitCfg.Token, "git-token", os.Getenv("GIT_TOKEN"), "Git API token for opening promotion PRs")
+	flag.StringVar(&cfg.gitCfg.TokenFile, "git-token-file", "", "path to file containing Git API token")
+
+	// Feature toggles.
+	flag.BoolVar(&cfg.webOpts.Logs, "controller-logs", true, "offer the Flux controllers' logs about an object in its drawer")
+	flag.BoolVar(&cfg.webOpts.ArtifactBrowser, "artifact-browser", true, "offer to browse the files of a source's artifact")
+	flag.BoolVar(&cfg.webOpts.Diff, "diff", true, "offer to diff a Kustomization's source with the cluster")
+	flag.BoolVar(&cfg.webOpts.YAMLView, "yaml-view", true, "offer each object as YAML in its drawer")
+	flag.BoolVar(&cfg.webOpts.ReleaseContent, "helm-release-content", false, "offer the values and manifest of a HelmRelease's current Helm release")
+	flag.BoolVar(&cfg.webOpts.ManagedStatus, "managed-objects-status", true, "show the health of the objects a Kustomization or HelmRelease manages")
 	showVersion := flag.Bool("version", false, "print the version and exit")
 	flag.Parse() // also parses --kubeconfig, registered by controller-runtime
 
@@ -53,96 +120,210 @@ func main() {
 		return
 	}
 
+	cfg.oidcCfg.Scopes = splitCSV(*oidcScopes)
+	cfg.oidcCfg.AllowedGroups = splitCSV(*oidcAllowed)
+	cfg.webOpts.Version = version
+
 	log, err := newLogger(*logLevel, *logFormat)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(2)
 	}
-	opts := web.Options{
-		Version:         version,
-		Actions:         *enableActions,
-		UserHeader:      *userHeader,
-		SignOutURL:      *signOutURL,
-		GroupsHeader:    *groupsHeader,
-		GroupsSeparator: *groupsSeparator,
-		Logs:            *controllerLogs,
-		ManagedStatus:   *managedStatus,
-		Diff:            *diffEnabled,
-		ArtifactBrowser: *artifactBrowser,
-		ReleaseContent:  *releaseContent,
-		YAMLView:        *yamlView,
-	}
-	if err := checkAuthorization(*authorization, *userHeader, *subjectPrefix); err != nil {
+	if err := checkAuthorization(cfg.authorization, cfg.webOpts.UserHeader, cfg.oidcCfg.IssuerURL, cfg.subjectPrefix); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(2)
 	}
-	if err := run(*addr, opts, *authorization, *subjectPrefix, *fluxNamespace, log); err != nil {
+	if err := run(cfg, log); err != nil {
 		log.Error("fatal", "err", err)
 		os.Exit(1)
 	}
 }
 
-func checkAuthorization(mode, userHeader, prefix string) error {
+func checkAuthorization(mode, userHeader, oidcIssuer, prefix string) error {
 	switch mode {
 	case "none":
 		return nil
+	case "groups":
+		if userHeader == "" && oidcIssuer == "" {
+			return errors.New("--authorization=groups requires --oidc-issuer-url or --user-header")
+		}
+		return nil
 	case "rbac":
-		if userHeader == "" {
-			return errors.New("--authorization=rbac requires --user-header")
+		if userHeader == "" && oidcIssuer == "" {
+			return errors.New("--authorization=rbac requires --oidc-issuer-url or --user-header")
 		}
 		if err := authz.ValidatePrefix(prefix); err != nil {
 			return fmt.Errorf("--subject-prefix: %w", err)
 		}
 		return nil
 	default:
-		return fmt.Errorf("invalid --authorization %q: want none or rbac", mode)
+		return fmt.Errorf("invalid --authorization %q: want none, groups or rbac", mode)
 	}
 }
 
-func run(addr string, opts web.Options, authorization, subjectPrefix, fluxNamespace string, log *slog.Logger) error {
+func run(cfg appConfig, log *slog.Logger) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	cfg, err := config.GetConfig()
-	if err != nil {
-		return fmt.Errorf("loading kubeconfig: %w", err)
-	}
-	cfg.UserAgent = "fluxcd-ui/" + version
-
 	broker := store.NewBroker(300 * time.Millisecond)
-	st, err := store.NewForCluster(cfg, broker, fluxNamespace, log)
+	auditLog := audit.New(500, func() { broker.Notify("audit") })
+	cfg.webOpts.Audit = auditLog
+
+	if cfg.ociCfg.Username != "" || cfg.ociCfg.Password != "" {
+		cfg.webOpts.OCIPromoter = promote.NewOCIPromoter(cfg.ociCfg)
+	}
+	gitPromoter, err := promote.NewGitPRPromoter(cfg.gitCfg)
 	if err != nil {
 		return err
 	}
-	if authorization == "rbac" {
-		c, err := client.New(cfg, client.Options{}) // client-go's scheme has SubjectAccessReview
+	cfg.webOpts.GitPromoter = gitPromoter
+
+	var (
+		mgr     *cluster.Manager
+		primary *store.Store
+	)
+
+	if cfg.demoMode {
+		log.Info("starting in multi-cluster demo mode (dev, staging, prod)")
+		mgr, err = demo.BuildManager(broker, auditLog, log)
+		if err != nil {
+			return err
+		}
+		cl, _ := mgr.Get(mgr.DefaultName())
+		primary = cl.Store
+		cfg.webOpts.Clusters = mgr
+		cfg.webOpts.ReleaseContent = true
+		if cfg.webOpts.OCIPromoter == nil {
+			cfg.webOpts.OCIPromoter = promote.NewOCIPromoter(promote.OCIConfig{})
+		}
+	} else {
+		mgr = cluster.NewManager(broker, log)
+		var clusterCfgs []cluster.ClusterConfig
+		switch {
+		case cfg.clustersConfig != "":
+			clusterCfgs, err = cluster.LoadConfigFile(cfg.clustersConfig)
+			if err != nil {
+				return err
+			}
+		case cfg.contexts != "":
+			clusterCfgs = cluster.ParseContextsFlag(cfg.contexts, "", cfg.fluxNamespace)
+		}
+
+		if len(clusterCfgs) > 0 {
+			for _, cc := range clusterCfgs {
+				if cc.FluxNamespace == "" {
+					cc.FluxNamespace = cfg.fluxNamespace
+				}
+				if err := mgr.Connect(cc, "fluxcd-ui/"+version); err != nil {
+					log.Warn("failed to connect cluster", "cluster", cc.Name, "err", err)
+				}
+			}
+			cfg.webOpts.Clusters = mgr
+		} else {
+			restCfg, err := config.GetConfig()
+			if err != nil {
+				return fmt.Errorf("loading kubeconfig: %w", err)
+			}
+			restCfg.UserAgent = "fluxcd-ui/" + version
+			st, err := store.NewForCluster(restCfg, broker, cfg.fluxNamespace, log)
+			if err != nil {
+				return err
+			}
+			primary = st
+			mgr.Add(cluster.ClusterConfig{
+				Name:          cfg.clusterName,
+				DisplayName:   cfg.clusterName,
+				Tier:          cfg.clusterTier,
+				FluxNamespace: cfg.fluxNamespace,
+			}, st, nil)
+
+			if cfg.secretNS != "" {
+				sCfgs, sRests, err := cluster.DiscoverFromSecrets(ctx, restCfg, cfg.secretNS, cfg.secretSelector, cfg.fluxNamespace)
+				if err != nil {
+					log.Warn("cluster secret discovery failed", "err", err)
+				} else {
+					for i, sc := range sCfgs {
+						sRests[i].UserAgent = "fluxcd-ui/" + version
+						rst, err := store.NewForCluster(sRests[i], broker, sc.FluxNamespace, log.With("cluster", sc.Name))
+						mgr.Add(sc, rst, err)
+					}
+					if len(sCfgs) > 0 {
+						cfg.webOpts.Clusters = mgr
+					}
+				}
+			}
+		}
+
+		if primary == nil {
+			if cl, ok := mgr.Get(mgr.DefaultName()); ok {
+				primary = cl.Store
+			}
+		}
+		if primary == nil {
+			return errors.New("no Kubernetes cluster could be connected")
+		}
+	}
+
+	switch cfg.authorization {
+	case "groups":
+		gr := authz.NewGroupRoles(authz.GroupRoleConfig{
+			AdminGroups:     splitCSV(cfg.adminGroups),
+			OperatorGroups:  splitCSV(cfg.operatorGroups),
+			ViewerGroups:    splitCSV(cfg.viewerGroups),
+			OperatorCanProd: cfg.operatorCanProd,
+		})
+		cfg.webOpts.Authorizer = gr
+		cfg.webOpts.GroupRoles = gr
+	case "rbac":
+		restCfg, err := config.GetConfig()
+		if err != nil {
+			return fmt.Errorf("loading kubeconfig for rbac: %w", err)
+		}
+		c, err := client.New(restCfg, client.Options{})
 		if err != nil {
 			return fmt.Errorf("creating client: %w", err)
 		}
-		if opts.Authorizer, err = authz.NewRBAC(c, subjectPrefix, 30*time.Second); err != nil {
+		if cfg.webOpts.Authorizer, err = authz.NewRBAC(c, cfg.subjectPrefix, 30*time.Second); err != nil {
 			return err
 		}
 	}
-	srv, err := web.New(st, broker, opts, log)
+
+	var handler http.Handler
+	var oidcProv *oidc.Provider
+	if cfg.oidcCfg.IssuerURL != "" {
+		oidcProv, err = oidc.New(ctx, cfg.oidcCfg, log)
+		if err != nil {
+			return fmt.Errorf("initializing OIDC: %w", err)
+		}
+		cfg.webOpts.OIDCEnabled = true
+	}
+
+	srv, err := web.New(primary, broker, cfg.webOpts, log)
 	if err != nil {
 		return err
 	}
+	handler = srv
+	if oidcProv != nil {
+		handler = oidcProv.Middleware(srv)
+	}
 
 	errs := make(chan error, 2)
-	go func() {
-		if err := st.Start(ctx); err != nil {
-			errs <- fmt.Errorf("running cache: %w", err)
-		}
-	}()
+	if !cfg.demoMode {
+		go func() {
+			if err := mgr.Start(ctx); err != nil {
+				errs <- fmt.Errorf("running cluster caches: %w", err)
+			}
+		}()
+	}
 
 	httpSrv := &http.Server{
-		Addr:              addr,
-		Handler:           srv,
+		Addr:              cfg.addr,
+		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
-		// No WriteTimeout: /events keeps connections open.
 	}
 	go func() {
-		log.Info("listening", "addr", addr, "version", version, "actions", opts.Actions, "authorization", authorization, "userHeader", opts.UserHeader, "groupsHeader", opts.GroupsHeader)
+		log.Info("listening", "addr", cfg.addr, "version", version, "demo", cfg.demoMode,
+			"actions", cfg.webOpts.Actions, "authorization", cfg.authorization, "oidc", cfg.webOpts.OIDCEnabled)
 		if err := httpSrv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
 			errs <- err
 		}
@@ -155,12 +336,22 @@ func run(addr string, opts web.Options, authorization, subjectPrefix, fluxNamesp
 		return err
 	}
 
-	broker.Close() // ends SSE streams so Shutdown does not wait on them
+	broker.Close()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	err = httpSrv.Shutdown(shutdownCtx)
-	st.Close()
+	mgr.Close()
 	return err
+}
+
+func splitCSV(s string) []string {
+	var out []string
+	for part := range strings.SplitSeq(s, ",") {
+		if part = strings.TrimSpace(part); part != "" {
+			out = append(out, part)
+		}
+	}
+	return out
 }
 
 func newLogger(level, format string) (*slog.Logger, error) {
@@ -180,7 +371,6 @@ func newLogger(level, format string) (*slog.Logger, error) {
 		return nil, fmt.Errorf("invalid --log-format %q", format)
 	}
 
-	// Route controller-runtime and client-go logs through slog too.
 	ctrllog.SetLogger(logr.FromSlogHandler(h))
 	klog.SetLogger(logr.FromSlogHandler(h))
 	return slog.New(h), nil

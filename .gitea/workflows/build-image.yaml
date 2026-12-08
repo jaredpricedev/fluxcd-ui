@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
 
 env:
-  IMAGE: registry.mkz.me/mycroft/fluxcd-ui
+  IMAGE: ghcr.io/jaredpricedev/fluxcd-ui
 
 jobs:
   build:

@@ -104,10 +104,18 @@ func (d Detail) Reconcilable() bool {
 
 // Kind describes a Flux resource type handled by the UI.
 type Kind struct {
-	ID      string // API resource name, also used as URL segment and SSE event name
-	Title   string // plural display name
-	GVK     schema.GroupVersionKind
-	Columns []string // headers of Row.Cells
+	ID       string   // API resource name, also used as URL segment and SSE event name
+	Title    string   // plural display name
+	Category Category // delivery, sources, automation, notifications, operator
+	// Optional marks ecosystem CRDs (Image Automation, Notifications, Flux Operator)
+	// that are hidden from the overview when not installed.
+	Optional bool
+	// Unstructured indicates the kind is watched and stored as *unstructured.Unstructured.
+	Unstructured bool
+	GVK          schema.GroupVersionKind
+	// FallbackVersions lists alternate API versions tried during cluster discovery.
+	FallbackVersions []string
+	Columns          []string // headers of Row.Cells
 	// Controller is the Flux controller reconciling this kind, as named by
 	// its Deployment and its pods' "app" label.
 	Controller string
@@ -120,21 +128,34 @@ type Kind struct {
 	describe  func(client.Object) Detail
 }
 
-// Kinds lists the supported kinds in display order.
-var Kinds = []Kind{
+// Kinds lists the supported kinds in display order (Delivery first for
+// triage-first visibility, then Sources, then Flux ecosystem CRDs).
+var Kinds = append([]Kind{
 	{
-		ID:         "gitrepositories",
-		Controller: "source-controller",
-		UsedBy:     []string{"kustomizations"},
-		Title:      "GitRepositories",
-		GVK:        sourcev1.GroupVersion.WithKind(sourcev1.GitRepositoryKind),
-		Columns:    []string{"URL", "Ref"},
-		newObject:  func() client.Object { return &sourcev1.GitRepository{} },
-		newList:    func() client.ObjectList { return &sourcev1.GitRepositoryList{} },
-		describe:   describeAs(describeGitRepository),
+		ID:         "kustomizations",
+		Category:   CategoryDelivery,
+		Controller: "kustomize-controller",
+		Title:      "Kustomizations",
+		GVK:        kustomizev1.GroupVersion.WithKind(kustomizev1.KustomizationKind),
+		Columns:    []string{"Source", "Path"},
+		newObject:  func() client.Object { return &kustomizev1.Kustomization{} },
+		newList:    func() client.ObjectList { return &kustomizev1.KustomizationList{} },
+		describe:   describeAs(describeKustomization),
+	},
+	{
+		ID:         "helmreleases",
+		Category:   CategoryDelivery,
+		Controller: "helm-controller",
+		Title:      "HelmReleases",
+		GVK:        helmv2.GroupVersion.WithKind(helmv2.HelmReleaseKind),
+		Columns:    []string{"Chart", "Source", "App version"},
+		newObject:  func() client.Object { return &helmv2.HelmRelease{} },
+		newList:    func() client.ObjectList { return &helmv2.HelmReleaseList{} },
+		describe:   describeAs(describeHelmRelease),
 	},
 	{
 		ID:         "ocirepositories",
+		Category:   CategorySources,
 		Controller: "source-controller",
 		UsedBy:     []string{"kustomizations", "helmreleases"},
 		Title:      "OCIRepositories",
@@ -145,18 +166,20 @@ var Kinds = []Kind{
 		describe:   describeAs(describeOCIRepository),
 	},
 	{
-		ID:         "buckets",
+		ID:         "gitrepositories",
+		Category:   CategorySources,
 		Controller: "source-controller",
 		UsedBy:     []string{"kustomizations"},
-		Title:      "Buckets",
-		GVK:        sourcev1.GroupVersion.WithKind(sourcev1.BucketKind),
-		Columns:    []string{"Endpoint", "Bucket", "Provider"},
-		newObject:  func() client.Object { return &sourcev1.Bucket{} },
-		newList:    func() client.ObjectList { return &sourcev1.BucketList{} },
-		describe:   describeAs(describeBucket),
+		Title:      "GitRepositories",
+		GVK:        sourcev1.GroupVersion.WithKind(sourcev1.GitRepositoryKind),
+		Columns:    []string{"URL", "Ref"},
+		newObject:  func() client.Object { return &sourcev1.GitRepository{} },
+		newList:    func() client.ObjectList { return &sourcev1.GitRepositoryList{} },
+		describe:   describeAs(describeGitRepository),
 	},
 	{
 		ID:         "helmrepositories",
+		Category:   CategorySources,
 		Controller: "source-controller",
 		Title:      "HelmRepositories",
 		GVK:        sourcev1.GroupVersion.WithKind(sourcev1.HelmRepositoryKind),
@@ -167,6 +190,7 @@ var Kinds = []Kind{
 	},
 	{
 		ID:         "helmcharts",
+		Category:   CategorySources,
 		Controller: "source-controller",
 		UsedBy:     []string{"helmreleases"},
 		Title:      "HelmCharts",
@@ -177,26 +201,18 @@ var Kinds = []Kind{
 		describe:   describeAs(describeHelmChart),
 	},
 	{
-		ID:         "helmreleases",
-		Controller: "helm-controller",
-		Title:      "HelmReleases",
-		GVK:        helmv2.GroupVersion.WithKind(helmv2.HelmReleaseKind),
-		Columns:    []string{"Chart", "Source", "App version"},
-		newObject:  func() client.Object { return &helmv2.HelmRelease{} },
-		newList:    func() client.ObjectList { return &helmv2.HelmReleaseList{} },
-		describe:   describeAs(describeHelmRelease),
+		ID:         "buckets",
+		Category:   CategorySources,
+		Controller: "source-controller",
+		UsedBy:     []string{"kustomizations"},
+		Title:      "Buckets",
+		GVK:        sourcev1.GroupVersion.WithKind(sourcev1.BucketKind),
+		Columns:    []string{"Endpoint", "Bucket", "Provider"},
+		newObject:  func() client.Object { return &sourcev1.Bucket{} },
+		newList:    func() client.ObjectList { return &sourcev1.BucketList{} },
+		describe:   describeAs(describeBucket),
 	},
-	{
-		ID:         "kustomizations",
-		Controller: "kustomize-controller",
-		Title:      "Kustomizations",
-		GVK:        kustomizev1.GroupVersion.WithKind(kustomizev1.KustomizationKind),
-		Columns:    []string{"Source", "Path"},
-		newObject:  func() client.Object { return &kustomizev1.Kustomization{} },
-		newList:    func() client.ObjectList { return &kustomizev1.KustomizationList{} },
-		describe:   describeAs(describeKustomization),
-	},
-}
+}, extraKinds...)
 
 // KindByID returns the kind with the given ID.
 func KindByID(id string) (Kind, bool) {
@@ -228,6 +244,24 @@ func (k Kind) NewObject() client.Object { return k.newObject() }
 
 // NewList returns an empty list of this kind.
 func (k Kind) NewList() client.ObjectList { return k.newList() }
+
+// NewObjectFor returns an empty object using gvk when this kind is unstructured.
+func (k Kind) NewObjectFor(gvk schema.GroupVersionKind) client.Object {
+	obj := k.newObject()
+	if k.Unstructured && gvk.Version != "" {
+		obj.GetObjectKind().SetGroupVersionKind(gvk)
+	}
+	return obj
+}
+
+// NewListFor returns an empty list using gvk when this kind is unstructured.
+func (k Kind) NewListFor(gvk schema.GroupVersionKind) client.ObjectList {
+	list := k.newList()
+	if k.Unstructured && gvk.Version != "" {
+		list.GetObjectKind().SetGroupVersionKind(gvk.GroupVersion().WithKind(gvk.Kind + "List"))
+	}
+	return list
+}
 
 // Describe maps an object of this kind to its detail view model.
 func (k Kind) Describe(obj client.Object) Detail {

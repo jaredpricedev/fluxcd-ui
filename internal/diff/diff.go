@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -25,8 +26,8 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	"github.com/mycroft/fluxcd-ui/internal/artifact"
-	"github.com/mycroft/fluxcd-ui/internal/flux"
+	"github.com/jaredpricedev/fluxcd-ui/internal/artifact"
+	"github.com/jaredpricedev/fluxcd-ui/internal/flux"
 )
 
 // Action is what applying the source would do to an object.
@@ -117,6 +118,9 @@ func (d *Differ) Kustomization(ctx context.Context, namespace, name string) (*Re
 	tmp, err := os.MkdirTemp(d.tempDir, "fluxcd-ui-diff-")
 	if err != nil {
 		return nil, err
+	}
+	if resolved, err := filepath.EvalSymlinks(tmp); err == nil {
+		tmp = resolved
 	}
 	defer os.RemoveAll(tmp)
 

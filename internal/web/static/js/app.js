@@ -1,15 +1,22 @@
-// Small client-side behaviors; everything else is driven by htmx attributes.
+// Small, zero-dependency client-side behaviors; everything else is driven by htmx.
 (() => {
-  const closeDrawer = () => document.getElementById('drawer').replaceChildren();
+  const clusterParam = () => {
+    const c = document.body.dataset.cluster || '';
+    return c ? `?cluster=${encodeURIComponent(c)}` : '';
+  };
 
-  document.addEventListener('click', (e) => {
-    if (e.target.closest('[data-close-drawer]')) closeDrawer();
-    if (e.target.closest('[data-theme-toggle]')) toggleTheme();
-    e.target.closest('[data-toast]')?.remove();
-  });
+  const closeDrawer = () => {
+    document.getElementById('drawer')?.replaceChildren();
+    const u = new URL(location.href);
+    if (u.searchParams.has('inspect')) {
+      u.searchParams.delete('inspect');
+      history.replaceState(null, '', u.pathname + u.search);
+    }
+  };
 
-  // The theme follows the OS until toggled; the choice is kept in a cookie so
-  // the server renders it (<html data-theme>) on the next page load.
+  const closeModal = () => document.getElementById('modal')?.replaceChildren();
+
+  // --- Theme toggle (cookie-backed so server renders without flash) ---
   const toggleTheme = () => {
     const root = document.documentElement;
     const current = root.dataset.theme || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
@@ -19,27 +26,282 @@
     document.cookie = `theme=${next}; Path=/; Max-Age=31536000; SameSite=Lax${secure}`;
   };
 
+  // --- Watchlist / Favorites (localStorage) ---
+  const watchKey = () => `fluxcd-ui:watchlist:${document.body.dataset.cluster || 'default'}`;
+  const getWatchlist = () => {
+    try { return JSON.parse(localStorage.getItem(watchKey()) || '[]'); } catch { return []; }
+  };
+  const saveWatchlist = (items) => {
+    try { localStorage.setItem(watchKey(), JSON.stringify(items)); } catch {}
+  };
+  const renderWatchlist = () => {
+    const items = getWatchlist();
+    const bar = document.getElementById('watchlist-bar');
+    const container = document.getElementById('watchlist-items');
+    document.querySelectorAll('[data-star]').forEach((btn) => {
+      const id = btn.dataset.star;
+      btn.dataset.starred = items.some((x) => x.id === id) ? 'true' : 'false';
+    });
+    if (!bar || !container) return;
+    if (items.length === 0) {
+      bar.classList.add('hidden');
+      bar.classList.remove('flex');
+      return;
+    }
+    bar.classList.remove('hidden');
+    bar.classList.add('flex');
+    container.replaceChildren();
+    items.forEach((it) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'inline-flex items-center gap-1.5 rounded-full border border-indigo-200 bg-white px-2.5 py-0.5 font-mono text-xs text-indigo-700 hover:bg-indigo-50 dark:border-indigo-500/30 dark:bg-slate-900 dark:text-indigo-300';
+      btn.textContent = `★ ${it.label}`;
+      btn.addEventListener('click', () => {
+        htmx.ajax('GET', `/objects/${it.id}${clusterParam()}`, { target: '#drawer', swap: 'innerHTML' });
+      });
+      container.appendChild(btn);
+    });
+  };
+  const toggleStar = (id, label) => {
+    const items = getWatchlist();
+    const idx = items.findIndex((x) => x.id === id);
+    if (idx >= 0) items.splice(idx, 1);
+    else items.push({ id, label });
+    saveWatchlist(items);
+    renderWatchlist();
+  };
+
+  // --- Bulk Selection Bar ---
+  const syncBulkBar = () => {
+    const bar = document.getElementById('bulk-bar');
+    const count = document.getElementById('bulk-count');
+    if (!bar || !count) return;
+    const checked = document.querySelectorAll('[data-bulk-item]:checked');
+    count.textContent = String(checked.length);
+    if (checked.length > 0) {
+      bar.classList.remove('hidden');
+      bar.classList.add('flex');
+    } else {
+      bar.classList.add('hidden');
+      bar.classList.remove('flex');
+    }
+  };
+  const runBulkAction = (action) => {
+    const values = Array.from(document.querySelectorAll('[data-bulk-item]:checked')).map((el) => el.value);
+    if (!values.length) return;
+    const body = new URLSearchParams();
+    values.forEach((v) => body.append('item', v));
+    fetch(`/objects/bulk/${action}${clusterParam()}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: body.toString(),
+    }).then((r) => r.text()).then((html) => {
+      const tmp = document.createElement('div');
+      tmp.innerHTML = html;
+      const toast = tmp.querySelector('[data-toast]');
+      if (toast) {
+        document.getElementById('toasts')?.appendChild(toast);
+        setTimeout(() => toast.remove(), 6000);
+      }
+      document.querySelectorAll('[data-bulk-item]:checked').forEach((el) => { el.checked = false; });
+      syncBulkBar();
+    });
+  };
+
+  // --- Cmd+K Command Palette ---
+  const cmdk = () => document.getElementById('cmdk');
+  const cmdkInput = () => document.getElementById('cmdk-input');
+  const cmdkResults = () => document.getElementById('cmdk-results');
+  let cmdkTimer = null;
+
+  const openCmdk = () => {
+    const el = cmdk();
+    if (!el) return;
+    el.classList.remove('hidden');
+    el.classList.add('flex');
+    const inp = cmdkInput();
+    inp.value = '';
+    inp.focus();
+    loadCmdk('');
+  };
+  const closeCmdk = () => {
+    const el = cmdk();
+    if (!el) return;
+    el.classList.add('hidden');
+    el.classList.remove('flex');
+  };
+  const loadCmdk = (q) => {
+    const res = cmdkResults();
+    if (!res) return;
+    const c = document.body.dataset.cluster || '';
+    const qs = new URLSearchParams({ q });
+    if (c) qs.set('cluster', c);
+    fetch(`/api/search?${qs.toString()}`)
+      .then((r) => r.json())
+      .then((items) => {
+        res.replaceChildren();
+        if (!items || items.length === 0) {
+          const p = document.createElement('p');
+          p.className = 'p-4 text-center text-xs text-slate-500';
+          p.textContent = 'No matching Flux objects.';
+          res.appendChild(p);
+          return;
+        }
+        items.forEach((it) => {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'flex w-full items-center justify-between gap-3 px-4 py-2.5 text-left hover:bg-indigo-50 focus:bg-indigo-50 focus:outline-none dark:hover:bg-indigo-500/15 dark:focus:bg-indigo-500/15';
+          const left = document.createElement('div');
+          left.className = 'flex min-w-0 items-center gap-2';
+          const badge = document.createElement('span');
+          badge.className = 'rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-600 dark:bg-slate-800 dark:text-slate-300';
+          badge.textContent = it.kind;
+          const name = document.createElement('span');
+          name.className = 'truncate font-medium';
+          name.textContent = `${it.namespace}/${it.name}`;
+          left.append(badge, name);
+          const right = document.createElement('span');
+          right.className = 'shrink-0 font-mono text-xs text-slate-400';
+          right.textContent = `${it.state}${it.revision ? ' · ' + it.revision : ''}`;
+          btn.append(left, right);
+          btn.addEventListener('click', () => {
+            closeCmdk();
+            htmx.ajax('GET', it.url, { target: '#drawer', swap: 'innerHTML' });
+          });
+          res.appendChild(btn);
+        });
+      })
+      .catch(() => {});
+  };
+
+  // --- SVG Topology Pan & Zoom ---
+  let zoom = 1, panX = 0, panY = 0, dragging = false, dragStartX = 0, dragStartY = 0;
+  const applyTransform = () => {
+    const stage = document.getElementById('topology-stage');
+    if (stage) stage.setAttribute('transform', `translate(${panX},${panY}) scale(${zoom})`);
+  };
+  const initTopology = () => {
+    const vp = document.getElementById('topology-viewport');
+    if (!vp) return;
+    vp.addEventListener('wheel', (e) => {
+      e.preventDefault();
+      zoom = Math.min(2.5, Math.max(0.35, zoom * (e.deltaY < 0 ? 1.12 : 0.9)));
+      applyTransform();
+    }, { passive: false });
+    vp.addEventListener('mousedown', (e) => {
+      if (e.target.closest('g[hx-get]')) return;
+      dragging = true;
+      dragStartX = e.clientX - panX;
+      dragStartY = e.clientY - panY;
+    });
+    window.addEventListener('mousemove', (e) => {
+      if (!dragging) return;
+      panX = e.clientX - dragStartX;
+      panY = e.clientY - dragStartY;
+      applyTransform();
+    });
+    window.addEventListener('mouseup', () => { dragging = false; });
+  };
+
+  // --- Global Click Delegation ---
+  document.addEventListener('click', (e) => {
+    if (e.target.closest('[data-no-row-open]')) {
+      e.stopPropagation();
+    }
+    const starBtn = e.target.closest('[data-star]');
+    if (starBtn) {
+      toggleStar(starBtn.dataset.star, starBtn.dataset.starLabel);
+      return;
+    }
+    if (e.target.closest('[data-close-drawer]')) closeDrawer();
+    if (e.target.closest('[data-close-modal]')) closeModal();
+    if (e.target.closest('[data-theme-toggle]')) toggleTheme();
+    if (e.target.closest('[data-open-cmdk]')) openCmdk();
+    if (e.target === cmdk()) closeCmdk();
+    if (e.target.closest('[data-expand-drawer]')) {
+      const aside = document.getElementById('drawer-aside');
+      if (aside) {
+        aside.classList.toggle('max-w-2xl');
+        aside.classList.toggle('max-w-5xl');
+      }
+    }
+    const copyBtn = e.target.closest('[data-copy]');
+    if (copyBtn) {
+      navigator.clipboard?.writeText(copyBtn.dataset.copy).then(() => {
+        const orig = copyBtn.textContent;
+        copyBtn.textContent = 'Copied!';
+        setTimeout(() => { copyBtn.textContent = orig; }, 1400);
+      });
+    }
+    const bulkBtn = e.target.closest('[data-bulk-action]');
+    if (bulkBtn) runBulkAction(bulkBtn.dataset.bulkAction);
+    if (e.target.closest('[data-bulk-clear]')) {
+      document.querySelectorAll('[data-bulk-item]:checked').forEach((el) => { el.checked = false; });
+      syncBulkBar();
+    }
+    const zoomBtn = e.target.closest('[data-zoom]');
+    if (zoomBtn) {
+      const mode = zoomBtn.dataset.zoom;
+      if (mode === 'in') zoom = Math.min(2.5, zoom * 1.2);
+      else if (mode === 'out') zoom = Math.max(0.35, zoom / 1.2);
+      else { zoom = 1; panX = 0; panY = 0; }
+      applyTransform();
+    }
+    const row = e.target.closest('tr[data-inspect]');
+    if (row && !e.target.closest('[data-no-row-open]')) {
+      const u = new URL(location.href);
+      u.searchParams.set('inspect', row.dataset.inspect);
+      history.replaceState(null, '', u.pathname + u.search);
+    }
+    e.target.closest('[data-toast]')?.remove();
+  });
+
+  document.addEventListener('change', (e) => {
+    if (e.target.matches('[data-bulk-item]')) syncBulkBar();
+  });
+
+  document.addEventListener('input', (e) => {
+    if (e.target.id === 'cmdk-input') {
+      clearTimeout(cmdkTimer);
+      cmdkTimer = setTimeout(() => loadCmdk(e.target.value), 120);
+    }
+  });
+
   document.addEventListener('keydown', (e) => {
     if (!(e.target instanceof Element)) return;
-    if (e.key === 'Escape') {
-      closeDrawer();
-    } else if (e.key === '/' && !e.target.closest('input, select, textarea')) {
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
       e.preventDefault();
-      document.getElementById('q').focus();
+      if (cmdk()?.classList.contains('hidden')) openCmdk();
+      else closeCmdk();
+      return;
+    }
+    if (e.key === 'Escape') {
+      if (cmdk() && !cmdk().classList.contains('hidden')) closeCmdk();
+      else if (document.getElementById('modal')?.childElementCount) closeModal();
+      else closeDrawer();
+    } else if (e.key === '/' && !e.target.closest('input, select, textarea')) {
+      const q = document.getElementById('q');
+      if (q) {
+        e.preventDefault();
+        q.focus();
+      }
     } else if (e.key === 'Enter' && e.target.matches('tr[hx-get]')) {
       e.target.click();
     }
   });
 
-  // Swap 404 responses into the drawer, so a deleted object shows as such,
-  // refusals (401, 403), which explain themselves, and action errors, which
-  // come with a toast explaining them.
+  // Swap 404 responses into the drawer, refusals (401, 403), and action errors.
   document.addEventListener('htmx:beforeSwap', (e) => {
     const { xhr, target, requestConfig } = e.detail;
     if (([401, 403, 404].includes(xhr.status) && target.closest('#drawer')) || requestConfig?.elt?.closest('[data-action]')) {
       e.detail.shouldSwap = true;
       e.detail.isError = false;
     }
+  });
+
+  document.addEventListener('htmx:afterSwap', () => {
+    renderWatchlist();
+    syncBulkBar();
   });
 
   // Toasts disappear on their own; errors stay longer.
@@ -50,8 +312,7 @@
     });
   });
 
-  // Keep relative times current between server updates. Same format as
-  // ago() in funcs.go.
+  // Keep relative times current between server updates.
   const ago = (ms) => {
     const s = Math.max(0, Math.floor(ms / 1000));
     if (s < 60) return s + 's';
@@ -67,17 +328,18 @@
     });
   }, 15000);
 
-  // Live indicator. Events may have been missed while disconnected, so
-  // refresh everything after a reconnect.
+  // Live indicator.
   let disconnected = false;
   const setLive = (state, label) => {
     const el = document.getElementById('live');
+    if (!el) return;
     el.dataset.live = state;
-    el.querySelector('[data-label]').textContent = label;
+    const lbl = el.querySelector('[data-label]');
+    if (lbl) lbl.textContent = label;
   };
   document.addEventListener('htmx:sseOpen', () => {
     setLive('open', 'Live');
-    if (disconnected) {
+    if (disconnected && document.getElementById('content')) {
       htmx.ajax('GET', '/fragments/content' + location.search, '#content');
       disconnected = false;
     }
@@ -85,5 +347,14 @@
   document.addEventListener('htmx:sseError', () => {
     setLive('closed', 'Reconnecting…');
     disconnected = true;
+  });
+
+  document.addEventListener('DOMContentLoaded', () => {
+    renderWatchlist();
+    initTopology();
+    const autoInspect = document.body.dataset.autoInspect;
+    if (autoInspect && window.htmx) {
+      htmx.ajax('GET', autoInspect, { target: '#drawer', swap: 'innerHTML' });
+    }
   });
 })();

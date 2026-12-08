@@ -1,0 +1,389 @@
+// Package promote implements multi-cluster OCI + SemVer promotion matrices,
+// OCI registry manifest re-tagging, and GitOps Pull Request promotions
+// (GitHub, GitLab, Gitea).
+package promote
+
+import (
+	"cmp"
+	"context"
+	"fmt"
+	"slices"
+	"strings"
+
+	"github.com/blang/semver/v4"
+	helmv2 "github.com/fluxcd/helm-controller/api/v2"
+	sourcev1 "github.com/fluxcd/source-controller/api/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	"github.com/jaredpricedev/fluxcd-ui/internal/cluster"
+	"github.com/jaredpricedev/fluxcd-ui/internal/flux"
+)
+
+// Cell represents one workload's deployed version in a single cluster.
+type Cell struct {
+	Cluster     string
+	Tier        string
+	Present     bool
+	Version     string // SemVer / tag e.g. "6.15.0"
+	Digest      string // sha256:... when available
+	Revision    string // full Flux revision
+	RefSpec     string // configured ref e.g. "semver 6.x" or "tag staging"
+	OCIURL      string // oci://ghcr.io/org/app
+	State       flux.State
+	Frozen      bool
+	Behind      bool
+	BumpType    string // "", "patch", "minor", "major", "digest"
+	PromoteFrom string // upstream cluster name that can promote into this cell
+	PromoteVer  string // version available from PromoteFrom
+	PromoteDig  string // digest available from PromoteFrom
+}
+
+// MatrixRow is one promotable OCIRepository or HelmRelease tracked across clusters.
+type MatrixRow struct {
+	Key       string // kindID/namespace/name
+	KindID    string
+	Kind      string
+	Namespace string
+	Name      string
+	OCIURL    string
+	LatestVer string
+	Cells     []Cell
+	HasDrift  bool // true when environments are running different versions
+}
+
+// Matrix is the multi-cluster App x Environment promotion view.
+type Matrix struct {
+	Clusters        []cluster.Info
+	Rows            []MatrixRow
+	PendingPromotes int
+	OCIPromoteReady bool
+	GitPRReady      bool
+}
+
+// Plan previews a single promotion from one cluster to another.
+type Plan struct {
+	KindID         string
+	Kind           string
+	Namespace      string
+	Name           string
+	FromCluster    string
+	ToCluster      string
+	ToTier         string
+	ToFrozen       bool
+	OCIURL         string
+	FromVersion    string
+	FromDigest     string
+	ToVersion      string
+	ToDigest       string
+	TargetOCITag   string
+	BumpType       string // patch, minor, major, digest
+	GitRepo        string
+	GitBranch      string
+	GitPath        string
+	ProposedYAML   string
+	AvailableModes []string // "oci-retag", "git-pr", "cluster-patch"
+}
+
+// BuildMatrix scans all connected clusters in mgr and aligns OCIRepositories
+// and HelmReleases side by side with SemVer comparison and promotion pointers.
+func BuildMatrix(ctx context.Context, mgr *cluster.Manager, ociReady, gitReady bool) *Matrix {
+	infos := mgr.Clusters()
+	m := &Matrix{
+		Clusters:        infos,
+		OCIPromoteReady: ociReady,
+		GitPRReady:      gitReady,
+	}
+
+	type rawItem struct {
+		kindID, kind, ns, name string
+		ociURL, refSpec        string
+		version, digest, rev   string
+		state                  flux.State
+	}
+
+	perCluster := make(map[string]map[string]rawItem, len(infos))
+	allKeys := map[string]rawItem{}
+
+	for _, info := range infos {
+		cl, ok := mgr.Get(info.Name)
+		if !ok || cl.Store == nil {
+			continue
+		}
+		items := map[string]rawItem{}
+		// 1. OCIRepositories (primary OCI + SemVer source).
+		if k, ok := flux.KindByID("ocirepositories"); ok && cl.Store.State(k.ID).Synced {
+			if rows, err := cl.Store.List(ctx, k); err == nil {
+				for _, r := range rows {
+					key := k.ID + "/" + r.Namespace + "/" + r.Name
+					ver, dig := splitOCIVersionDigest(r.Revision)
+					ociURL, refSpec := "", ""
+					if len(r.Cells) > 0 {
+						ociURL = r.Cells[0].Text
+					}
+					if len(r.Cells) > 1 {
+						refSpec = r.Cells[1].Text
+					}
+					it := rawItem{
+						kindID: k.ID, kind: k.GVK.Kind, ns: r.Namespace, name: r.Name,
+						ociURL: ociURL, refSpec: refSpec, version: ver, digest: dig, rev: r.Revision, state: r.Status.State,
+					}
+					items[key] = it
+					if _, exists := allKeys[key]; !exists {
+						allKeys[key] = it
+					}
+				}
+			}
+		}
+		// 2. HelmReleases (chart SemVer tracking across clusters).
+		if k, ok := flux.KindByID("helmreleases"); ok && cl.Store.State(k.ID).Synced {
+			if rows, err := cl.Store.List(ctx, k); err == nil {
+				for _, r := range rows {
+					key := k.ID + "/" + r.Namespace + "/" + r.Name
+					ver, dig := splitOCIVersionDigest(r.Revision)
+					chart := ""
+					if len(r.Cells) > 0 {
+						chart = r.Cells[0].Text
+					}
+					it := rawItem{
+						kindID: k.ID, kind: k.GVK.Kind, ns: r.Namespace, name: r.Name,
+						ociURL: chart, version: ver, digest: dig, rev: r.Revision, state: r.Status.State,
+					}
+					items[key] = it
+					if _, exists := allKeys[key]; !exists {
+						allKeys[key] = it
+					}
+				}
+			}
+		}
+		perCluster[info.Name] = items
+	}
+
+	for key, meta := range allKeys {
+		row := MatrixRow{
+			Key:       key,
+			KindID:    meta.kindID,
+			Kind:      meta.kind,
+			Namespace: meta.ns,
+			Name:      meta.name,
+			OCIURL:    meta.ociURL,
+			Cells:     make([]Cell, len(infos)),
+		}
+		var highestVer string
+		seenVersions := map[string]bool{}
+		for i, info := range infos {
+			cell := Cell{
+				Cluster: info.Name,
+				Tier:    info.Tier,
+				Frozen:  info.Freeze.Active,
+			}
+			if it, ok := perCluster[info.Name][key]; ok {
+				cell.Present = true
+				cell.Version = it.version
+				cell.Digest = it.digest
+				cell.Revision = it.rev
+				cell.RefSpec = it.refSpec
+				cell.OCIURL = it.ociURL
+				cell.State = it.state
+				if it.version != "" {
+					seenVersions[it.version] = true
+					if highestVer == "" || compareSemVer(it.version, highestVer) > 0 {
+						highestVer = it.version
+					}
+				}
+			}
+			row.Cells[i] = cell
+		}
+		row.LatestVer = highestVer
+		row.HasDrift = len(seenVersions) > 1
+
+		// Compute promotion arrows: compare each cluster with the preceding
+		// healthy cluster in the promotion pipeline (e.g. dev -> staging -> prod).
+		for i := 1; i < len(row.Cells); i++ {
+			prev := row.Cells[i-1]
+			cur := &row.Cells[i]
+			if !prev.Present || !cur.Present || prev.State != flux.StateReady {
+				continue
+			}
+			bump := ClassifyBump(cur.Version, prev.Version, cur.Digest, prev.Digest)
+			if bump != "" {
+				cur.Behind = true
+				cur.BumpType = bump
+				cur.PromoteFrom = prev.Cluster
+				cur.PromoteVer = prev.Version
+				cur.PromoteDig = prev.Digest
+				m.PendingPromotes++
+			}
+		}
+
+		m.Rows = append(m.Rows, row)
+	}
+
+	slices.SortFunc(m.Rows, func(a, b MatrixRow) int {
+		if a.HasDrift != b.HasDrift {
+			if a.HasDrift {
+				return -1
+			}
+			return 1
+		}
+		return cmp.Or(cmp.Compare(a.KindID, b.KindID), cmp.Compare(a.Namespace, b.Namespace), cmp.Compare(a.Name, b.Name))
+	})
+	return m
+}
+
+// BuildPlan constructs a detailed pre-flight promotion preview between two clusters.
+func BuildPlan(ctx context.Context, mgr *cluster.Manager, kindID, namespace, name, fromCluster, toCluster string, ociReady, gitReady bool) (*Plan, error) {
+	k, ok := flux.KindByID(kindID)
+	if !ok {
+		return nil, fmt.Errorf("unknown kind %q", kindID)
+	}
+	fromCl, ok := mgr.Get(fromCluster)
+	if !ok || fromCl.Store == nil {
+		return nil, fmt.Errorf("source cluster %q not available", fromCluster)
+	}
+	toCl, ok := mgr.Get(toCluster)
+	if !ok || toCl.Store == nil {
+		return nil, fmt.Errorf("target cluster %q not available", toCluster)
+	}
+
+	fromDet, err := fromCl.Store.Get(ctx, k, namespace, name)
+	if err != nil {
+		return nil, fmt.Errorf("reading source %s %s/%s in %s: %w", k.GVK.Kind, namespace, name, fromCluster, err)
+	}
+	toDet, err := toCl.Store.Get(ctx, k, namespace, name)
+	if err != nil {
+		return nil, fmt.Errorf("reading target %s %s/%s in %s: %w", k.GVK.Kind, namespace, name, toCluster, err)
+	}
+
+	fromVer, fromDig := splitOCIVersionDigest(fromDet.Revision)
+	toVer, toDig := splitOCIVersionDigest(toDet.Revision)
+
+	ociURL := ""
+	if len(fromDet.Cells) > 0 && strings.HasPrefix(fromDet.Cells[0].Text, "oci://") {
+		ociURL = fromDet.Cells[0].Text
+	}
+
+	plan := &Plan{
+		KindID:       k.ID,
+		Kind:         k.GVK.Kind,
+		Namespace:    namespace,
+		Name:         name,
+		FromCluster:  fromCluster,
+		ToCluster:    toCluster,
+		ToTier:       toCl.Config.Tier,
+		ToFrozen:     mgr.FreezeOf(toCluster).Active,
+		OCIURL:       ociURL,
+		FromVersion:  fromVer,
+		FromDigest:   fromDig,
+		ToVersion:    toVer,
+		ToDigest:     toDig,
+		TargetOCITag: cmp.Or(toCl.Config.OCITag, toCl.Config.Tier),
+		BumpType:     ClassifyBump(toVer, fromVer, toDig, fromDig),
+		GitRepo:      toCl.Config.GitRepo,
+		GitBranch:    cmp.Or(toCl.Config.GitBranch, "main"),
+		GitPath:      toCl.Config.GitPath,
+	}
+
+	if k.ID == "ocirepositories" && ociURL != "" {
+		plan.ProposedYAML = fmt.Sprintf(`apiVersion: source.toolkit.fluxcd.io/v1
+kind: OCIRepository
+metadata:
+  name: %s
+  namespace: %s
+spec:
+  url: %s
+  ref:
+    tag: %q # promoted from %s (%s -> %s)
+`, name, namespace, ociURL, fromVer, fromCluster, cmp.Or(toVer, "none"), fromVer)
+	} else {
+		plan.ProposedYAML = fmt.Sprintf(`apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: %s
+  namespace: %s
+spec:
+  chart:
+    spec:
+      version: %q # promoted from %s (%s -> %s)
+`, name, namespace, fromVer, fromCluster, cmp.Or(toVer, "none"), fromVer)
+	}
+
+	if ociReady && k.ID == "ocirepositories" && ociURL != "" {
+		plan.AvailableModes = append(plan.AvailableModes, "oci-retag")
+	}
+	if gitReady && plan.GitRepo != "" {
+		plan.AvailableModes = append(plan.AvailableModes, "git-pr")
+	}
+	plan.AvailableModes = append(plan.AvailableModes, "cluster-patch")
+	return plan, nil
+}
+
+// ClassifyBump compares current vs candidate SemVer / digest and returns
+// "major", "minor", "patch", "digest", or "" if already up to date.
+func ClassifyBump(curVer, candVer, curDig, candDig string) string {
+	if candVer == "" {
+		return ""
+	}
+	if curVer == "" {
+		return "minor"
+	}
+	svCur, err1 := parseLooseSemVer(curVer)
+	svCand, err2 := parseLooseSemVer(candVer)
+	if err1 == nil && err2 == nil {
+		if svCand.LTE(svCur) {
+			if svCand.EQ(svCur) && candDig != "" && curDig != "" && candDig != curDig {
+				return "digest"
+			}
+			return ""
+		}
+		switch {
+		case svCand.Major > svCur.Major:
+			return "major"
+		case svCand.Minor > svCur.Minor:
+			return "minor"
+		default:
+			return "patch"
+		}
+	}
+	if curVer != candVer {
+		return "digest"
+	}
+	if candDig != "" && curDig != "" && candDig != curDig {
+		return "digest"
+	}
+	return ""
+}
+
+func compareSemVer(a, b string) int {
+	sa, err1 := parseLooseSemVer(a)
+	sb, err2 := parseLooseSemVer(b)
+	if err1 == nil && err2 == nil {
+		return sa.Compare(sb)
+	}
+	return strings.Compare(a, b)
+}
+
+func parseLooseSemVer(s string) (semver.Version, error) {
+	s = strings.TrimPrefix(strings.TrimSpace(s), "v")
+	return semver.ParseTolerant(s)
+}
+
+func splitOCIVersionDigest(rev string) (ver, digest string) {
+	rev = strings.TrimSpace(rev)
+	if rev == "" {
+		return "", ""
+	}
+	if head, tail, ok := strings.Cut(rev, "@"); ok {
+		return head, tail
+	}
+	if head, tail, ok := strings.Cut(rev, "+"); ok {
+		return head, tail
+	}
+	return rev, ""
+}
+
+// Keep typed imports referenced for future spec introspection helpers.
+var (
+	_ *sourcev1.OCIRepository
+	_ *helmv2.HelmRelease
+	_ client.Object
+)

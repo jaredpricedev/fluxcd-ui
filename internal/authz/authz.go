@@ -13,24 +13,140 @@ import (
 	authorizationv1 "k8s.io/api/authorization/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	"github.com/mycroft/fluxcd-ui/internal/store"
+	"github.com/jaredpricedev/fluxcd-ui/internal/store"
 )
 
-// Verbs checked against Kubernetes RBAC. No API endpoint uses them, so
-// granting them to people gives no direct access to the API.
+// Verbs checked against Kubernetes RBAC or OIDC group roles. No K8s API
+// endpoint uses them, so granting them gives no direct access to the API.
 const (
 	VerbReconcile = "reconcile"
 	VerbSuspend   = "suspend" // also covers resume
 	// VerbInspect lets a user read a HelmRelease's Helm release: its values,
 	// which may hold credentials, and its rendered manifest.
 	VerbInspect = "inspect"
+	// VerbPromote lets a user promote OCI/SemVer artifacts or open promotion PRs.
+	VerbPromote = "promote"
+	// VerbFreeze lets a user freeze or unfreeze a cluster/environment.
+	VerbFreeze = "freeze"
+	// VerbRestart lets a user rollout-restart managed workloads.
+	VerbRestart = "restart"
 )
 
-// Identity is a user, and their groups, as vouched for by the authenticating
-// proxy in front of the UI.
+// Identity is a user, and their groups, as vouched for by OIDC or an
+// authenticating proxy in front of the UI.
 type Identity struct {
 	User   string
+	Email  string
 	Groups []string
+}
+
+type identityKey struct{}
+type clusterTierKey struct{}
+
+// WithIdentity attaches id to ctx.
+func WithIdentity(ctx context.Context, id Identity) context.Context {
+	return context.WithValue(ctx, identityKey{}, id)
+}
+
+// IdentityFromContext returns the Identity stored in ctx, if any.
+func IdentityFromContext(ctx context.Context) (Identity, bool) {
+	id, ok := ctx.Value(identityKey{}).(Identity)
+	return id, ok
+}
+
+// WithClusterTier attaches the target cluster environment tier (e.g. "dev",
+// "staging", "prod") to ctx so role-based authorizers can enforce prod guards.
+func WithClusterTier(ctx context.Context, tier string) context.Context {
+	return context.WithValue(ctx, clusterTierKey{}, strings.ToLower(strings.TrimSpace(tier)))
+}
+
+// ClusterTierFromContext returns the cluster tier stored in ctx, if any.
+func ClusterTierFromContext(ctx context.Context) string {
+	t, _ := ctx.Value(clusterTierKey{}).(string)
+	return t
+}
+
+// NormalizeGroup trims whitespace and any leading slash (Keycloak's default
+// "Full group path" mapper emits "/k8s-engineers").
+func NormalizeGroup(g string) string {
+	return strings.TrimPrefix(strings.TrimSpace(g), "/")
+}
+
+// HasAnyGroup reports whether userGroups contains any entry in allowed (after
+// Keycloak path normalization and case-insensitive matching).
+func HasAnyGroup(userGroups, allowed []string) bool {
+	if len(allowed) == 0 {
+		return true
+	}
+	want := make(map[string]bool, len(allowed))
+	for _, g := range allowed {
+		if n := strings.ToLower(NormalizeGroup(g)); n != "" {
+			want[n] = true
+		}
+	}
+	for _, g := range userGroups {
+		if want[strings.ToLower(NormalizeGroup(g))] {
+			return true
+		}
+	}
+	return false
+}
+
+// GroupRoleConfig maps Keycloak/OIDC groups to UI role tiers.
+type GroupRoleConfig struct {
+	AdminGroups      []string // full access across all clusters (including prod promote & freeze)
+	OperatorGroups   []string // reconcile, suspend, inspect, restart, and promote on non-prod (or all if OperatorProdPromote)
+	ViewerGroups     []string // read-only access
+	OperatorCanProd  bool     // allow OperatorGroups to promote/freeze production clusters
+}
+
+// GroupRoles authorizes actions directly from OIDC/Keycloak group memberships,
+// making multi-cluster access control zero-maintenance across clusters.
+type GroupRoles struct {
+	cfg GroupRoleConfig
+}
+
+// NewGroupRoles returns a GroupRoles authorizer.
+func NewGroupRoles(cfg GroupRoleConfig) *GroupRoles {
+	return &GroupRoles{cfg: cfg}
+}
+
+// RoleOf returns the highest UI role ("admin", "operator", "viewer", or "none")
+// for id.
+func (g *GroupRoles) RoleOf(id Identity) string {
+	if id.User == "" {
+		return "none"
+	}
+	if len(g.cfg.AdminGroups) > 0 && HasAnyGroup(id.Groups, g.cfg.AdminGroups) {
+		return "admin"
+	}
+	if len(g.cfg.OperatorGroups) > 0 && HasAnyGroup(id.Groups, g.cfg.OperatorGroups) {
+		return "operator"
+	}
+	if len(g.cfg.ViewerGroups) > 0 && HasAnyGroup(id.Groups, g.cfg.ViewerGroups) {
+		return "viewer"
+	}
+	return "none"
+}
+
+func (g *GroupRoles) Allowed(ctx context.Context, id Identity, verb string, _ store.ObjectRef, _ bool) (bool, error) {
+	switch g.RoleOf(id) {
+	case "admin":
+		return true, nil
+	case "operator":
+		tier := ClusterTierFromContext(ctx)
+		isProd := tier == "prod" || tier == "production"
+		switch verb {
+		case VerbReconcile, VerbSuspend, VerbInspect, VerbRestart:
+			return true, nil
+		case VerbPromote, VerbFreeze:
+			return !isProd || g.cfg.OperatorCanProd, nil
+		default:
+			return false, nil
+		}
+	default:
+		return false, nil
+	}
 }
 
 // Authorizer decides whether an identity may apply a verb to a Flux object.

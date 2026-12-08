@@ -1,5 +1,5 @@
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
-IMAGE ?= registry.mkz.me/mycroft/fluxcd-ui
+IMAGE ?= ghcr.io/jaredpricedev/fluxcd-ui
 TAG ?= dev
 # The Dockerfile needs BuildKit: docker with buildx, or podman.
 CONTAINER_TOOL ?= docker

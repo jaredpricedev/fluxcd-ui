@@ -23,11 +23,14 @@ import (
 	"github.com/fluxcd/pkg/apis/meta"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 
-	"github.com/mycroft/fluxcd-ui/internal/artifact"
-	"github.com/mycroft/fluxcd-ui/internal/authz"
-	"github.com/mycroft/fluxcd-ui/internal/diff"
-	"github.com/mycroft/fluxcd-ui/internal/flux"
-	"github.com/mycroft/fluxcd-ui/internal/store"
+	"github.com/jaredpricedev/fluxcd-ui/internal/artifact"
+	"github.com/jaredpricedev/fluxcd-ui/internal/audit"
+	"github.com/jaredpricedev/fluxcd-ui/internal/authz"
+	"github.com/jaredpricedev/fluxcd-ui/internal/cluster"
+	"github.com/jaredpricedev/fluxcd-ui/internal/diff"
+	"github.com/jaredpricedev/fluxcd-ui/internal/flux"
+	"github.com/jaredpricedev/fluxcd-ui/internal/promote"
+	"github.com/jaredpricedev/fluxcd-ui/internal/store"
 )
 
 //go:embed templates static
@@ -89,6 +92,19 @@ type Options struct {
 	// authenticating proxy's sign-out endpoint, which ends the session it
 	// keeps (and with it, the user's groups as of signing in).
 	SignOutURL string
+	// OIDCEnabled switches the sign-out link to /auth/logout and trusts
+	// identities injected into the request context by the OIDC middleware.
+	OIDCEnabled bool
+	// GroupRoles, when set, exposes the signed-in user's Keycloak role pill.
+	GroupRoles *authz.GroupRoles
+	// Clusters enables multi-cluster hub mode (dev/staging/prod switcher,
+	// freeze windows, and cross-cluster promotions).
+	Clusters *cluster.Manager
+	// Audit records operator actions for the /audit view.
+	Audit *audit.Log
+	// OCIPromoter and GitPromoter power the /promotions workflows.
+	OCIPromoter *promote.OCIPromoter
+	GitPromoter *promote.GitPRPromoter
 }
 
 // Server is the HTTP handler of the UI.
@@ -130,9 +146,19 @@ func New(backend Backend, broker *store.Broker, opts Options, log *slog.Logger) 
 		s.authz = authz.AllowAll{}
 	}
 	s.mux.HandleFunc("GET /{$}", s.handleIndex)
+	s.mux.HandleFunc("GET /topology", s.handleTopology)
+	s.mux.HandleFunc("GET /promotions", s.handlePromotions)
+	s.mux.HandleFunc("GET /promotions/preview", s.handlePromotePreview)
+	s.mux.HandleFunc("POST /promotions/execute", s.handlePromoteExecute)
+	s.mux.HandleFunc("POST /clusters/{cluster}/freeze", s.handleClusterFreeze)
+	s.mux.HandleFunc("POST /clusters/{cluster}/unfreeze", s.handleClusterUnfreeze)
+	s.mux.HandleFunc("GET /automation", s.handleAutomation)
+	s.mux.HandleFunc("GET /audit", s.handleAudit)
+	s.mux.HandleFunc("GET /api/search", s.handleSearchAPI)
 	s.mux.HandleFunc("GET /fragments/content", s.handleContent)
 	s.mux.HandleFunc("GET /fragments/summary", s.handleSummary)
 	s.mux.HandleFunc("GET /fragments/rows/{kind}", s.handleRows)
+	s.mux.HandleFunc("POST /objects/bulk/{action}", s.handleBulkAction)
 	s.mux.HandleFunc("GET /objects/{kind}/{namespace}/{name}", s.handleObject)
 	s.mux.HandleFunc("GET /objects/{kind}/{namespace}/{name}/logs", s.handleLogs)
 	s.mux.HandleFunc("GET /objects/{kind}/{namespace}/{name}/inventory", s.handleInventory)
@@ -140,8 +166,12 @@ func New(backend Backend, broker *store.Broker, opts Options, log *slog.Logger) 
 	s.mux.HandleFunc("GET /objects/{kind}/{namespace}/{name}/artifact", s.handleArtifact)
 	s.mux.HandleFunc("GET /objects/{kind}/{namespace}/{name}/artifact/file", s.handleArtifactFile)
 	s.mux.HandleFunc("GET /objects/helmreleases/{namespace}/{name}/release", s.handleRelease)
+	s.mux.HandleFunc("GET /objects/helmreleases/{namespace}/{name}/release-diff", s.handleReleaseDiff)
 	s.mux.HandleFunc("GET /objects/{kind}/{namespace}/{name}/yaml", s.handleYAML)
 	s.mux.HandleFunc("POST /objects/{kind}/{namespace}/{name}/{action}", s.handleAction)
+	s.mux.HandleFunc("GET /workloads/{wkind}/{wns}/{wname}", s.handleWorkload)
+	s.mux.HandleFunc("GET /workloads/pod-logs", s.handlePodLogs)
+	s.mux.HandleFunc("POST /workloads/{wkind}/{wns}/{wname}/restart", s.handleWorkloadRestart)
 	s.mux.HandleFunc("GET /events", s.handleEvents)
 	s.mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok")) })
 	s.mux.HandleFunc("GET /readyz", s.handleReadyz)
@@ -170,17 +200,35 @@ type section struct {
 	Total    int        // objects of this kind, unfiltered
 	Failing  int        // failed objects matching the search and namespace filters
 	Filtered bool
-	OOB      bool // render the count badge as an out-of-band swap
+	OOB      bool   // render the count badge as an out-of-band swap
+	Cluster  string // active cluster name
+	ClusterQS string // optional ?cluster=... suffix
+	Actions  bool
 }
 
 // Open reports whether the section renders expanded: always, unless a filter
-// hides all of its objects.
+// hides all of its objects or it is an empty optional section.
 func (s section) Open() bool {
-	return s.State.Installed && (!s.Filtered || len(s.Rows) > 0)
+	if !s.State.Installed {
+		return false
+	}
+	if s.Filtered {
+		return len(s.Rows) > 0
+	}
+	if s.Kind.Optional && s.Total == 0 {
+		return false
+	}
+	return true
 }
 
 // Colspan is the number of table columns.
-func (s section) Colspan() int { return len(s.Kind.Columns) + 4 }
+func (s section) Colspan() int {
+	n := len(s.Kind.Columns) + 4
+	if s.Actions {
+		n++
+	}
+	return n
+}
 
 type chip struct {
 	statusFilter
@@ -189,25 +237,37 @@ type chip struct {
 }
 
 type summary struct {
-	Chips []chip
-	OOB   bool
+	Chips   []chip
+	OOB     bool
+	Cluster string
+}
+
+type attentionItem struct {
+	KindTitle string
+	Row       flux.Row
 }
 
 type page struct {
-	Filter     Filter
-	Summary    summary
-	Sections   []section
-	Namespaces []string
-	Version    string
-	User       string
-	SignOutURL string
-	Theme      string // "light" or "dark" when chosen with the toggle; empty follows the OS
+	navPage
+	Filter      Filter
+	Summary     summary
+	Sections    []section
+	Attention   []attentionItem
+	Controllers []store.ControllerStatus
+	Namespaces  []string
+	Actions     bool
+	ClusterQS   string
+	InspectPath string // deep-linked ?inspect=kind/ns/name
 }
 
-// buildPage lists every kind once and derives sections, summary counts and the
-// namespace options from the result.
-func (s *Server) buildPage(ctx context.Context, f Filter) page {
-	p := page{Filter: f, Version: s.opts.Version}
+// buildPage lists every kind once and derives sections, summary counts,
+// triage attention items, and namespace options from the result.
+func (s *Server) buildPage(ctx context.Context, be Backend, clusterName string, f Filter) page {
+	qs := s.clusterSuffix(clusterName)
+	p := page{Filter: f, Actions: s.opts.Actions, ClusterQS: qs}
+	p.Version = s.opts.Version
+	p.Cluster = clusterName
+	p.Summary.Cluster = clusterName
 	counts := map[flux.State]int{}
 	total := 0
 	namespaces := map[string]bool{}
@@ -216,14 +276,30 @@ func (s *Server) buildPage(ctx context.Context, f Filter) page {
 	}
 
 	for _, k := range flux.Kinds {
-		sec, all := s.loadSection(ctx, k, f)
-		p.Sections = append(p.Sections, sec)
+		sec, all := s.loadSectionWith(ctx, be, k, f)
+		sec.Cluster = clusterName
+		sec.ClusterQS = qs
+		sec.Actions = s.opts.Actions
+		// Hide uninstalled or empty optional ecosystem CRDs from the main overview;
+		// they are always accessible on the dedicated /automation page.
+		if !k.Optional || (sec.State.Installed && sec.Total > 0) {
+			p.Sections = append(p.Sections, sec)
+		}
 		for _, r := range all {
 			namespaces[r.Namespace] = true
 			if f.matchText(r) {
 				counts[r.Status.State]++
 				total++
+				if r.Status.State == flux.StateFailed && (f.Status == "" || f.Status == "failing") {
+					p.Attention = append(p.Attention, attentionItem{KindTitle: k.GVK.Kind, Row: r})
+				}
 			}
+		}
+	}
+
+	if wb, ok := be.(workloadBackend); ok {
+		if ctrls, err := wb.ControllerHealth(ctx); err == nil {
+			p.Controllers = ctrls
 		}
 	}
 
@@ -241,14 +317,14 @@ func (s *Server) buildPage(ctx context.Context, f Filter) page {
 	return p
 }
 
-// loadSection returns the section of kind k under filter f, along with all of
-// the kind's rows.
-func (s *Server) loadSection(ctx context.Context, k flux.Kind, f Filter) (section, []flux.Row) {
-	sec := section{Kind: k, State: s.backend.State(k.ID), Filtered: f.Active()}
+// loadSectionWith returns the section of kind k under filter f, along with all
+// of the kind's rows.
+func (s *Server) loadSectionWith(ctx context.Context, be Backend, k flux.Kind, f Filter) (section, []flux.Row) {
+	sec := section{Kind: k, State: be.State(k.ID), Filtered: f.Active(), Actions: s.opts.Actions}
 	if !sec.State.Installed || !sec.State.Synced {
 		return sec, nil
 	}
-	all, err := s.backend.List(ctx, k)
+	all, err := be.List(ctx, k)
 	if err != nil {
 		sec.Err = err
 		return sec, nil
@@ -269,9 +345,18 @@ func (s *Server) loadSection(ctx context.Context, k flux.Kind, f Filter) (sectio
 }
 
 func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
-	p := s.buildPage(r.Context(), parseFilter(r))
-	p.User, p.SignOutURL = s.user(r), s.opts.SignOutURL
-	p.Theme = theme(r)
+	be, _ := s.backendFor(r)
+	clusterName := s.selectedCluster(r)
+	f := parseFilter(r)
+	p := s.buildPage(r.Context(), be, clusterName, f)
+	p.navPage = s.buildNav(r, "overview")
+	if inspect := strings.Trim(r.URL.Query().Get("inspect"), "/"); inspect != "" {
+		if parts := strings.Split(inspect, "/"); len(parts) == 3 {
+			if _, ok := flux.KindByID(parts[0]); ok {
+				p.InspectPath = "/objects/" + inspect + s.clusterSuffix(clusterName)
+			}
+		}
+	}
 	s.render(w, http.StatusOK, "index", p)
 }
 
@@ -290,15 +375,17 @@ func theme(r *http.Request) string {
 // handleContent serves all sections plus an out-of-band summary, for filter
 // changes. The page URL follows the filter so it can be shared or reloaded.
 func (s *Server) handleContent(w http.ResponseWriter, r *http.Request) {
+	be, _ := s.backendFor(r)
 	f := parseFilter(r)
-	p := s.buildPage(r.Context(), f)
+	p := s.buildPage(r.Context(), be, s.selectedCluster(r), f)
 	p.Summary.OOB = true
 	w.Header().Set("Hx-Push-Url", f.URL())
 	s.render(w, http.StatusOK, "content-fragment", p)
 }
 
 func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
-	s.render(w, http.StatusOK, "summary", s.buildPage(r.Context(), parseFilter(r)).Summary)
+	be, _ := s.backendFor(r)
+	s.render(w, http.StatusOK, "summary", s.buildPage(r.Context(), be, s.selectedCluster(r), parseFilter(r)).Summary)
 }
 
 // handleRows serves one section's table body plus its count badge, for live
@@ -309,16 +396,23 @@ func (s *Server) handleRows(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	sec, _ := s.loadSection(r.Context(), k, parseFilter(r))
+	be, _ := s.backendFor(r)
+	clusterName := s.selectedCluster(r)
+	sec, _ := s.loadSectionWith(r.Context(), be, k, parseFilter(r))
+	sec.Cluster = clusterName
+	sec.ClusterQS = s.clusterSuffix(clusterName)
 	sec.OOB = true
 	s.render(w, http.StatusOK, "rows", sec)
 }
 
 type drawer struct {
+	Cluster   string
+	ClusterQS string
 	Kind      flux.Kind
 	Namespace string
 	Name      string
 	Detail    flux.Detail
+	Diagnosis *store.Diagnosis
 	Events    []store.Event // about the object and its sources, newest first
 	Inventory inventoryView
 	Missing   bool
@@ -345,8 +439,15 @@ func (s *Server) handleObject(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	d := drawer{Kind: k, Namespace: r.PathValue("namespace"), Name: r.PathValue("name"), Actions: s.opts.Actions, Logs: s.opts.Logs,
-		Diff: s.opts.Diff && k.ID == "kustomizations", YAML: s.opts.YAMLView}
+	be, info := s.backendFor(r)
+	clusterName := s.selectedCluster(r)
+	d := drawer{
+		Cluster:   clusterName,
+		ClusterQS: s.clusterSuffix(clusterName),
+		Kind:      k, Namespace: r.PathValue("namespace"), Name: r.PathValue("name"),
+		Actions: s.opts.Actions, Logs: s.opts.Logs,
+		Diff: s.opts.Diff && k.ID == "kustomizations", YAML: s.opts.YAMLView,
+	}
 	// ?part=body is the live refresh of an open drawer: its body, plus the
 	// header out of band.
 	tmpl := "drawer"
@@ -354,13 +455,13 @@ func (s *Server) handleObject(w http.ResponseWriter, r *http.Request) {
 		tmpl, d.OOB = "drawer-refresh", true
 	}
 
-	st := s.backend.State(k.ID)
+	st := be.State(k.ID)
 	if !st.Installed || !st.Synced {
 		d.Missing = true
 		s.render(w, http.StatusNotFound, tmpl, d)
 		return
 	}
-	detail, err := s.backend.Get(r.Context(), k, d.Namespace, d.Name)
+	detail, err := be.Get(r.Context(), k, d.Namespace, d.Name)
 	switch {
 	case apierrors.IsNotFound(err):
 		d.Missing = true
@@ -369,40 +470,47 @@ func (s *Server) handleObject(w http.ResponseWriter, r *http.Request) {
 		s.log.Error("getting object", "kind", k.ID, "namespace", d.Namespace, "name", d.Name, "err", err)
 		http.Error(w, "failed to get object", http.StatusInternalServerError)
 	default:
-		if err := s.backend.ResolveDependencies(r.Context(), k, &detail); err != nil {
+		if err := be.ResolveDependencies(r.Context(), k, &detail); err != nil {
 			s.log.Warn("resolving dependencies", "kind", k.ID, "namespace", d.Namespace, "name", d.Name, "err", err)
 		}
+		if db, ok := be.(diagnosticBackend); ok {
+			d.Diagnosis = db.Diagnose(r.Context(), k, d.Namespace, d.Name)
+		}
 		d.Detail = detail
-		d.Events = s.backend.Events(r.Context(), s.backend.Related(r.Context(), k, d.Namespace, d.Name)...)
+		d.Events = be.Events(r.Context(), be.Related(r.Context(), k, d.Namespace, d.Name)...)
 		d.Browse = s.opts.ArtifactBrowser && detail.HasArtifact
 		if detail.HasInventory && !d.OOB {
-			d.Inventory = newInventoryView(objectPath(k, d.Namespace, d.Name), detail, s.opts.ManagedStatus, nil)
+			d.Inventory = newInventoryView(objectPath(k, d.Namespace, d.Name), d.ClusterQS, detail, s.opts.ManagedStatus, nil)
 		}
 		ref := store.ObjectRef{Kind: k.GVK.Kind, Namespace: d.Namespace, Name: d.Name}
+		authCtx := authz.WithClusterTier(r.Context(), info.Tier)
 		if d.Actions {
-			d.Can = s.permissions(r, ref)
+			d.Can = s.permissionsCtx(authCtx, r, ref)
 		}
 		if d.Release = s.opts.ReleaseContent && k.ID == "helmreleases"; d.Release && !d.OOB {
-			d.Can.Inspect = s.allowed(r, authz.VerbInspect, ref)
+			d.Can.Inspect = s.allowedCtx(authCtx, r, authz.VerbInspect, ref)
 		}
 		s.render(w, http.StatusOK, tmpl, d)
 	}
 }
 
-// permissions asks the authorizer, with caching, what the request's user may
-// do on ref. It only decides which buttons to show: actions are re-checked.
-func (s *Server) permissions(r *http.Request, ref store.ObjectRef) permissions {
-	return permissions{Reconcile: s.allowed(r, authz.VerbReconcile, ref), Suspend: s.allowed(r, authz.VerbSuspend, ref)}
+func (s *Server) permissionsCtx(ctx context.Context, r *http.Request, ref store.ObjectRef) permissions {
+	return permissions{
+		Reconcile: s.allowedCtx(ctx, r, authz.VerbReconcile, ref),
+		Suspend:   s.allowedCtx(ctx, r, authz.VerbSuspend, ref),
+	}
 }
 
-// allowed asks the authorizer, with caching, whether the request's user may
-// apply verb to ref. A user header that is configured but missing denies.
 func (s *Server) allowed(r *http.Request, verb string, ref store.ObjectRef) bool {
+	return s.allowedCtx(r.Context(), r, verb, ref)
+}
+
+func (s *Server) allowedCtx(ctx context.Context, r *http.Request, verb string, ref store.ObjectRef) bool {
 	id := s.identity(r)
-	if s.opts.UserHeader != "" && id.User == "" {
+	if s.requireUserHeader(id) {
 		return false
 	}
-	ok, err := s.authz.Allowed(r.Context(), id, verb, ref, false)
+	ok, err := s.authz.Allowed(ctx, id, verb, ref, false)
 	if err != nil {
 		s.log.Warn("checking permissions", "verb", verb, "object", ref.String(), "user", id.User, "err", err)
 	}
@@ -414,15 +522,16 @@ type toast struct {
 	Error   bool
 }
 
-// handleAction runs suspend, resume, reconcile or reconcile-with-source on an
-// object. It answers with a toast; the object itself refreshes over SSE.
+// handleAction runs suspend, resume, reconcile, reconcile-with-source,
+// force-reconcile, or reset on an object. It answers with a toast; the object
+// itself refreshes over SSE.
 func (s *Server) handleAction(w http.ResponseWriter, r *http.Request) {
 	if !s.opts.Actions {
 		s.render(w, http.StatusForbidden, "toast", toast{Error: true, Message: "Actions are disabled (start fluxcd-ui with --enable-actions)."})
 		return
 	}
 	id := s.identity(r)
-	if s.opts.UserHeader != "" && id.User == "" {
+	if s.requireUserHeader(id) {
 		s.render(w, http.StatusUnauthorized, "toast", toast{Error: true, Message: "Not authenticated: the " + s.opts.UserHeader + " header is missing."})
 		return
 	}
@@ -431,9 +540,10 @@ func (s *Server) handleAction(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	be, info := s.backendFor(r)
 	ref := store.ObjectRef{Kind: k.GVK.Kind, Namespace: r.PathValue("namespace"), Name: r.PathValue("name")}
 	action := r.PathValue("action")
-	ctx := r.Context()
+	ctx := authz.WithClusterTier(r.Context(), info.Tier)
 
 	var (
 		msg string
@@ -443,7 +553,7 @@ func (s *Server) handleAction(w http.ResponseWriter, r *http.Request) {
 	case "suspend", "resume":
 		suspend := action == "suspend"
 		if err = s.authorize(ctx, id, authz.VerbSuspend, ref); err == nil {
-			err = s.backend.SetSuspended(ctx, k, ref.Namespace, ref.Name, suspend)
+			err = be.SetSuspended(ctx, k, ref.Namespace, ref.Name, suspend)
 		}
 		if suspend {
 			msg = "Suspended " + ref.String() + "."
@@ -452,32 +562,56 @@ func (s *Server) handleAction(w http.ResponseWriter, r *http.Request) {
 		}
 	case "reconcile", "reconcile-with-source":
 		var refs []store.ObjectRef
-		refs, err = s.backend.ReconcilePlan(ctx, k, ref.Namespace, ref.Name, action == "reconcile-with-source")
-		for _, r := range refs {
-			if err == nil && !r.Implied {
-				err = s.authorize(ctx, id, authz.VerbReconcile, r)
+		refs, err = be.ReconcilePlan(ctx, k, ref.Namespace, ref.Name, action == "reconcile-with-source")
+		for _, rr := range refs {
+			if err == nil && !rr.Implied {
+				err = s.authorize(ctx, id, authz.VerbReconcile, rr)
 			}
 		}
 		if err == nil {
-			err = s.backend.RequestReconcile(ctx, refs)
+			err = be.RequestReconcile(ctx, refs)
 		}
 		names := make([]string, len(refs))
-		for i, r := range refs {
-			names[i] = r.String()
+		for i, rr := range refs {
+			names[i] = rr.String()
 		}
 		msg = "Reconciliation requested: " + strings.Join(names, " → ") + "."
+	case "force-reconcile":
+		if rb, ok := be.(rescueActionsBackend); !ok {
+			err = errors.New("force reconcile not supported")
+		} else if err = s.authorize(ctx, id, authz.VerbReconcile, ref); err == nil {
+			err = rb.ForceReconcile(ctx, k, ref.Namespace, ref.Name)
+		}
+		msg = "Force reconciliation requested: " + ref.String() + "."
+	case "reset":
+		if k.ID != "helmreleases" {
+			http.NotFound(w, r)
+			return
+		}
+		if rb, ok := be.(rescueActionsBackend); !ok {
+			err = errors.New("reset not supported")
+		} else if err = s.authorize(ctx, id, authz.VerbReconcile, ref); err == nil {
+			err = rb.ResetHelmRelease(ctx, ref.Namespace, ref.Name)
+		}
+		msg = "Helm release reset requested: " + ref.String() + "."
 	default:
 		http.NotFound(w, r)
 		return
 	}
 
-	log := s.log.With("action", action, "kind", ref.Kind, "namespace", ref.Namespace, "name", ref.Name, "user", id.User, "groups", id.Groups)
+	log := s.log.With("action", action, "cluster", info.Name, "kind", ref.Kind, "namespace", ref.Namespace, "name", ref.Name, "user", id.User, "groups", id.Groups)
 	if err != nil {
 		log.Warn("action failed", "err", err)
+		st := audit.StatusError
+		if errors.As(err, &deniedError{}) {
+			st = audit.StatusDenied
+		}
+		s.recordAudit(r, info.Name, action, ref.String(), "", st, err)
 		s.render(w, actionErrorStatus(err), "toast", toast{Error: true, Message: "Could not " + strings.ReplaceAll(action, "-", " ") + " " + ref.String() + ": " + err.Error()})
 		return
 	}
 	log.Info("action performed")
+	s.recordAudit(r, info.Name, action, ref.String(), msg, audit.StatusOK, nil)
 	s.render(w, http.StatusOK, "toast", toast{Message: msg})
 }
 
@@ -516,8 +650,12 @@ func actionErrorStatus(err error) int {
 	}
 }
 
-// identity returns the user and groups set by the authenticating proxy.
+// identity returns the verified user and groups from OIDC context (when
+// enabled) or from headers set by an authenticating proxy.
 func (s *Server) identity(r *http.Request) authz.Identity {
+	if id, ok := authz.IdentityFromContext(r.Context()); ok && id.User != "" {
+		return id
+	}
 	id := authz.Identity{User: s.user(r)}
 	if s.opts.GroupsHeader == "" {
 		return id
@@ -533,8 +671,11 @@ func (s *Server) identity(r *http.Request) authz.Identity {
 	return id
 }
 
-// user returns the authenticated user name set by the proxy, if configured.
+// user returns the authenticated user name set by OIDC or the proxy.
 func (s *Server) user(r *http.Request) string {
+	if id, ok := authz.IdentityFromContext(r.Context()); ok && id.User != "" {
+		return id.User
+	}
 	if s.opts.UserHeader == "" {
 		return ""
 	}
@@ -544,6 +685,9 @@ func (s *Server) user(r *http.Request) string {
 type logsView struct {
 	Kind  flux.Kind
 	Lines []store.LogLine
+	Level string
+	Query string
+	Total int
 	Err   error
 	Now   time.Time
 }
@@ -556,10 +700,17 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	v := logsView{Kind: k, Now: time.Now()}
-	v.Lines, v.Err = s.backend.ControllerLogs(r.Context(), k, r.PathValue("namespace"), r.PathValue("name"))
-	if v.Err != nil {
-		s.log.Warn("reading controller logs", "kind", k.ID, "namespace", r.PathValue("namespace"), "name", r.PathValue("name"), "err", v.Err)
+	be, _ := s.backendFor(r)
+	level := r.URL.Query().Get("level")
+	query := r.URL.Query().Get("q")
+	v := logsView{Kind: k, Level: level, Query: query, Now: time.Now()}
+	lines, err := be.ControllerLogs(r.Context(), k, r.PathValue("namespace"), r.PathValue("name"))
+	v.Err = err
+	if err != nil {
+		s.log.Warn("reading controller logs", "kind", k.ID, "namespace", r.PathValue("namespace"), "name", r.PathValue("name"), "err", err)
+	} else {
+		v.Total = len(lines)
+		v.Lines = store.FilterLogLines(lines, level, query)
 	}
 	s.render(w, http.StatusOK, "logs", v)
 }
@@ -572,8 +723,10 @@ func (s *Server) handleInventory(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	be, _ := s.backendFor(r)
+	clusterQS := s.clusterSuffix(s.selectedCluster(r))
 	namespace, name := r.PathValue("namespace"), r.PathValue("name")
-	detail, err := s.backend.Get(r.Context(), k, namespace, name)
+	detail, err := be.Get(r.Context(), k, namespace, name)
 	switch {
 	case apierrors.IsNotFound(err):
 		http.NotFound(w, r)
@@ -587,8 +740,8 @@ func (s *Server) handleInventory(w http.ResponseWriter, r *http.Request) {
 	for _, g := range detail.Inventory {
 		entries = append(entries, g.Entries...)
 	}
-	health := s.backend.ManagedHealth(r.Context(), entries)
-	s.render(w, http.StatusOK, "inventory", newInventoryView(objectPath(k, namespace, name), detail, true, health))
+	health := be.ManagedHealth(r.Context(), entries)
+	s.render(w, http.StatusOK, "inventory", newInventoryView(objectPath(k, namespace, name), clusterQS, detail, true, health))
 }
 
 type diffView struct {
@@ -603,8 +756,9 @@ func (s *Server) handleDiff(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	be, _ := s.backendFor(r)
 	var v diffView
-	v.Result, v.Err = s.backend.DiffKustomization(r.Context(), r.PathValue("namespace"), r.PathValue("name"))
+	v.Result, v.Err = be.DiffKustomization(r.Context(), r.PathValue("namespace"), r.PathValue("name"))
 	if v.Err != nil {
 		s.log.Warn("diffing kustomization", "namespace", r.PathValue("namespace"), "name", r.PathValue("name"), "err", v.Err)
 	}
@@ -626,14 +780,15 @@ func (s *Server) handleArtifact(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	be, _ := s.backendFor(r)
 	namespace, name := r.PathValue("namespace"), r.PathValue("name")
 	var v artifactView
 	var files []artifact.File
-	v.Artifact, files, v.Err = s.backend.ArtifactFiles(r.Context(), k, namespace, name)
+	v.Artifact, files, v.Err = be.ArtifactFiles(r.Context(), k, namespace, name)
 	if v.Err != nil {
 		s.log.Warn("listing artifact files", "kind", k.ID, "namespace", namespace, "name", name, "err", v.Err)
 	} else {
-		v.Tree, v.Count, v.Total = buildTree(objectPath(k, namespace, name)+"/artifact/file", files)
+		v.Tree, v.Count, v.Total = buildTree(objectPath(k, namespace, name)+"/artifact/file"+s.clusterSuffix(s.selectedCluster(r)), files)
 	}
 	s.render(w, http.StatusOK, "artifact", v)
 }
@@ -650,8 +805,9 @@ func (s *Server) handleArtifactFile(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	be, _ := s.backendFor(r)
 	var v artifactFileView
-	v.Content, v.Err = s.backend.ArtifactFile(r.Context(), k, r.PathValue("namespace"), r.PathValue("name"), r.URL.Query().Get("path"))
+	v.Content, v.Err = be.ArtifactFile(r.Context(), k, r.PathValue("namespace"), r.PathValue("name"), r.URL.Query().Get("path"))
 	status := http.StatusOK
 	if errors.Is(v.Err, artifact.ErrNotFound) {
 		status = http.StatusNotFound
@@ -671,9 +827,10 @@ func (s *Server) handleYAML(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	be, _ := s.backendFor(r)
 	namespace, name := r.PathValue("namespace"), r.PathValue("name")
 	var v yamlView
-	v.YAML, v.Err = s.backend.ObjectYAML(r.Context(), k, namespace, name)
+	v.YAML, v.Err = be.ObjectYAML(r.Context(), k, namespace, name)
 	status := http.StatusOK
 	switch {
 	case apierrors.IsNotFound(v.Err):
@@ -706,24 +863,26 @@ func (s *Server) handleRelease(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store") // neither the browser nor a proxy may keep the values
-	ctx := r.Context()
+	be, info := s.backendFor(r)
+	ctx := authz.WithClusterTier(r.Context(), info.Tier)
 	id := s.identity(r)
 	ref := store.ObjectRef{Kind: helmv2.HelmReleaseKind, Namespace: r.PathValue("namespace"), Name: r.PathValue("name")}
-	log := s.log.With("namespace", ref.Namespace, "name", ref.Name, "user", id.User)
+	log := s.log.With("cluster", info.Name, "namespace", ref.Namespace, "name", ref.Name, "user", id.User)
 	var v releaseView
 
-	if s.opts.UserHeader != "" && id.User == "" {
+	if s.requireUserHeader(id) {
 		v.Err = errors.New("not authenticated: the " + s.opts.UserHeader + " header is missing")
 		s.render(w, http.StatusUnauthorized, "release", v)
 		return
 	}
 	if err := s.authorize(ctx, id, authz.VerbInspect, ref); err != nil {
 		log.Warn("reading Helm release refused", "err", err)
+		s.recordAudit(r, info.Name, "inspect", ref.String(), "", audit.StatusDenied, err)
 		v.Err = err
 		s.render(w, actionErrorStatus(err), "release", v)
 		return
 	}
-	v.Content, v.Err = s.backend.HelmReleaseContent(ctx, ref.Namespace, ref.Name)
+	v.Content, v.Err = be.HelmReleaseContent(ctx, ref.Namespace, ref.Name)
 	if v.Err != nil {
 		if !errors.Is(v.Err, store.ErrNoRelease) {
 			log.Warn("reading Helm release", "err", v.Err)
@@ -732,6 +891,7 @@ func (s *Server) handleRelease(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	log.Info("Helm release read") // values may hold credentials: keep track of who read them
+	s.recordAudit(r, info.Name, "inspect", ref.String(), "read Helm release values & manifest", audit.StatusOK, nil)
 	v.Values, v.ValuesTruncated = truncate(v.Content.Values, maxReleaseView)
 	v.Manifest, v.ManifestTruncated = truncate(v.Content.Manifest, maxReleaseView)
 	v.ManifestSize = int64(len(v.Content.Manifest))
@@ -754,6 +914,14 @@ func objectPath(k flux.Kind, namespace, name string) string {
 }
 
 func (s *Server) handleReadyz(w http.ResponseWriter, _ *http.Request) {
+	if s.opts.Clusters != nil {
+		if !s.opts.Clusters.Ready() {
+			http.Error(w, "caches not synced", http.StatusServiceUnavailable)
+			return
+		}
+		_, _ = w.Write([]byte("ok"))
+		return
+	}
 	if !s.backend.Ready() {
 		http.Error(w, "caches not synced", http.StatusServiceUnavailable)
 		return

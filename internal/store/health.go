@@ -14,7 +14,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	"github.com/mycroft/fluxcd-ui/internal/flux"
+	"github.com/jaredpricedev/fluxcd-ui/internal/flux"
 )
 
 // Health is the state of an object managed by a Kustomization or HelmRelease.

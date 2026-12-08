@@ -22,10 +22,10 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
-	"github.com/mycroft/fluxcd-ui/internal/artifact"
-	"github.com/mycroft/fluxcd-ui/internal/diff"
-	"github.com/mycroft/fluxcd-ui/internal/flux"
-	"github.com/mycroft/fluxcd-ui/internal/store"
+	"github.com/jaredpricedev/fluxcd-ui/internal/artifact"
+	"github.com/jaredpricedev/fluxcd-ui/internal/diff"
+	"github.com/jaredpricedev/fluxcd-ui/internal/flux"
+	"github.com/jaredpricedev/fluxcd-ui/internal/store"
 )
 
 func ready() []metav1.Condition {

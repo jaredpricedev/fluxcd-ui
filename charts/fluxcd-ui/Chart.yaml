@@ -4,9 +4,9 @@ description: A web UI listing Flux objects and their reconciliation state.
 type: application
 version: 0.1.0
 appVersion: "0.1.0"
-home: https://git.mkz.me/mycroft/fluxcd-ui
+home: https://github.com/jaredpricedev/fluxcd-ui
 sources:
-  - https://git.mkz.me/mycroft/fluxcd-ui
+  - https://github.com/jaredpricedev/fluxcd-ui
 keywords:
   - flux
   - fluxcd

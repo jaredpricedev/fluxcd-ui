@@ -15,12 +15,21 @@ rules:
   - apiGroups: ["kustomize.toolkit.fluxcd.io"]
     resources: ["kustomizations"]
     verbs: ["get", "list", "watch"]
-  # Events about Flux objects, shown in the detail drawer.
+  - apiGroups: ["image.toolkit.fluxcd.io"]
+    resources: ["imagerepositories", "imagepolicies", "imageupdateautomations"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["notification.toolkit.fluxcd.io"]
+    resources: ["providers", "alerts", "receivers"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["fluxcd.controlplane.io"]
+    resources: ["fluxinstances", "resourcesets", "resourcesetinputproviders"]
+    verbs: ["get", "list", "watch"]
+  # Events about Flux objects and managed workloads.
   - apiGroups: [""]
     resources: ["events"]
     verbs: ["get", "list", "watch"]
   {{- if .Values.actions.enabled }}
-  # Suspend/resume (spec.suspend) and reconcile (annotations).
+  # Suspend/resume, reconcile, force-reconcile, reset, and OCI ref promotion.
   - apiGroups: ["source.toolkit.fluxcd.io"]
     resources: ["gitrepositories", "ocirepositories", "buckets", "helmrepositories", "helmcharts"]
     verbs: ["patch"]
@@ -30,9 +39,21 @@ rules:
   - apiGroups: ["kustomize.toolkit.fluxcd.io"]
     resources: ["kustomizations"]
     verbs: ["patch"]
+  - apiGroups: ["image.toolkit.fluxcd.io"]
+    resources: ["imagerepositories", "imagepolicies", "imageupdateautomations"]
+    verbs: ["patch"]
+  - apiGroups: ["notification.toolkit.fluxcd.io"]
+    resources: ["providers", "alerts", "receivers"]
+    verbs: ["patch"]
+  - apiGroups: ["fluxcd.controlplane.io"]
+    resources: ["fluxinstances", "resourcesets", "resourcesetinputproviders"]
+    verbs: ["patch"]
+  # Rollout restart for managed workloads.
+  - apiGroups: ["apps"]
+    resources: ["deployments", "statefulsets", "daemonsets"]
+    verbs: ["patch"]
   {{- end }}
   {{- if eq .Values.authorization.mode "rbac" }}
-  # Asking the API server whether a user may act (authorization.mode=rbac).
   - apiGroups: ["authorization.k8s.io"]
     resources: ["subjectaccessreviews"]
     verbs: ["create"]
@@ -52,4 +73,34 @@ subjects:
   - kind: ServiceAccount
     name: {{ include "fluxcd-ui.serviceAccountName" . }}
     namespace: {{ .Release.Namespace }}
+{{- if .Values.multiCluster.secretDiscovery.enabled }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "fluxcd-ui.fullname" . }}-cluster-secrets
+  namespace: {{ .Values.multiCluster.secretDiscovery.namespace | default .Release.Namespace }}
+  labels:
+    {{- include "fluxcd-ui.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "fluxcd-ui.fullname" . }}-cluster-secrets
+  namespace: {{ .Values.multiCluster.secretDiscovery.namespace | default .Release.Namespace }}
+  labels:
+    {{- include "fluxcd-ui.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "fluxcd-ui.fullname" . }}-cluster-secrets
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "fluxcd-ui.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}
 {{- end }}

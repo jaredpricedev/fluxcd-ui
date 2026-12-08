@@ -18,7 +18,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	"github.com/mycroft/fluxcd-ui/internal/flux"
+	"github.com/jaredpricedev/fluxcd-ui/internal/flux"
 )
 
 var (
@@ -175,11 +175,107 @@ func sourceRefs(ref ObjectRef) []ObjectRef {
 	return nil
 }
 
+// ForceReconcile sets both reconcile.fluxcd.io/requestedAt and
+// reconcile.fluxcd.io/forceAt (equivalent to `flux reconcile --force`).
+func (s *Store) ForceReconcile(ctx context.Context, k flux.Kind, namespace, name string) error {
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	patch, err := json.Marshal(map[string]any{
+		"metadata": map[string]any{
+			"annotations": map[string]string{
+				meta.ReconcileRequestAnnotation: now,
+				"reconcile.fluxcd.io/forceAt":   now,
+			},
+		},
+	})
+	if err != nil {
+		return err
+	}
+	return s.patch(ctx, ObjectRef{Kind: k.GVK.Kind, Namespace: namespace, Name: name}, patch)
+}
+
+// ResetHelmRelease sets reconcile.fluxcd.io/resetAt and requestedAt (equivalent
+// to `flux reconcile helmrelease --reset`) to rescue a HelmRelease whose
+// remediation retries are exhausted.
+func (s *Store) ResetHelmRelease(ctx context.Context, namespace, name string) error {
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	patch, err := json.Marshal(map[string]any{
+		"metadata": map[string]any{
+			"annotations": map[string]string{
+				meta.ReconcileRequestAnnotation: now,
+				"reconcile.fluxcd.io/resetAt":   now,
+			},
+		},
+	})
+	if err != nil {
+		return err
+	}
+	return s.patch(ctx, ObjectRef{Kind: helmv2.HelmReleaseKind, Namespace: namespace, Name: name}, patch)
+}
+
+// PatchOCIRef updates an OCIRepository's spec.ref (tag, semver, or digest)
+// and triggers an immediate reconciliation.
+func (s *Store) PatchOCIRef(ctx context.Context, namespace, name, tag, semverExpr, digest string) error {
+	ref := map[string]any{
+		"tag":    nil,
+		"semver": nil,
+		"digest": nil,
+	}
+	if tag != "" {
+		ref["tag"] = tag
+	}
+	if semverExpr != "" {
+		ref["semver"] = semverExpr
+	}
+	if digest != "" {
+		ref["digest"] = digest
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	patch, err := json.Marshal(map[string]any{
+		"metadata": map[string]any{
+			"annotations": map[string]string{meta.ReconcileRequestAnnotation: now},
+		},
+		"spec": map[string]any{
+			"ref": ref,
+		},
+	})
+	if err != nil {
+		return err
+	}
+	return s.patch(ctx, ObjectRef{Kind: sourcev1.OCIRepositoryKind, Namespace: namespace, Name: name}, patch)
+}
+
+// PatchHelmReleaseChartVersion updates a HelmRelease's spec.chart.spec.version
+// and triggers an immediate reconciliation.
+func (s *Store) PatchHelmReleaseChartVersion(ctx context.Context, namespace, name, version string) error {
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	patch, err := json.Marshal(map[string]any{
+		"metadata": map[string]any{
+			"annotations": map[string]string{meta.ReconcileRequestAnnotation: now},
+		},
+		"spec": map[string]any{
+			"chart": map[string]any{
+				"spec": map[string]any{
+					"version": version,
+				},
+			},
+		},
+	})
+	if err != nil {
+		return err
+	}
+	return s.patch(ctx, ObjectRef{Kind: helmv2.HelmReleaseKind, Namespace: namespace, Name: name}, patch)
+}
+
 // patch applies a JSON merge patch to a Flux object.
 func (s *Store) patch(ctx context.Context, ref ObjectRef, patch []byte) error {
 	gvk, ok := kindGVKs[ref.Kind]
 	if !ok {
 		return fmt.Errorf("unsupported kind %q", ref.Kind)
+	}
+	if k, found := flux.KindByGroupKind(gvk.Group, gvk.Kind); found {
+		if discovered := s.State(k.ID).GVK; discovered.Version != "" {
+			gvk = discovered
+		}
 	}
 	obj := &unstructured.Unstructured{}
 	obj.SetGroupVersionKind(gvk)

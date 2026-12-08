@@ -80,7 +80,7 @@ formatters:
   settings:
     goimports:
       local-prefixes:
-        - github.com/mycroft/fluxcd-ui
+        - github.com/jaredpricedev/fluxcd-ui
   exclusions:
     generated: lax
     paths:

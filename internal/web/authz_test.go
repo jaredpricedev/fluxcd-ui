@@ -13,8 +13,8 @@ import (
 	sourcev1 "github.com/fluxcd/source-controller/api/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	"github.com/mycroft/fluxcd-ui/internal/authz"
-	"github.com/mycroft/fluxcd-ui/internal/store"
+	"github.com/jaredpricedev/fluxcd-ui/internal/authz"
+	"github.com/jaredpricedev/fluxcd-ui/internal/store"
 )
 
 // fakeAuthorizer allows "<group> <verb> <Kind> <namespace>" combinations.

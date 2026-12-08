@@ -1,0 +1,716 @@
+package web
+
+import (
+	"cmp"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/jaredpricedev/fluxcd-ui/internal/audit"
+	"github.com/jaredpricedev/fluxcd-ui/internal/authz"
+	"github.com/jaredpricedev/fluxcd-ui/internal/cluster"
+	"github.com/jaredpricedev/fluxcd-ui/internal/flux"
+	"github.com/jaredpricedev/fluxcd-ui/internal/promote"
+	"github.com/jaredpricedev/fluxcd-ui/internal/store"
+)
+
+// Optional capability interfaces implemented by *store.Store.
+type diagnosticBackend interface {
+	Diagnose(ctx context.Context, k flux.Kind, namespace, name string) *store.Diagnosis
+}
+
+type topologyBackend interface {
+	Topology(ctx context.Context, namespace string, onlyFailing bool) *store.TopologyGraph
+}
+
+type workloadBackend interface {
+	ControllerHealth(ctx context.Context) ([]store.ControllerStatus, error)
+	WorkloadPods(ctx context.Context, kind, namespace, name string) (*store.WorkloadDetail, error)
+	PodLogs(ctx context.Context, namespace, pod, container string, previous bool, tail int64) (string, error)
+	RolloutRestart(ctx context.Context, kind, namespace, name string) error
+}
+
+type helmDiffBackend interface {
+	HelmReleaseDiff(ctx context.Context, namespace, name string, fromRev, toRev int) (*store.ReleaseDiff, error)
+}
+
+type rescueActionsBackend interface {
+	ForceReconcile(ctx context.Context, k flux.Kind, namespace, name string) error
+	ResetHelmRelease(ctx context.Context, namespace, name string) error
+}
+
+// navPage holds shared chrome data for every full-page view.
+type navPage struct {
+	ActiveNav   string // "overview", "topology", "promotions", "automation", "audit"
+	Version     string
+	User        string
+	UserRole    string
+	SignOutURL  string
+	Theme       string
+	Cluster     string
+	ClusterInfo cluster.Info
+	Clusters    []cluster.Info
+	MultiCluster bool
+}
+
+func (s *Server) buildNav(r *http.Request, active string) navPage {
+	id := s.identity(r)
+	signOut := s.opts.SignOutURL
+	if s.opts.OIDCEnabled {
+		signOut = "/auth/logout"
+	}
+	role := ""
+	if s.opts.GroupRoles != nil && id.User != "" {
+		role = s.opts.GroupRoles.RoleOf(id)
+	}
+	np := navPage{
+		ActiveNav:  active,
+		Version:    s.opts.Version,
+		User:       id.User,
+		UserRole:   role,
+		SignOutURL: signOut,
+		Theme:      theme(r),
+	}
+	if s.opts.Clusters != nil {
+		np.Clusters = s.opts.Clusters.Clusters()
+		np.MultiCluster = len(np.Clusters) > 1
+		name := s.selectedCluster(r)
+		np.Cluster = name
+		for _, ci := range np.Clusters {
+			if ci.Name == name {
+				np.ClusterInfo = ci
+				break
+			}
+		}
+	}
+	return np
+}
+
+func (s *Server) selectedCluster(r *http.Request) string {
+	if s.opts.Clusters == nil {
+		return ""
+	}
+	if c := strings.TrimSpace(r.URL.Query().Get("cluster")); c != "" {
+		if _, ok := s.opts.Clusters.Get(c); ok {
+			return c
+		}
+	}
+	return s.opts.Clusters.DefaultName()
+}
+
+func (s *Server) backendFor(r *http.Request) (Backend, cluster.Info) {
+	if s.opts.Clusters != nil {
+		name := s.selectedCluster(r)
+		if cl, ok := s.opts.Clusters.Get(name); ok && cl.Store != nil {
+			info := cluster.Info{
+				Name:        cl.Config.Name,
+				DisplayName: cl.Config.DisplayName,
+				Tier:        cl.Config.Tier,
+				Order:       cl.Config.Order,
+				OCITag:      cl.Config.OCITag,
+				GitRepo:     cl.Config.GitRepo,
+				GitBranch:   cl.Config.GitBranch,
+				GitPath:     cl.Config.GitPath,
+				Connected:   cl.Connected,
+				Freeze:      s.opts.Clusters.FreezeOf(name),
+			}
+			return cl.Store, info
+		}
+	}
+	return s.backend, cluster.Info{Name: "default", DisplayName: "Cluster", Tier: "dev", Connected: true}
+}
+
+func (s *Server) clusterSuffix(clusterName string) string {
+	if clusterName == "" || s.opts.Clusters == nil || len(s.opts.Clusters.Clusters()) <= 1 {
+		return ""
+	}
+	return "?cluster=" + clusterName
+}
+
+func (s *Server) recordAudit(r *http.Request, clusterName, action, target, detail string, status audit.Status, err error) {
+	if s.opts.Audit == nil {
+		return
+	}
+	id := s.identity(r)
+	errStr := ""
+	if err != nil {
+		errStr = err.Error()
+	}
+	s.opts.Audit.Record(audit.Entry{
+		User:    cmp.Or(id.User, "anonymous"),
+		Groups:  id.Groups,
+		Cluster: cmp.Or(clusterName, "default"),
+		Action:  action,
+		Target:  target,
+		Detail:  detail,
+		Status:  status,
+		Error:   errStr,
+	})
+}
+
+// --- Topology DAG View ---
+
+type topologyPage struct {
+	navPage
+	Graph       *store.TopologyGraph
+	Namespace   string
+	Namespaces  []string
+	OnlyFailing bool
+}
+
+func (s *Server) handleTopology(w http.ResponseWriter, r *http.Request) {
+	be, info := s.backendFor(r)
+	ns := r.URL.Query().Get("ns")
+	onlyFailing := r.URL.Query().Get("failing") == "1"
+
+	tp := topologyPage{
+		navPage:     s.buildNav(r, "topology"),
+		Namespace:   ns,
+		OnlyFailing: onlyFailing,
+	}
+	_ = info
+	if tb, ok := be.(topologyBackend); ok {
+		tp.Graph = tb.Topology(r.Context(), ns, onlyFailing)
+	}
+	tp.Namespaces = s.collectNamespaces(r.Context(), be)
+	s.render(w, http.StatusOK, "topology-page", tp)
+}
+
+// --- Promotions Matrix & Freeze Windows ---
+
+type promotionsPage struct {
+	navPage
+	Matrix     *promote.Matrix
+	CanPromote bool
+	CanFreeze  bool
+}
+
+func (s *Server) handlePromotions(w http.ResponseWriter, r *http.Request) {
+	nav := s.buildNav(r, "promotions")
+	mgr := s.opts.Clusters
+	if mgr == nil {
+		// Wrap single store in an ephemeral 1-cluster manager so /promotions still works.
+		mgr = cluster.NewManager(s.broker, s.log)
+		if st, ok := s.backend.(*store.Store); ok {
+			mgr.Add(cluster.ClusterConfig{Name: "default", DisplayName: "Cluster", Tier: "dev"}, st, nil)
+		}
+	}
+	ociReady := s.opts.OCIPromoter != nil && s.opts.OCIPromoter.Ready()
+	gitReady := s.opts.GitPromoter != nil && s.opts.GitPromoter.Ready()
+
+	ref := store.ObjectRef{Kind: "OCIRepository", Namespace: "flux-system", Name: "*"}
+	pp := promotionsPage{
+		navPage:    nav,
+		Matrix:     promote.BuildMatrix(r.Context(), mgr, ociReady, gitReady),
+		CanPromote: s.opts.Actions && s.allowed(r, authz.VerbPromote, ref),
+		CanFreeze:  s.opts.Actions && s.allowed(r, authz.VerbFreeze, ref),
+	}
+	s.render(w, http.StatusOK, "promotions-page", pp)
+}
+
+type promotePreviewData struct {
+	Plan       *promote.Plan
+	CanPromote bool
+	Err        error
+}
+
+func (s *Server) handlePromotePreview(w http.ResponseWriter, r *http.Request) {
+	if s.opts.Clusters == nil {
+		s.render(w, http.StatusBadRequest, "promote-modal", promotePreviewData{Err: errors.New("multi-cluster manager not configured")})
+		return
+	}
+	q := r.URL.Query()
+	ociReady := s.opts.OCIPromoter != nil && s.opts.OCIPromoter.Ready()
+	gitReady := s.opts.GitPromoter != nil && s.opts.GitPromoter.Ready()
+
+	plan, err := promote.BuildPlan(r.Context(), s.opts.Clusters,
+		q.Get("kind"), q.Get("ns"), q.Get("name"), q.Get("from"), q.Get("to"), ociReady, gitReady)
+	data := promotePreviewData{Plan: plan, Err: err}
+	if err == nil {
+		ctx := authz.WithClusterTier(r.Context(), plan.ToTier)
+		ref := store.ObjectRef{Kind: plan.Kind, Namespace: plan.Namespace, Name: plan.Name}
+		data.CanPromote = s.opts.Actions && s.allowedCtx(ctx, r, authz.VerbPromote, ref)
+	}
+	s.render(w, http.StatusOK, "promote-modal", data)
+}
+
+func (s *Server) handlePromoteExecute(w http.ResponseWriter, r *http.Request) {
+	if !s.opts.Actions {
+		s.render(w, http.StatusForbidden, "toast", toast{Error: true, Message: "Actions are disabled (start fluxcd-ui with --enable-actions)."})
+		return
+	}
+	if s.opts.Clusters == nil {
+		s.render(w, http.StatusBadRequest, "toast", toast{Error: true, Message: "Multi-cluster manager not configured."})
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		s.render(w, http.StatusBadRequest, "toast", toast{Error: true, Message: "Invalid form payload."})
+		return
+	}
+	kindID := r.FormValue("kind")
+	ns := r.FormValue("ns")
+	name := r.FormValue("name")
+	fromCluster := r.FormValue("from")
+	toCluster := r.FormValue("to")
+	mode := r.FormValue("mode")
+	forceFrozen := r.FormValue("override_freeze") == "1"
+
+	ociReady := s.opts.OCIPromoter != nil && s.opts.OCIPromoter.Ready()
+	gitReady := s.opts.GitPromoter != nil && s.opts.GitPromoter.Ready()
+	plan, err := promote.BuildPlan(r.Context(), s.opts.Clusters, kindID, ns, name, fromCluster, toCluster, ociReady, gitReady)
+	if err != nil {
+		s.render(w, http.StatusBadRequest, "toast", toast{Error: true, Message: err.Error()})
+		return
+	}
+
+	id := s.identity(r)
+	if s.requireUserHeader(id) {
+		s.render(w, http.StatusUnauthorized, "toast", toast{Error: true, Message: "Not authenticated."})
+		return
+	}
+	authCtx := authz.WithClusterTier(r.Context(), plan.ToTier)
+	ref := store.ObjectRef{Kind: plan.Kind, Namespace: ns, Name: name}
+	if err := s.authorize(authCtx, id, authz.VerbPromote, ref); err != nil {
+		s.recordAudit(r, toCluster, "promote", ref.String(), fmt.Sprintf("%s -> %s (%s)", plan.ToVersion, plan.FromVersion, mode), audit.StatusDenied, err)
+		s.render(w, http.StatusForbidden, "toast", toast{Error: true, Message: err.Error()})
+		return
+	}
+	if plan.ToFrozen && !forceFrozen {
+		s.render(w, http.StatusConflict, "toast", toast{Error: true, Message: fmt.Sprintf("Cluster %s is frozen! Unfreeze it before promoting.", toCluster)})
+		return
+	}
+
+	var detail string
+	switch mode {
+	case "oci-retag":
+		if !ociReady {
+			err = errors.New("OCI registry credentials not configured")
+		} else {
+			srcRef := cmp.Or(plan.FromDigest, plan.FromVersion)
+			var dig string
+			dig, err = s.opts.OCIPromoter.Retag(r.Context(), plan.OCIURL, srcRef, plan.TargetOCITag)
+			if err == nil {
+				if toCl, ok := s.opts.Clusters.Get(toCluster); ok && toCl.Store != nil {
+					_ = toCl.Store.RequestReconcile(r.Context(), []store.ObjectRef{ref})
+				}
+				detail = fmt.Sprintf("Re-tagged %s:%s -> :%s (%s) and reconciled %s", plan.OCIURL, plan.FromVersion, plan.TargetOCITag, flux.ShortRevision(dig), toCluster)
+			}
+		}
+	case "git-pr":
+		if !gitReady {
+			err = errors.New("Git PR promotion not configured (--git-provider / --git-token)")
+		} else {
+			var pr *promote.PRResult
+			pr, err = s.opts.GitPromoter.OpenPromotionPR(r.Context(), plan, id.User)
+			if err == nil {
+				detail = fmt.Sprintf("Opened promotion PR #%d (%s): %s", pr.Number, pr.Branch, pr.URL)
+			}
+		}
+	case "cluster-patch":
+		toCl, ok := s.opts.Clusters.Get(toCluster)
+		if !ok || toCl.Store == nil {
+			err = fmt.Errorf("target cluster %q unavailable", toCluster)
+		} else if plan.KindID == "ocirepositories" {
+			err = toCl.Store.PatchOCIRef(r.Context(), ns, name, plan.FromVersion, "", "")
+			detail = fmt.Sprintf("Patched %s in %s to tag %s (from %s)", ref.String(), toCluster, plan.FromVersion, fromCluster)
+		} else if plan.KindID == "helmreleases" {
+			err = toCl.Store.PatchHelmReleaseChartVersion(r.Context(), ns, name, plan.FromVersion)
+			detail = fmt.Sprintf("Patched %s in %s to chart version %s (from %s)", ref.String(), toCluster, plan.FromVersion, fromCluster)
+		} else {
+			err = fmt.Errorf("direct patch unsupported for %s", plan.Kind)
+		}
+	default:
+		err = fmt.Errorf("unknown promotion mode %q", mode)
+	}
+
+	if err != nil {
+		s.recordAudit(r, toCluster, "promote", ref.String(), mode, audit.StatusError, err)
+		s.render(w, http.StatusInternalServerError, "toast", toast{Error: true, Message: "Promotion failed: " + err.Error()})
+		return
+	}
+	s.recordAudit(r, toCluster, "promote", ref.String(), detail, audit.StatusOK, nil)
+	w.Header().Set("HX-Refresh", "true")
+	s.render(w, http.StatusOK, "toast", toast{Message: detail})
+}
+
+func (s *Server) handleClusterFreeze(w http.ResponseWriter, r *http.Request) {
+	if !s.opts.Actions || s.opts.Clusters == nil {
+		s.render(w, http.StatusForbidden, "toast", toast{Error: true, Message: "Freeze actions require --enable-actions."})
+		return
+	}
+	name := r.PathValue("cluster")
+	cl, ok := s.opts.Clusters.Get(name)
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	id := s.identity(r)
+	authCtx := authz.WithClusterTier(r.Context(), cl.Config.Tier)
+	ref := store.ObjectRef{Kind: "Kustomization", Namespace: "*", Name: name}
+	if err := s.authorize(authCtx, id, authz.VerbFreeze, ref); err != nil {
+		s.recordAudit(r, name, "freeze", "cluster/"+name, "", audit.StatusDenied, err)
+		s.render(w, http.StatusForbidden, "toast", toast{Error: true, Message: err.Error()})
+		return
+	}
+	_ = r.ParseForm()
+	reason := r.FormValue("reason")
+	dur, _ := time.ParseDuration(r.FormValue("duration"))
+	fs, err := s.opts.Clusters.Freeze(r.Context(), name, reason, id.User, dur)
+	if err != nil {
+		s.recordAudit(r, name, "freeze", "cluster/"+name, reason, audit.StatusError, err)
+		s.render(w, http.StatusInternalServerError, "toast", toast{Error: true, Message: "Freeze failed: " + err.Error()})
+		return
+	}
+	detail := fmt.Sprintf("Frozen %s (%d resources suspended): %s", name, len(fs.Targets), fs.Reason)
+	s.recordAudit(r, name, "freeze", "cluster/"+name, detail, audit.StatusOK, nil)
+	w.Header().Set("HX-Refresh", "true")
+	s.render(w, http.StatusOK, "toast", toast{Message: detail})
+}
+
+func (s *Server) handleClusterUnfreeze(w http.ResponseWriter, r *http.Request) {
+	if !s.opts.Actions || s.opts.Clusters == nil {
+		s.render(w, http.StatusForbidden, "toast", toast{Error: true, Message: "Freeze actions require --enable-actions."})
+		return
+	}
+	name := r.PathValue("cluster")
+	cl, ok := s.opts.Clusters.Get(name)
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	id := s.identity(r)
+	authCtx := authz.WithClusterTier(r.Context(), cl.Config.Tier)
+	ref := store.ObjectRef{Kind: "Kustomization", Namespace: "*", Name: name}
+	if err := s.authorize(authCtx, id, authz.VerbFreeze, ref); err != nil {
+		s.recordAudit(r, name, "unfreeze", "cluster/"+name, "", audit.StatusDenied, err)
+		s.render(w, http.StatusForbidden, "toast", toast{Error: true, Message: err.Error()})
+		return
+	}
+	n, err := s.opts.Clusters.Unfreeze(r.Context(), name)
+	if err != nil {
+		s.recordAudit(r, name, "unfreeze", "cluster/"+name, "", audit.StatusError, err)
+		s.render(w, http.StatusInternalServerError, "toast", toast{Error: true, Message: "Unfreeze failed: " + err.Error()})
+		return
+	}
+	detail := fmt.Sprintf("Unfroze %s (%d resources resumed).", name, n)
+	s.recordAudit(r, name, "unfreeze", "cluster/"+name, detail, audit.StatusOK, nil)
+	w.Header().Set("HX-Refresh", "true")
+	s.render(w, http.StatusOK, "toast", toast{Message: detail})
+}
+
+// --- Automation, Notifications & Flux Operator View ---
+
+type automationPage struct {
+	navPage
+	Sections []section
+}
+
+func (s *Server) handleAutomation(w http.ResponseWriter, r *http.Request) {
+	be, _ := s.backendFor(r)
+	ap := automationPage{navPage: s.buildNav(r, "automation")}
+	f := parseFilter(r)
+	for _, k := range flux.KindsByCategory(flux.CategoryAutomation, flux.CategoryNotifications, flux.CategoryOperator) {
+		sec, _ := s.loadSectionWith(r.Context(), be, k, f)
+		ap.Sections = append(ap.Sections, sec)
+	}
+	s.render(w, http.StatusOK, "automation-page", ap)
+}
+
+// --- Audit & Activity View ---
+
+type auditPage struct {
+	navPage
+	Entries []audit.Entry
+	All     bool
+}
+
+func (s *Server) handleAudit(w http.ResponseWriter, r *http.Request) {
+	nav := s.buildNav(r, "audit")
+	all := r.URL.Query().Get("all") == "1"
+	filterCluster := nav.Cluster
+	if all {
+		filterCluster = ""
+	}
+	var entries []audit.Entry
+	if s.opts.Audit != nil {
+		entries = s.opts.Audit.List(filterCluster, 200)
+	}
+	s.render(w, http.StatusOK, "audit-page", auditPage{
+		navPage: nav,
+		Entries: entries,
+		All:     all,
+	})
+}
+
+// --- Workload / Pod Drilldown, Pod Logs & Rollout Restart ---
+
+type workloadView struct {
+	Cluster    string
+	Detail     *store.WorkloadDetail
+	CanRestart bool
+	Err        error
+}
+
+func (s *Server) handleWorkload(w http.ResponseWriter, r *http.Request) {
+	be, info := s.backendFor(r)
+	wb, ok := be.(workloadBackend)
+	if !ok {
+		s.render(w, http.StatusOK, "workload-detail", workloadView{Err: errors.New("workload inspection is not available")})
+		return
+	}
+	wkind := r.PathValue("wkind")
+	wns := r.PathValue("wns")
+	wname := r.PathValue("wname")
+	det, err := wb.WorkloadPods(r.Context(), wkind, wns, wname)
+	authCtx := authz.WithClusterTier(r.Context(), info.Tier)
+	canRestart := s.opts.Actions && s.allowedCtx(authCtx, r, authz.VerbRestart, store.ObjectRef{Kind: wkind, Namespace: wns, Name: wname})
+	s.render(w, http.StatusOK, "workload-detail", workloadView{
+		Cluster:    s.selectedCluster(r),
+		Detail:     det,
+		CanRestart: canRestart,
+		Err:        err,
+	})
+}
+
+type podLogsView struct {
+	Pod       string
+	Container string
+	Previous  bool
+	Logs      string
+	Err       error
+}
+
+func (s *Server) handlePodLogs(w http.ResponseWriter, r *http.Request) {
+	be, _ := s.backendFor(r)
+	wb, ok := be.(workloadBackend)
+	if !ok {
+		s.render(w, http.StatusOK, "pod-logs", podLogsView{Err: errors.New("pod logs unavailable")})
+		return
+	}
+	q := r.URL.Query()
+	ns, pod, container := q.Get("ns"), q.Get("pod"), q.Get("container")
+	prev := q.Get("previous") == "1"
+	logs, err := wb.PodLogs(r.Context(), ns, pod, container, prev, 300)
+	s.render(w, http.StatusOK, "pod-logs", podLogsView{
+		Pod: pod, Container: container, Previous: prev, Logs: logs, Err: err,
+	})
+}
+
+func (s *Server) handleWorkloadRestart(w http.ResponseWriter, r *http.Request) {
+	if !s.opts.Actions {
+		s.render(w, http.StatusForbidden, "toast", toast{Error: true, Message: "Actions are disabled."})
+		return
+	}
+	be, info := s.backendFor(r)
+	wb, ok := be.(workloadBackend)
+	if !ok {
+		s.render(w, http.StatusNotImplemented, "toast", toast{Error: true, Message: "Workload restart unavailable."})
+		return
+	}
+	wkind, wns, wname := r.PathValue("wkind"), r.PathValue("wns"), r.PathValue("wname")
+	id := s.identity(r)
+	authCtx := authz.WithClusterTier(r.Context(), info.Tier)
+	ref := store.ObjectRef{Kind: wkind, Namespace: wns, Name: wname}
+	if err := s.authorize(authCtx, id, authz.VerbRestart, ref); err != nil {
+		s.recordAudit(r, info.Name, "restart", ref.String(), "", audit.StatusDenied, err)
+		s.render(w, http.StatusForbidden, "toast", toast{Error: true, Message: err.Error()})
+		return
+	}
+	if err := wb.RolloutRestart(r.Context(), wkind, wns, wname); err != nil {
+		s.recordAudit(r, info.Name, "restart", ref.String(), "", audit.StatusError, err)
+		s.render(w, http.StatusInternalServerError, "toast", toast{Error: true, Message: "Restart failed: " + err.Error()})
+		return
+	}
+	msg := fmt.Sprintf("Triggered rollout restart for %s %s/%s.", wkind, wns, wname)
+	s.recordAudit(r, info.Name, "restart", ref.String(), msg, audit.StatusOK, nil)
+	s.render(w, http.StatusOK, "toast", toast{Message: msg})
+}
+
+// --- HelmRelease Revision-to-Revision Diff ---
+
+type releaseDiffView struct {
+	Diff *store.ReleaseDiff
+	Err  error
+}
+
+func (s *Server) handleReleaseDiff(w http.ResponseWriter, r *http.Request) {
+	if !s.opts.ReleaseContent {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	be, info := s.backendFor(r)
+	hb, ok := be.(helmDiffBackend)
+	if !ok {
+		s.render(w, http.StatusOK, "release-diff", releaseDiffView{Err: errors.New("Helm revision diff unavailable")})
+		return
+	}
+	ns, name := r.PathValue("namespace"), r.PathValue("name")
+	id := s.identity(r)
+	if s.requireUserHeader(id) {
+		s.render(w, http.StatusUnauthorized, "release-diff", releaseDiffView{Err: errors.New("not authenticated")})
+		return
+	}
+	ref := store.ObjectRef{Kind: "HelmRelease", Namespace: ns, Name: name}
+	if err := s.authorize(authz.WithClusterTier(r.Context(), info.Tier), id, authz.VerbInspect, ref); err != nil {
+		s.render(w, http.StatusForbidden, "release-diff", releaseDiffView{Err: err})
+		return
+	}
+	fromRev, _ := strconv.Atoi(r.URL.Query().Get("from"))
+	toRev, _ := strconv.Atoi(r.URL.Query().Get("to"))
+	if fromRev <= 0 || toRev <= 0 {
+		s.render(w, http.StatusBadRequest, "release-diff", releaseDiffView{Err: errors.New("specify valid ?from= and ?to= revision numbers")})
+		return
+	}
+	d, err := hb.HelmReleaseDiff(r.Context(), ns, name, fromRev, toRev)
+	s.render(w, http.StatusOK, "release-diff", releaseDiffView{Diff: d, Err: err})
+}
+
+// --- Bulk Actions ---
+
+func (s *Server) handleBulkAction(w http.ResponseWriter, r *http.Request) {
+	if !s.opts.Actions {
+		s.render(w, http.StatusForbidden, "toast", toast{Error: true, Message: "Actions are disabled."})
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		s.render(w, http.StatusBadRequest, "toast", toast{Error: true, Message: "Invalid request."})
+		return
+	}
+	action := r.PathValue("action")
+	items := r.Form["item"] // format: kindID/namespace/name
+	if len(items) == 0 {
+		s.render(w, http.StatusBadRequest, "toast", toast{Error: true, Message: "No objects selected."})
+		return
+	}
+	be, info := s.backendFor(r)
+	id := s.identity(r)
+	if s.requireUserHeader(id) {
+		s.render(w, http.StatusUnauthorized, "toast", toast{Error: true, Message: "Not authenticated."})
+		return
+	}
+	authCtx := authz.WithClusterTier(r.Context(), info.Tier)
+	okCount, failCount := 0, 0
+	for _, raw := range items {
+		parts := strings.SplitN(raw, "/", 3)
+		if len(parts) != 3 {
+			continue
+		}
+		k, ok := flux.KindByID(parts[0])
+		if !ok {
+			continue
+		}
+		ns, name := parts[1], parts[2]
+		ref := store.ObjectRef{Kind: k.GVK.Kind, Namespace: ns, Name: name}
+		var err error
+		switch action {
+		case "reconcile":
+			if err = s.authorize(authCtx, id, authz.VerbReconcile, ref); err == nil {
+				var refs []store.ObjectRef
+				if refs, err = be.ReconcilePlan(r.Context(), k, ns, name, false); err == nil {
+					err = be.RequestReconcile(r.Context(), refs)
+				}
+			}
+		case "suspend", "resume":
+			if err = s.authorize(authCtx, id, authz.VerbSuspend, ref); err == nil {
+				err = be.SetSuspended(r.Context(), k, ns, name, action == "suspend")
+			}
+		default:
+			http.NotFound(w, r)
+			return
+		}
+		if err != nil {
+			failCount++
+			s.recordAudit(r, info.Name, "bulk-"+action, ref.String(), "", audit.StatusError, err)
+		} else {
+			okCount++
+			s.recordAudit(r, info.Name, "bulk-"+action, ref.String(), "bulk action", audit.StatusOK, nil)
+		}
+	}
+	msg := fmt.Sprintf("Bulk %s completed: %d succeeded", action, okCount)
+	if failCount > 0 {
+		msg += fmt.Sprintf(", %d failed", failCount)
+	}
+	s.render(w, http.StatusOK, "toast", toast{Message: msg + ".", Error: failCount > 0 && okCount == 0})
+}
+
+// --- Cmd+K Command Palette Search API ---
+
+type searchItem struct {
+	Cluster   string `json:"cluster"`
+	KindID    string `json:"kindId"`
+	Kind      string `json:"kind"`
+	Namespace string `json:"namespace"`
+	Name      string `json:"name"`
+	State     string `json:"state"`
+	Revision  string `json:"revision"`
+	URL       string `json:"url"`
+}
+
+func (s *Server) handleSearchAPI(w http.ResponseWriter, r *http.Request) {
+	be, info := s.backendFor(r)
+	q := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("q")))
+	var out []searchItem
+	suffix := s.clusterSuffix(s.selectedCluster(r))
+	for _, k := range flux.Kinds {
+		if !be.State(k.ID).Synced {
+			continue
+		}
+		rows, err := be.List(r.Context(), k)
+		if err != nil {
+			continue
+		}
+		for _, row := range rows {
+			hay := strings.ToLower(k.GVK.Kind + " " + row.Namespace + "/" + row.Name + " " + row.Revision)
+			if q != "" && !strings.Contains(hay, q) {
+				continue
+			}
+			out = append(out, searchItem{
+				Cluster:   info.Name,
+				KindID:    k.ID,
+				Kind:      k.GVK.Kind,
+				Namespace: row.Namespace,
+				Name:      row.Name,
+				State:     string(row.Status.State),
+				Revision:  flux.ShortRevision(row.Revision),
+				URL:       objectPath(k, row.Namespace, row.Name) + suffix,
+			})
+			if len(out) >= 40 {
+				break
+			}
+		}
+		if len(out) >= 40 {
+			break
+		}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(out)
+}
+
+func (s *Server) collectNamespaces(ctx context.Context, be Backend) []string {
+	nsSet := map[string]bool{}
+	for _, k := range flux.Kinds {
+		if !be.State(k.ID).Synced {
+			continue
+		}
+		if rows, err := be.List(ctx, k); err == nil {
+			for _, r := range rows {
+				nsSet[r.Namespace] = true
+			}
+		}
+	}
+	out := make([]string, 0, len(nsSet))
+	for ns := range nsSet {
+		out = append(out, ns)
+	}
+	return out
+}
+
+func (s *Server) requireUserHeader(id authz.Identity) bool {
+	return s.opts.UserHeader != "" && !s.opts.OIDCEnabled && id.User == ""
+}

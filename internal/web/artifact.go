@@ -6,7 +6,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/mycroft/fluxcd-ui/internal/artifact"
+	"github.com/jaredpricedev/fluxcd-ui/internal/artifact"
 )
 
 // expandAbove is the number of files above which directories start

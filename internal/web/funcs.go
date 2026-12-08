@@ -9,9 +9,9 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	"github.com/mycroft/fluxcd-ui/internal/diff"
-	"github.com/mycroft/fluxcd-ui/internal/flux"
-	"github.com/mycroft/fluxcd-ui/internal/store"
+	"github.com/jaredpricedev/fluxcd-ui/internal/diff"
+	"github.com/jaredpricedev/fluxcd-ui/internal/flux"
+	"github.com/jaredpricedev/fluxcd-ui/internal/store"
 )
 
 // Class names below are picked up by Tailwind (see styles/app.css @source).
@@ -146,6 +146,68 @@ func templateFuncs() template.FuncMap {
 		"showMessage": func(s flux.Status) bool {
 			return s.Message != "" && (s.State == flux.StateFailed || s.State == flux.StateProgressing || s.State == flux.StateUnknown)
 		},
+		"tierClass": func(tier string) string {
+			switch tier {
+			case "prod", "production":
+				return "bg-rose-50 text-rose-700 ring-rose-600/20 dark:bg-rose-500/10 dark:text-rose-400 dark:ring-rose-500/20"
+			case "staging", "stage", "qa":
+				return "bg-amber-50 text-amber-700 ring-amber-600/20 dark:bg-amber-500/10 dark:text-amber-400 dark:ring-amber-500/20"
+			default:
+				return "bg-indigo-50 text-indigo-700 ring-indigo-600/20 dark:bg-indigo-500/10 dark:text-indigo-400 dark:ring-indigo-500/20"
+			}
+		},
+		"bumpClass": func(bump string) string {
+			switch bump {
+			case "major":
+				return "bg-rose-50 text-rose-700 ring-rose-600/20 dark:bg-rose-500/10 dark:text-rose-400 dark:ring-rose-500/20"
+			case "minor":
+				return "bg-amber-50 text-amber-700 ring-amber-600/20 dark:bg-amber-500/10 dark:text-amber-400 dark:ring-amber-500/20"
+			default:
+				return "bg-sky-50 text-sky-700 ring-sky-600/20 dark:bg-sky-500/10 dark:text-sky-400 dark:ring-sky-500/20"
+			}
+		},
+		"roleClass": func(role string) string {
+			switch role {
+			case "admin":
+				return "bg-indigo-50 text-indigo-700 ring-indigo-600/20 dark:bg-indigo-500/15 dark:text-indigo-300 dark:ring-indigo-400/30"
+			case "operator":
+				return "bg-emerald-50 text-emerald-700 ring-emerald-600/20 dark:bg-emerald-500/10 dark:text-emerald-400 dark:ring-emerald-500/20"
+			default:
+				return "bg-slate-100 text-slate-600 ring-slate-500/20 dark:bg-slate-800 dark:text-slate-300 dark:ring-slate-600/30"
+			}
+		},
+		"auditStatusClass": func(st string) string {
+			switch st {
+			case "ok":
+				return "bg-emerald-50 text-emerald-700 ring-emerald-600/20 dark:bg-emerald-500/10 dark:text-emerald-400 dark:ring-emerald-500/20"
+			case "denied":
+				return "bg-amber-50 text-amber-700 ring-amber-600/20 dark:bg-amber-500/10 dark:text-amber-400 dark:ring-amber-500/20"
+			default:
+				return "bg-red-50 text-red-700 ring-red-600/20 dark:bg-red-500/10 dark:text-red-400 dark:ring-red-500/20"
+			}
+		},
+		"nodeStroke": func(st flux.State, blasted bool) string {
+			if st == flux.StateFailed {
+				return "#ef4444"
+			}
+			if blasted {
+				return "#f97316"
+			}
+			switch st {
+			case flux.StateReady, flux.StateStatic:
+				return "#10b981"
+			case flux.StateProgressing:
+				return "#f59e0b"
+			default:
+				return "#64748b"
+			}
+		},
+		"isWorkloadKind": func(kind string) bool {
+			return kind == "Deployment" || kind == "StatefulSet" || kind == "DaemonSet" || kind == "Job" || kind == "Pod"
+		},
+		"prevIndex": func(i int) int { return i - 1 },
+		"nextIndex": func(i int) int { return i + 1 },
+		"add":       func(a, b int) int { return a + b },
 	}
 }
 

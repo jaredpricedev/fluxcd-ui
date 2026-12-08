@@ -1,0 +1,306 @@
+// Package demo builds a rich multi-cluster (dev, staging, prod) in-memory Flux
+// fleet so fluxcd-ui can be previewed locally with --demo without a cluster.
+package demo
+
+import (
+	"log/slog"
+	"time"
+
+	helmv2 "github.com/fluxcd/helm-controller/api/v2"
+	kustomizev1 "github.com/fluxcd/kustomize-controller/api/v1"
+	"github.com/fluxcd/pkg/apis/meta"
+	sourcev1 "github.com/fluxcd/source-controller/api/v1"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+
+	"github.com/jaredpricedev/fluxcd-ui/internal/audit"
+	"github.com/jaredpricedev/fluxcd-ui/internal/cluster"
+	"github.com/jaredpricedev/fluxcd-ui/internal/flux"
+	"github.com/jaredpricedev/fluxcd-ui/internal/store"
+)
+
+// BuildManager creates a 3-cluster (dev, staging, prod) Manager populated with
+// realistic OCI + SemVer resources, multi-hop failure chains, Image Automation,
+// Notifications, and Flux Operator CRDs.
+func BuildManager(broker *store.Broker, auditLog *audit.Log, log *slog.Logger) (*cluster.Manager, error) {
+	mgr := cluster.NewManager(broker, log)
+
+	specs := []struct {
+		cfg     cluster.ClusterConfig
+		objects []client.Object
+	}{
+		{
+			cfg: cluster.ClusterConfig{
+				Name: "dev", DisplayName: "Dev (us-west)", Tier: "dev", Order: 1,
+				OCITag: "dev", GitRepo: "jaredpricedev/fleet-infra", GitBranch: "main", GitPath: "clusters/dev/",
+			},
+			objects: devFixtures(),
+		},
+		{
+			cfg: cluster.ClusterConfig{
+				Name: "staging", DisplayName: "Staging (us-east)", Tier: "staging", Order: 2,
+				OCITag: "staging", GitRepo: "jaredpricedev/fleet-infra", GitBranch: "main", GitPath: "clusters/staging/",
+			},
+			objects: stagingFixtures(),
+		},
+		{
+			cfg: cluster.ClusterConfig{
+				Name: "prod", DisplayName: "Production (us-east)", Tier: "prod", Order: 3,
+				OCITag: "prod", GitRepo: "jaredpricedev/fleet-infra", GitBranch: "main", GitPath: "clusters/prod/",
+			},
+			objects: prodFixtures(),
+		},
+	}
+
+	installed := make([]string, 0, len(flux.Kinds))
+	for _, k := range flux.Kinds {
+		installed = append(installed, k.ID)
+	}
+
+	for _, sp := range specs {
+		scheme, err := flux.NewScheme()
+		if err != nil {
+			return nil, err
+		}
+		if err := corev1.AddToScheme(scheme); err != nil {
+			return nil, err
+		}
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(sp.objects...).Build()
+		st := store.New(c, broker, installed...)
+		mgr.Add(sp.cfg, st, nil)
+	}
+
+	if auditLog != nil {
+		auditLog.Record(audit.Entry{
+			Time: time.Now().Add(-42 * time.Minute), User: "jared", Groups: []string{"k8s-admins", "k8s-engineers"},
+			Cluster: "staging", Action: "promote", Target: "OCIRepository flux-system/payments-api",
+			Detail: "1.4.1 -> 1.4.2 via OCI re-tag (staging)", Status: audit.StatusOK,
+		})
+		auditLog.Record(audit.Entry{
+			Time: time.Now().Add(-18 * time.Minute), User: "alex", Groups: []string{"k8s-engineers"},
+			Cluster: "dev", Action: "reconcile-with-source", Target: "HelmRelease apps/checkout-ui",
+			Detail: "OCIRepository flux-system/checkout-ui -> HelmRelease apps/checkout-ui", Status: audit.StatusOK,
+		})
+		auditLog.Record(audit.Entry{
+			Time: time.Now().Add(-6 * time.Minute), User: "alex", Groups: []string{"k8s-engineers"},
+			Cluster: "prod", Action: "promote", Target: "OCIRepository flux-system/payments-api",
+			Detail: "Production promotion requires k8s-admins group", Status: audit.StatusDenied,
+			Error: "operator group cannot promote prod",
+		})
+	}
+	return mgr, nil
+}
+
+func readyCond(msg string, ago time.Duration) []metav1.Condition {
+	return []metav1.Condition{{
+		Type: meta.ReadyCondition, Status: metav1.ConditionTrue, Reason: "ReconciliationSucceeded",
+		Message: msg, LastTransitionTime: metav1.NewTime(time.Now().Add(-ago)),
+	}}
+}
+
+func failCond(reason, msg string, ago time.Duration) []metav1.Condition {
+	return []metav1.Condition{{
+		Type: meta.ReadyCondition, Status: metav1.ConditionFalse, Reason: reason,
+		Message: msg, LastTransitionTime: metav1.NewTime(time.Now().Add(-ago)),
+	}}
+}
+
+func ociRepo(ns, name, url, semver, rev string, conds []metav1.Condition) *sourcev1.OCIRepository {
+	o := &sourcev1.OCIRepository{
+		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name, Generation: 3},
+		Spec: sourcev1.OCIRepositorySpec{
+			URL:       url,
+			Interval:  metav1.Duration{Duration: 5 * time.Minute},
+			Reference: &sourcev1.OCIRepositoryRef{SemVer: semver},
+		},
+		Status: sourcev1.OCIRepositoryStatus{
+			ObservedGeneration: 3,
+			Conditions:         conds,
+		},
+	}
+	if rev != "" {
+		o.Status.Artifact = &meta.Artifact{
+			Revision:       rev,
+			Digest:         "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+			LastUpdateTime: metav1.NewTime(time.Now().Add(-4 * time.Minute)),
+		}
+	}
+	return o
+}
+
+func helmRel(ns, name, chart, ociName, ver, appVer string, conds []metav1.Condition, history helmv2.Snapshots, deps ...meta.DependencyReference) *helmv2.HelmRelease {
+	return &helmv2.HelmRelease{
+		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name, Generation: 4},
+		Spec: helmv2.HelmReleaseSpec{
+			Interval: metav1.Duration{Duration: 10 * time.Minute},
+			ChartRef: &helmv2.CrossNamespaceSourceReference{Kind: "OCIRepository", Namespace: "flux-system", Name: ociName},
+			DependsOn: deps,
+		},
+		Status: helmv2.HelmReleaseStatus{
+			ObservedGeneration:    4,
+			Conditions:            conds,
+			LastAttemptedRevision: ver,
+			History:               history,
+			Inventory: &helmv2.ResourceInventory{Entries: []helmv2.ResourceRef{
+				{ID: ns + "_" + name + "_apps_Deployment", Version: "v1"},
+				{ID: ns + "_" + name + "__Service", Version: "v1"},
+			}},
+		},
+	}
+}
+
+func kustom(ns, name, srcKind, srcName, path, rev string, conds []metav1.Condition, deps ...meta.DependencyReference) *kustomizev1.Kustomization {
+	return &kustomizev1.Kustomization{
+		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name, Generation: 2},
+		Spec: kustomizev1.KustomizationSpec{
+			Interval:  metav1.Duration{Duration: 5 * time.Minute},
+			Path:      path,
+			Prune:     true,
+			SourceRef: kustomizev1.CrossNamespaceSourceReference{Kind: srcKind, Namespace: "flux-system", Name: srcName},
+			DependsOn: deps,
+		},
+		Status: kustomizev1.KustomizationStatus{
+			ObservedGeneration:  2,
+			LastAppliedRevision: rev,
+			Conditions:          conds,
+			Inventory: &kustomizev1.ResourceInventory{Entries: []kustomizev1.ResourceRef{
+				{ID: "apps_" + name + "_apps_Deployment", Version: "v1"},
+				{ID: "apps_" + name + "__Service", Version: "v1"},
+			}},
+		},
+	}
+}
+
+func unstr(gvk schema.GroupVersionKind, ns, name string, spec, status map[string]any) *unstructured.Unstructured {
+	u := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": gvk.GroupVersion().String(),
+		"kind":       gvk.Kind,
+		"metadata": map[string]any{
+			"namespace":  ns,
+			"name":       name,
+			"generation": int64(1),
+		},
+		"spec":   spec,
+		"status": status,
+	}}
+	return u
+}
+
+func sharedEcosystem(env string) []client.Object {
+	nowStr := time.Now().Add(-5 * time.Minute).UTC().Format(time.RFC3339)
+	return []client.Object{
+		unstr(schema.GroupVersionKind{Group: "image.toolkit.fluxcd.io", Version: "v1", Kind: "ImageRepository"},
+			"flux-system", "payments-api",
+			map[string]any{"image": "ghcr.io/jaredpricedev/payments-api", "interval": "5m", "provider": "generic"},
+			map[string]any{
+				"observedGeneration": int64(1),
+				"lastScanResult":     map[string]any{"tagCount": int64(24), "scanTime": nowStr, "latestTags": []any{"1.5.0", "1.4.2", "1.4.0"}},
+				"conditions":         []any{map[string]any{"type": "Ready", "status": "True", "reason": "Succeeded", "message": "scanned 24 tags", "lastTransitionTime": nowStr}},
+			},
+		),
+		unstr(schema.GroupVersionKind{Group: "image.toolkit.fluxcd.io", Version: "v1", Kind: "ImagePolicy"},
+			"flux-system", "payments-api",
+			map[string]any{"imageRepositoryRef": map[string]any{"name": "payments-api"}, "policy": map[string]any{"semver": map[string]any{"range": ">=1.0.0 <2.0.0"}}},
+			map[string]any{
+				"observedGeneration": int64(1),
+				"latestRef":          map[string]any{"name": "ghcr.io/jaredpricedev/payments-api", "tag": "1.5.0", "digest": "sha256:aaaa11112222"},
+				"conditions":         []any{map[string]any{"type": "Ready", "status": "True", "reason": "Succeeded", "message": "Latest image tag resolved to 1.5.0", "lastTransitionTime": nowStr}},
+			},
+		),
+		unstr(schema.GroupVersionKind{Group: "notification.toolkit.fluxcd.io", Version: "v1beta3", Kind: "Provider"},
+			"flux-system", "slack-platform",
+			map[string]any{"type": "slack", "channel": "#k8s-alerts-" + env, "secretRef": map[string]any{"name": "slack-webhook"}},
+			map[string]any{},
+		),
+		unstr(schema.GroupVersionKind{Group: "notification.toolkit.fluxcd.io", Version: "v1beta3", Kind: "Alert"},
+			"flux-system", "flux-errors",
+			map[string]any{"providerRef": map[string]any{"name": "slack-platform"}, "eventSeverity": "error", "summary": env + " cluster Flux errors", "eventSources": []any{map[string]any{"kind": "Kustomization", "name": "*"}, map[string]any{"kind": "HelmRelease", "name": "*"}}},
+			map[string]any{},
+		),
+		unstr(schema.GroupVersionKind{Group: "fluxcd.controlplane.io", Version: "v1", Kind: "FluxInstance"},
+			"flux-system", "flux",
+			map[string]any{"distribution": map[string]any{"version": "2.8.x", "registry": "ghcr.io/fluxcd"}, "sync": map[string]any{"kind": "OCIRepository", "url": "oci://ghcr.io/jaredpricedev/fleet-infra", "path": "./clusters/" + env}},
+			map[string]any{
+				"observedGeneration":  int64(1),
+				"lastAppliedRevision": "2.8.1",
+				"conditions":          []any{map[string]any{"type": "Ready", "status": "True", "reason": "ReconciliationSucceeded", "message": "Flux 2.8.1 healthy", "lastTransitionTime": nowStr}},
+			},
+		),
+	}
+}
+
+func devFixtures() []client.Object {
+	objs := []client.Object{
+		ociRepo("flux-system", "payments-api", "oci://ghcr.io/jaredpricedev/charts/payments-api", "1.x", "1.5.0@sha256:a1b2c3d4e5f60708090a", readyCond("stored artifact for 1.5.0", 3*time.Minute)),
+		ociRepo("flux-system", "checkout-ui", "oci://ghcr.io/jaredpricedev/charts/checkout-ui", "2.x", "2.1.0@sha256:11223344556677889900", readyCond("stored artifact for 2.1.0", 6*time.Minute)),
+		ociRepo("flux-system", "platform-manifests", "oci://ghcr.io/jaredpricedev/manifests/platform", "6.x", "6.15.1@sha256:deadbeef1234567890ab", readyCond("stored artifact for 6.15.1", 4*time.Minute)),
+		&sourcev1.GitRepository{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "flux-system", Name: "fleet-infra", Generation: 1},
+			Spec:       sourcev1.GitRepositorySpec{URL: "https://github.com/jaredpricedev/fleet-infra", Reference: &sourcev1.GitRepositoryRef{Branch: "main"}, Interval: metav1.Duration{Duration: time.Minute}},
+			Status: sourcev1.GitRepositoryStatus{
+				ObservedGeneration: 1,
+				Conditions:         readyCond("stored artifact for main@7c4e91a", 2*time.Minute),
+				Artifact:           &meta.Artifact{Revision: "main@sha1:7c4e91a2b3c4d5e6f7890123456789abcdef0123", LastUpdateTime: metav1.NewTime(time.Now().Add(-2 * time.Minute))},
+			},
+		},
+		kustom("flux-system", "infra-core", "OCIRepository", "platform-manifests", "./infra", "6.15.1@sha256:deadbeef", readyCond("Applied revision: 6.15.1", 4*time.Minute)),
+		kustom("flux-system", "platform-apps", "GitRepository", "fleet-infra", "./clusters/dev/apps", "main@sha1:7c4e91a", readyCond("Applied revision: main@7c4e91a", 2*time.Minute), meta.DependencyReference{Name: "infra-core"}),
+		helmRel("apps", "payments-api", "payments-api", "payments-api", "1.5.0", "1.5.0", readyCond("Helm upgrade succeeded", 3*time.Minute), helmv2.Snapshots{
+			{Version: 4, ChartName: "payments-api", ChartVersion: "1.5.0", AppVersion: "1.5.0", Status: "deployed", Action: "upgrade", LastDeployed: metav1.NewTime(time.Now().Add(-3 * time.Minute))},
+			{Version: 3, ChartName: "payments-api", ChartVersion: "1.4.2", AppVersion: "1.4.2", Status: "superseded", Action: "upgrade", LastDeployed: metav1.NewTime(time.Now().Add(-2 * time.Hour))},
+		}),
+		helmRel("apps", "checkout-ui", "checkout-ui", "checkout-ui", "2.1.0", "2.1.0", readyCond("Helm upgrade succeeded", 6*time.Minute), helmv2.Snapshots{
+			{Version: 2, ChartName: "checkout-ui", ChartVersion: "2.1.0", AppVersion: "2.1.0", Status: "deployed", Action: "upgrade", LastDeployed: metav1.NewTime(time.Now().Add(-6 * time.Minute))},
+		}),
+	}
+	return append(objs, sharedEcosystem("dev")...)
+}
+
+func stagingFixtures() []client.Object {
+	objs := []client.Object{
+		ociRepo("flux-system", "payments-api", "oci://ghcr.io/jaredpricedev/charts/payments-api", "1.x", "1.4.2@sha256:99887766554433221100", readyCond("stored artifact for 1.4.2", 42*time.Minute)),
+		ociRepo("flux-system", "checkout-ui", "oci://ghcr.io/jaredpricedev/charts/checkout-ui", "2.x", "2.0.3@sha256:554433221100ffeeddcc", readyCond("stored artifact for 2.0.3", 3*time.Hour)),
+		ociRepo("flux-system", "platform-manifests", "oci://ghcr.io/jaredpricedev/manifests/platform", "6.x", "6.15.0@sha256:cafe1234567890abcdef", readyCond("stored artifact for 6.15.0", 2*time.Hour)),
+		// Intentional multi-hop failure chain for showcasing 1-click root-cause diagnosis & blast-radius topology:
+		ociRepo("flux-system", "billing-oci", "oci://ghcr.io/jaredpricedev/manifests/billing", "3.x", "", failCond("OCIArtifactFetchFailed", "failed to pull artifact: 401 unauthorized: ghcr pull secret expired", 90*time.Second)),
+		kustom("flux-system", "infra-core", "OCIRepository", "platform-manifests", "./infra", "6.15.0@sha256:cafe1234", readyCond("Applied revision: 6.15.0", 2*time.Hour)),
+		kustom("flux-system", "billing-infra", "OCIRepository", "billing-oci", "./infra", "", failCond("ArtifactFailed", "OCIRepository 'flux-system/billing-oci' is not ready", 85*time.Second)),
+		kustom("flux-system", "billing-app", "OCIRepository", "billing-oci", "./app", "", failCond("DependencyNotReady", "dependency 'flux-system/billing-infra' is not ready", 80*time.Second), meta.DependencyReference{Name: "billing-infra"}),
+		helmRel("apps", "payments-api", "payments-api", "payments-api", "1.4.2", "1.4.2", readyCond("Helm upgrade succeeded", 42*time.Minute), helmv2.Snapshots{
+			{Version: 3, ChartName: "payments-api", ChartVersion: "1.4.2", AppVersion: "1.4.2", Status: "deployed", Action: "upgrade", LastDeployed: metav1.NewTime(time.Now().Add(-42 * time.Minute))},
+			{Version: 2, ChartName: "payments-api", ChartVersion: "1.4.1", AppVersion: "1.4.1", Status: "superseded", Action: "upgrade", LastDeployed: metav1.NewTime(time.Now().Add(-24 * time.Hour))},
+		}),
+		helmRel("apps", "checkout-ui", "checkout-ui", "checkout-ui", "2.0.3", "2.0.3", readyCond("Helm upgrade succeeded", 3*time.Hour), helmv2.Snapshots{
+			{Version: 5, ChartName: "checkout-ui", ChartVersion: "2.0.3", AppVersion: "2.0.3", Status: "deployed", Action: "upgrade", LastDeployed: metav1.NewTime(time.Now().Add(-3 * time.Hour))},
+		}),
+		&corev1.Event{
+			ObjectMeta:     metav1.ObjectMeta{Namespace: "flux-system", Name: "billing-oci-err"},
+			InvolvedObject: corev1.ObjectReference{Kind: "OCIRepository", Namespace: "flux-system", Name: "billing-oci"},
+			Type:           corev1.EventTypeWarning, Reason: "OCIArtifactFetchFailed",
+			Message:        "GET https://ghcr.io/v2/jaredpricedev/manifests/billing/tags/list: UNAUTHORIZED (401)",
+			Count:          4, LastTimestamp: metav1.NewTime(time.Now().Add(-45 * time.Second)),
+		},
+	}
+	return append(objs, sharedEcosystem("staging")...)
+}
+
+func prodFixtures() []client.Object {
+	objs := []client.Object{
+		ociRepo("flux-system", "payments-api", "oci://ghcr.io/jaredpricedev/charts/payments-api", "1.x", "1.4.0@sha256:00112233445566778899", readyCond("stored artifact for 1.4.0", 26*time.Hour)),
+		ociRepo("flux-system", "checkout-ui", "oci://ghcr.io/jaredpricedev/charts/checkout-ui", "2.x", "2.0.3@sha256:554433221100ffeeddcc", readyCond("stored artifact for 2.0.3", 14*time.Hour)),
+		ociRepo("flux-system", "platform-manifests", "oci://ghcr.io/jaredpricedev/manifests/platform", "6.x", "6.14.2@sha256:babe9876543210fedcba", readyCond("stored artifact for 6.14.2", 48*time.Hour)),
+		kustom("flux-system", "infra-core", "OCIRepository", "platform-manifests", "./infra", "6.14.2@sha256:babe9876", readyCond("Applied revision: 6.14.2", 48*time.Hour)),
+		helmRel("apps", "payments-api", "payments-api", "payments-api", "1.4.0", "1.4.0", readyCond("Helm upgrade succeeded", 26*time.Hour), helmv2.Snapshots{
+			{Version: 7, ChartName: "payments-api", ChartVersion: "1.4.0", AppVersion: "1.4.0", Status: "deployed", Action: "upgrade", LastDeployed: metav1.NewTime(time.Now().Add(-26 * time.Hour))},
+			{Version: 6, ChartName: "payments-api", ChartVersion: "1.3.9", AppVersion: "1.3.9", Status: "superseded", Action: "upgrade", LastDeployed: metav1.NewTime(time.Now().Add(-72 * time.Hour))},
+		}),
+		helmRel("apps", "checkout-ui", "checkout-ui", "checkout-ui", "2.0.3", "2.0.3", readyCond("Helm upgrade succeeded", 14*time.Hour), helmv2.Snapshots{
+			{Version: 4, ChartName: "checkout-ui", ChartVersion: "2.0.3", AppVersion: "2.0.3", Status: "deployed", Action: "upgrade", LastDeployed: metav1.NewTime(time.Now().Add(-14 * time.Hour))},
+		}),
+	}
+	return append(objs, sharedEcosystem("prod")...)
+}

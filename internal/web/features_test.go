@@ -1,0 +1,143 @@
+package web
+
+import (
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jaredpricedev/fluxcd-ui/internal/audit"
+	"github.com/jaredpricedev/fluxcd-ui/internal/authz"
+	"github.com/jaredpricedev/fluxcd-ui/internal/demo"
+	"github.com/jaredpricedev/fluxcd-ui/internal/store"
+)
+
+func newDemoTestServer(t *testing.T) *Server {
+	t.Helper()
+	broker := store.NewBroker(time.Millisecond)
+	auditLog := audit.New(100, nil)
+	mgr, err := demo.BuildManager(broker, auditLog, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	gr := authz.NewGroupRoles(authz.GroupRoleConfig{
+		AdminGroups:    []string{"k8s-admins"},
+		OperatorGroups: []string{"k8s-engineers"},
+		ViewerGroups:   []string{"k8s-viewers"},
+	})
+	cl, _ := mgr.Get("dev")
+	srv, err := New(cl.Store, broker, Options{
+		Version:        "test",
+		Actions:        true,
+		OIDCEnabled:    true,
+		Authorizer:     gr,
+		GroupRoles:     gr,
+		Clusters:       mgr,
+		Audit:          auditLog,
+		Logs:           true,
+		Diff:           true,
+		YAMLView:       true,
+		ReleaseContent: true,
+	}, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return srv
+}
+
+func doAsOIDC(srv http.Handler, method, target, formBody string, id authz.Identity) (*http.Response, string) {
+	var req *http.Request
+	if formBody != "" {
+		req = httptest.NewRequest(method, target, strings.NewReader(formBody))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	} else {
+		req = httptest.NewRequest(method, target, nil)
+	}
+	req = req.WithContext(authz.WithIdentity(req.Context(), id))
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	return rec.Result(), rec.Body.String()
+}
+
+func TestMultiClusterViewsAndPromotions(t *testing.T) {
+	srv := newDemoTestServer(t)
+	admin := authz.Identity{User: "jared", Groups: []string{"/k8s-admins", "/k8s-engineers"}}
+	eng := authz.Identity{User: "alex", Groups: []string{"/k8s-engineers"}}
+
+	// 1. Overview shows cluster switcher, role pill, and staging attention panel.
+	res, body := doAsOIDC(srv, http.MethodGet, "/?cluster=staging", "", admin)
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("overview status = %d", res.StatusCode)
+	}
+	assertContains(t, body, "staging", "prod", "admin", "/auth/logout", "Needs Attention", "billing-oci", "Diagnose")
+
+	// 2. Topology renders SVG DAG with blast radius.
+	res, body = doAsOIDC(srv, http.MethodGet, "/topology?cluster=staging", "", admin)
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("topology status = %d", res.StatusCode)
+	}
+	assertContains(t, body, `id="topology-svg"`, "billing-app", "billing-oci", "Blast radius only")
+
+	// 3. Promotions matrix compares dev -> staging -> prod SemVer.
+	res, body = doAsOIDC(srv, http.MethodGet, "/promotions", "", admin)
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("promotions status = %d", res.StatusCode)
+	}
+	assertContains(t, body, "payments-api", "1.5.0", "1.4.2", "1.4.0", "minor behind", "patch behind", "Promote 1.5.0 from dev")
+
+	// 4. Pre-flight promotion preview & prod guard (engineer blocked from prod, admin allowed).
+	res, body = doAsOIDC(srv, http.MethodGet, "/promotions/preview?kind=ocirepositories&ns=flux-system&name=payments-api&from=staging&to=prod", "", eng)
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("preview status = %d", res.StatusCode)
+	}
+	assertContains(t, body, "do not have permission to promote to")
+
+	form := url.Values{
+		"kind": {"ocirepositories"}, "ns": {"flux-system"}, "name": {"payments-api"},
+		"from": {"staging"}, "to": {"prod"}, "mode": {"cluster-patch"},
+	}.Encode()
+	res, _ = doAsOIDC(srv, http.MethodPost, "/promotions/execute", form, eng)
+	if res.StatusCode != http.StatusForbidden {
+		t.Fatalf("engineer prod promote status = %d, want 403", res.StatusCode)
+	}
+
+	// 5. Freeze blocks promotion until unfrozen; admin can freeze & unfreeze.
+	res, body = doAsOIDC(srv, http.MethodPost, "/clusters/prod/freeze", "reason=Release+freeze&duration=2h", admin)
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("freeze status = %d: %s", res.StatusCode, body)
+	}
+	res, body = doAsOIDC(srv, http.MethodPost, "/promotions/execute", form, admin)
+	if res.StatusCode != http.StatusConflict {
+		t.Fatalf("frozen promote status = %d, want 409: %s", res.StatusCode, body)
+	}
+	res, _ = doAsOIDC(srv, http.MethodPost, "/clusters/prod/unfreeze", "", admin)
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("unfreeze status = %d", res.StatusCode)
+	}
+	res, body = doAsOIDC(srv, http.MethodPost, "/promotions/execute", form, admin)
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("admin promote after unfreeze status = %d: %s", res.StatusCode, body)
+	}
+
+	// 6. Automation & Audit & Cmd+K search API.
+	res, body = doAsOIDC(srv, http.MethodGet, "/automation?cluster=dev", "", admin)
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("automation status = %d", res.StatusCode)
+	}
+	assertContains(t, body, "ImageRepositories", "ImagePolicies", "FluxInstances", "slack-platform")
+
+	res, body = doAsOIDC(srv, http.MethodGet, "/audit?all=1", "", admin)
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("audit status = %d", res.StatusCode)
+	}
+	assertContains(t, body, "Operator Audit Trail", "freeze", "unfreeze", "promote")
+
+	res, body = doAsOIDC(srv, http.MethodGet, "/api/search?cluster=staging&q=billing", "", admin)
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("search status = %d", res.StatusCode)
+	}
+	assertContains(t, body, `"billing-app"`, `"billing-oci"`)
+}

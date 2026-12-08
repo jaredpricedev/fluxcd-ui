@@ -1,0 +1,85 @@
+package store
+
+import (
+	"context"
+	"strings"
+	"testing"
+	"time"
+
+	kustomizev1 "github.com/fluxcd/kustomize-controller/api/v1"
+	"github.com/fluxcd/pkg/apis/meta"
+	sourcev1 "github.com/fluxcd/source-controller/api/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+
+	"github.com/jaredpricedev/fluxcd-ui/internal/flux"
+)
+
+func TestDiagnoseCausalChainAndTopologyBlastRadius(t *testing.T) {
+	scheme, err := flux.NewScheme()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(
+		&sourcev1.OCIRepository{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "flux-system", Name: "platform-oci"},
+			Spec:       sourcev1.OCIRepositorySpec{URL: "oci://ghcr.io/org/platform"},
+			Status: sourcev1.OCIRepositoryStatus{
+				Conditions: []metav1.Condition{{Type: "Ready", Status: metav1.ConditionFalse, Reason: "OCIArtifactFetchFailed", Message: "401 unauthorized pulling artifact"}},
+			},
+		},
+		&kustomizev1.Kustomization{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "flux-system", Name: "infra"},
+			Spec: kustomizev1.KustomizationSpec{
+				SourceRef: kustomizev1.CrossNamespaceSourceReference{Kind: "OCIRepository", Name: "platform-oci"},
+			},
+			Status: kustomizev1.KustomizationStatus{
+				Conditions: []metav1.Condition{{Type: "Ready", Status: metav1.ConditionFalse, Reason: "ArtifactFailed", Message: "source artifact not ready"}},
+			},
+		},
+		&kustomizev1.Kustomization{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "flux-system", Name: "apps"},
+			Spec: kustomizev1.KustomizationSpec{
+				SourceRef: kustomizev1.CrossNamespaceSourceReference{Kind: "OCIRepository", Name: "platform-oci"},
+				DependsOn: []meta.DependencyReference{{Name: "infra"}},
+			},
+			Status: kustomizev1.KustomizationStatus{
+				Conditions: []metav1.Condition{{Type: "Ready", Status: metav1.ConditionFalse, Reason: "DependencyNotReady", Message: "dependency 'flux-system/infra' is not ready"}},
+			},
+		},
+	).Build()
+
+	st := New(c, NewBroker(time.Millisecond), "ocirepositories", "kustomizations")
+	ksKind, _ := flux.KindByID("kustomizations")
+
+	diag := st.Diagnose(context.Background(), ksKind, "flux-system", "apps")
+	if diag == nil || diag.Severity != "error" {
+		t.Fatalf("diag = %+v", diag)
+	}
+	if !strings.Contains(diag.Headline, "OCIRepository") {
+		t.Errorf("expected root cause headline to name OCIRepository, got %q", diag.Headline)
+	}
+	if len(diag.CausalChain) < 2 {
+		t.Errorf("expected multi-step causal chain, got %+v", diag.CausalChain)
+	}
+	if len(diag.CLICommands) == 0 {
+		t.Error("expected copyable flux CLI commands")
+	}
+
+	g := st.Topology(context.Background(), "", false)
+	if len(g.Nodes) != 3 || len(g.Edges) != 3 {
+		t.Fatalf("graph nodes=%d edges=%d", len(g.Nodes), len(g.Edges))
+	}
+	if g.Blasted != 3 {
+		t.Errorf("expected all 3 nodes in blast radius, got %d", g.Blasted)
+	}
+}
+
+func TestUnifiedLineDiff(t *testing.T) {
+	from := &ReleaseContent{Revision: 1, Chart: "app@1.0.0", Values: "replicas: 1\nimage: v1\n", Manifest: "a\nb\nc\n"}
+	to := &ReleaseContent{Revision: 2, Chart: "app@1.1.0", Values: "replicas: 3\nimage: v1\n", Manifest: "a\nb2\nc\n"}
+	d := DiffReleaseContents(from, to)
+	if !d.ValuesChanged || d.ManifestCount != 2 {
+		t.Fatalf("diff = %+v", d)
+	}
+}

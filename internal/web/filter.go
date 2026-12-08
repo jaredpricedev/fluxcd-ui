@@ -6,7 +6,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/mycroft/fluxcd-ui/internal/flux"
+	"github.com/jaredpricedev/fluxcd-ui/internal/flux"
 )
 
 // statusFilter is one of the status chips of the filter bar.
@@ -44,6 +44,7 @@ type Filter struct {
 	Query     string // case-insensitive substring
 	Namespace string
 	Status    string // one of statusFilters' values
+	Cluster   string // active cluster in multi-cluster mode
 }
 
 func parseFilter(r *http.Request) Filter {
@@ -52,6 +53,7 @@ func parseFilter(r *http.Request) Filter {
 		Query:     strings.TrimSpace(q.Get("q")),
 		Namespace: q.Get("ns"),
 		Status:    q.Get("status"),
+		Cluster:   strings.TrimSpace(q.Get("cluster")),
 	}
 	if !slices.ContainsFunc(statusFilters, func(s statusFilter) bool { return s.Value == f.Status }) {
 		f.Status = ""
@@ -67,6 +69,9 @@ func (f Filter) Active() bool {
 // URL returns the page URL reflecting this filter.
 func (f Filter) URL() string {
 	v := url.Values{}
+	if f.Cluster != "" {
+		v.Set("cluster", f.Cluster)
+	}
 	if f.Query != "" {
 		v.Set("q", f.Query)
 	}

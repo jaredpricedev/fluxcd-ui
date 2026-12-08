@@ -23,8 +23,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
-	"github.com/mycroft/fluxcd-ui/internal/artifact"
-	"github.com/mycroft/fluxcd-ui/internal/flux"
+	"github.com/jaredpricedev/fluxcd-ui/internal/artifact"
+	"github.com/jaredpricedev/fluxcd-ui/internal/flux"
 )
 
 // The source: no kustomization.yaml, as in many Flux repositories.

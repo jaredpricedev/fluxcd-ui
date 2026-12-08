@@ -37,14 +37,41 @@ spec:
             - {{ printf "--log-level=%s" .Values.logLevel | quote }}
             - {{ printf "--log-format=%s" .Values.logFormat | quote }}
             - {{ printf "--flux-namespace=%s" .Values.fluxNamespace | quote }}
+            - {{ printf "--cluster-name=%s" .Values.cluster.name | quote }}
+            - {{ printf "--cluster-tier=%s" .Values.cluster.tier | quote }}
             - {{ printf "--controller-logs=%t" .Values.logs.enabled | quote }}
             - {{ printf "--managed-objects-status=%t" .Values.managedObjects.status.enabled | quote }}
             - {{ printf "--diff=%t" .Values.diff.enabled | quote }}
             - {{ printf "--artifact-browser=%t" .Values.artifactBrowser.enabled | quote }}
             - {{ printf "--yaml-view=%t" .Values.yamlView.enabled | quote }}
             - {{ printf "--helm-release-content=%t" .Values.helmRelease.content.enabled | quote }}
+            {{- if .Values.multiCluster.clusters }}
+            - --clusters-config=/etc/fluxcd-ui/clusters.yaml
+            {{- end }}
+            {{- if .Values.multiCluster.secretDiscovery.enabled }}
+            - {{ printf "--cluster-secret-namespace=%s" (.Values.multiCluster.secretDiscovery.namespace | default .Release.Namespace) | quote }}
+            - {{ printf "--cluster-secret-selector=%s" .Values.multiCluster.secretDiscovery.labelSelector | quote }}
+            {{- end }}
             {{- if .Values.actions.enabled }}
             - --enable-actions
+            {{- end }}
+            {{- if .Values.oidc.enabled }}
+            - {{ printf "--oidc-issuer-url=%s" .Values.oidc.issuerURL | quote }}
+            - {{ printf "--oidc-client-id=%s" .Values.oidc.clientID | quote }}
+            {{- with .Values.oidc.publicURL }}
+            - {{ printf "--oidc-public-url=%s" . | quote }}
+            {{- end }}
+            {{- with .Values.oidc.scopes }}
+            - {{ printf "--oidc-scopes=%s" (join "," .) | quote }}
+            {{- end }}
+            - {{ printf "--oidc-username-claim=%s" .Values.oidc.usernameClaim | quote }}
+            - {{ printf "--oidc-groups-claim=%s" .Values.oidc.groupsClaim | quote }}
+            {{- with .Values.oidc.allowedGroups }}
+            - {{ printf "--oidc-allowed-groups=%s" (join "," .) | quote }}
+            {{- end }}
+            {{- if .Values.oidc.insecureSkipVerify }}
+            - --oidc-insecure-skip-verify
+            {{- end }}
             {{- end }}
             {{- with .Values.auth.userHeader }}
             - {{ printf "--user-header=%s" . | quote }}
@@ -56,18 +83,77 @@ spec:
             - {{ printf "--groups-header=%s" . | quote }}
             - {{ printf "--groups-separator=%s" $.Values.auth.groupsSeparator | quote }}
             {{- end }}
-            {{- if eq .Values.authorization.mode "rbac" }}
-            {{- if not .Values.auth.userHeader }}
-            {{- fail "authorization.mode=rbac requires auth.userHeader" }}
+            {{- if eq .Values.authorization.mode "groups" }}
+            - --authorization=groups
+            {{- with .Values.authorization.adminGroups }}
+            - {{ printf "--admin-groups=%s" (join "," .) | quote }}
+            {{- end }}
+            {{- with .Values.authorization.operatorGroups }}
+            - {{ printf "--operator-groups=%s" (join "," .) | quote }}
+            {{- end }}
+            {{- with .Values.authorization.viewerGroups }}
+            - {{ printf "--viewer-groups=%s" (join "," .) | quote }}
+            {{- end }}
+            {{- if .Values.authorization.operatorCanPromoteProd }}
+            - --operator-can-promote-prod
+            {{- end }}
+            {{- else if eq .Values.authorization.mode "rbac" }}
+            {{- if and (not .Values.auth.userHeader) (not .Values.oidc.enabled) }}
+            {{- fail "authorization.mode=rbac requires oidc.enabled or auth.userHeader" }}
             {{- end }}
             - --authorization=rbac
             - {{ printf "--subject-prefix=%s" .Values.authorization.subjectPrefix | quote }}
             {{- else if ne .Values.authorization.mode "none" }}
-            {{- fail "authorization.mode must be none or rbac" }}
+            {{- fail "authorization.mode must be none, groups or rbac" }}
+            {{- end }}
+            {{- if .Values.promotion.oci.insecure }}
+            - --oci-insecure
+            {{- end }}
+            {{- with .Values.promotion.git.provider }}
+            - {{ printf "--git-provider=%s" . | quote }}
+            {{- end }}
+            {{- with .Values.promotion.git.baseURL }}
+            - {{ printf "--git-base-url=%s" . | quote }}
             {{- end }}
             {{- with .Values.extraArgs }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
+          {{- if or .Values.oidc.existingSecret .Values.promotion.oci.existingSecret .Values.promotion.git.existingSecret }}
+          env:
+            {{- with .Values.oidc.existingSecret }}
+            - name: OIDC_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ . }}
+                  key: client-secret
+                  optional: true
+            - name: OIDC_SESSION_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ . }}
+                  key: session-secret
+                  optional: true
+            {{- end }}
+            {{- with .Values.promotion.oci.existingSecret }}
+            - name: OCI_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: {{ . }}
+                  key: username
+            - name: OCI_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ . }}
+                  key: password
+            {{- end }}
+            {{- with .Values.promotion.git.existingSecret }}
+            - name: GIT_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ . }}
+                  key: token
+            {{- end }}
+          {{- end }}
           ports:
             - name: http
               containerPort: 8080
@@ -85,13 +171,22 @@ spec:
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
           volumeMounts:
-            # Source builds for diffs; the root filesystem is read-only.
             - name: tmp
               mountPath: /tmp
+            {{- if .Values.multiCluster.clusters }}
+            - name: clusters-config
+              mountPath: /etc/fluxcd-ui
+              readOnly: true
+            {{- end }}
       volumes:
         - name: tmp
           emptyDir:
             sizeLimit: 512Mi
+        {{- if .Values.multiCluster.clusters }}
+        - name: clusters-config
+          configMap:
+            name: {{ include "fluxcd-ui.fullname" . }}-clusters
+        {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
