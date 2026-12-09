@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"log/slog"
+	"slices"
 	"strings"
 	"time"
 
@@ -30,9 +31,28 @@ import (
 	"github.com/jaredpricedev/fluxcd-ui/internal/store"
 )
 
+// demoWorkloads are the workload clusters each management cluster's Flux
+// deploys to through spec.kubeConfig.secretRef, the environment's primary
+// one first. Their kubeconfig Secrets are named as Cluster API names them.
+var demoWorkloads = map[string][]cluster.WorkloadConfig{
+	"dev":     {{Name: "dev-usw2", DisplayName: "dev-usw2", SecretRef: "dev-usw2-kubeconfig", Region: "us-west-2"}},
+	"staging": {{Name: "stg-use1", DisplayName: "stg-use1", SecretRef: "stg-use1-kubeconfig", Region: "us-east-1"}},
+	"prod": {
+		{Name: "prod-use1", DisplayName: "prod-use1", SecretRef: "prod-use1-kubeconfig", Region: "us-east-1"},
+		{Name: "prod-euw1", DisplayName: "prod-euw1", SecretRef: "prod-euw1-kubeconfig", Region: "eu-west-1"},
+	},
+}
+
+// primarySecret is the kubeconfig Secret of an environment's primary
+// workload cluster, which most of its apps deploy to.
+func primarySecret(env string) string { return demoWorkloads[env][0].SecretRef }
+
 // BuildManager creates a 3-cluster (dev, staging, prod) Manager populated with
 // realistic OCI + SemVer resources, multi-hop failure chains, Image Automation,
-// Notifications, and Flux Operator CRDs.
+// Notifications, and Flux Operator CRDs. Each cluster is an environment's
+// management cluster: its Flux deploys most apps to the environment's
+// workload clusters (spec.kubeConfig), and runs monitoring and its own
+// infrastructure itself.
 func BuildManager(broker *store.Broker, auditLog *audit.Log, log *slog.Logger) (*cluster.Manager, error) {
 	mgr := cluster.NewManager(broker, log)
 
@@ -42,22 +62,25 @@ func BuildManager(broker *store.Broker, auditLog *audit.Log, log *slog.Logger) (
 	}{
 		{
 			cfg: cluster.ClusterConfig{
-				Name: "dev", DisplayName: "Dev (us-west)", Tier: "dev", Order: 1,
+				Name: "dev", DisplayName: "Dev mgmt (us-west-2)", Tier: "dev", Order: 1,
 				OCITag: "dev", GitRepo: "jaredpricedev/fleet-infra", GitBranch: "main", GitPath: "clusters/dev/",
+				Workloads: slices.Clone(demoWorkloads["dev"]),
 			},
 			objects: devFixtures(),
 		},
 		{
 			cfg: cluster.ClusterConfig{
-				Name: "staging", DisplayName: "Staging (us-east)", Tier: "staging", Order: 2,
+				Name: "staging", DisplayName: "Staging mgmt (us-east-1)", Tier: "staging", Order: 2,
 				OCITag: "staging", GitRepo: "jaredpricedev/fleet-infra", GitBranch: "main", GitPath: "clusters/staging/",
+				Workloads: slices.Clone(demoWorkloads["staging"]),
 			},
 			objects: stagingFixtures(),
 		},
 		{
 			cfg: cluster.ClusterConfig{
-				Name: "prod", DisplayName: "Production (us-east)", Tier: "prod", Order: 3,
+				Name: "prod", DisplayName: "Prod mgmt (us-east-1)", Tier: "prod", Order: 3,
 				OCITag: "prod", GitRepo: "jaredpricedev/fleet-infra", GitBranch: "main", GitPath: "clusters/prod/",
+				Workloads: slices.Clone(demoWorkloads["prod"]),
 			},
 			objects: prodFixtures(),
 		},
@@ -96,7 +119,7 @@ func BuildManager(broker *store.Broker, auditLog *audit.Log, log *slog.Logger) (
 		clusterName := sp.cfg.Name
 		st.OnPatch(func(ctx context.Context, c client.Client, ref store.ObjectRef) {
 			simulateControllers(ctx, c, clusterName, ref, digests)
-			broker.Notify(store.TopicChanged, "ocirepositories", "helmreleases")
+			broker.Notify(store.TopicChanged, "ocirepositories", "helmreleases", "kustomizations")
 		})
 		mgr.Add(sp.cfg, st, nil)
 	}
@@ -229,6 +252,37 @@ func kustom(ns, name, srcKind, srcName, path, rev string, conds []metav1.Conditi
 	}
 }
 
+// onWorkload makes a Kustomization or HelmRelease deploy to the workload
+// cluster whose kubeconfig the management cluster's Secret secret holds.
+func onWorkload(o client.Object, secret string) client.Object {
+	ref := &meta.KubeConfigReference{SecretRef: &meta.SecretKeyReference{Name: secret, Key: "value"}}
+	switch o := o.(type) {
+	case *kustomizev1.Kustomization:
+		o.Spec.KubeConfig = ref
+	case *helmv2.HelmRelease:
+		o.Spec.KubeConfig = ref
+	}
+	return o
+}
+
+// withInventory sets the objects a Kustomization or HelmRelease applied,
+// as inventory IDs ("<namespace>_<name>_<group>_<kind>").
+func withInventory(o client.Object, ids ...string) client.Object {
+	switch o := o.(type) {
+	case *kustomizev1.Kustomization:
+		o.Status.Inventory = &kustomizev1.ResourceInventory{}
+		for _, id := range ids {
+			o.Status.Inventory.Entries = append(o.Status.Inventory.Entries, kustomizev1.ResourceRef{ID: id, Version: "v1"})
+		}
+	case *helmv2.HelmRelease:
+		o.Status.Inventory = &helmv2.ResourceInventory{}
+		for _, id := range ids {
+			o.Status.Inventory.Entries = append(o.Status.Inventory.Entries, helmv2.ResourceRef{ID: id, Version: "v1"})
+		}
+	}
+	return o
+}
+
 func unstr(gvk schema.GroupVersionKind, ns, name string, spec, status map[string]any) *unstructured.Unstructured {
 	u := &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": gvk.GroupVersion().String(),
@@ -287,6 +341,68 @@ func sharedEcosystem(env string) []client.Object {
 	}
 }
 
+// Revisions of the inventory-svc manifests and of the kube-prometheus-stack
+// chart: a tag has the same digest in every cluster.
+const (
+	inventorySvc320     = "3.2.0@sha256:3c9e7a1f5b2d80e4c6a7"
+	inventorySvc314     = "3.1.4@sha256:8f2b6d4e1a9c07b35e1d"
+	kubePromStack651    = "65.1.0@sha256:6510f4c2b8e9a1d7305c"
+	kubePromStackAppVer = "v0.77.1"
+)
+
+// platformFixtures returns what every management cluster runs alike besides
+// the Helm apps: an infra Kustomization per workload cluster (from
+// platform-manifests at platformRev), the Kustomization-based inventory-svc
+// on the primary workload cluster, and the monitoring stack in the
+// management cluster itself. The ages are how long ago each became Ready.
+func platformFixtures(env, platformRev string, platformAgo time.Duration, inventoryRev string, inventoryAgo, monitoringAgo time.Duration) []client.Object {
+	inventoryVer, _, _ := strings.Cut(inventoryRev, "@")
+	kpsVer, _, _ := strings.Cut(kubePromStack651, "@")
+	objs := []client.Object{
+		ociRepo("flux-system", "inventory-svc", "oci://ghcr.io/jaredpricedev/manifests/inventory-svc", "3.x", inventoryRev, readyCond("stored artifact for "+inventoryVer, inventoryAgo)),
+		ociRepo("flux-system", "kube-prometheus-stack", "oci://ghcr.io/prometheus-community/charts/kube-prometheus-stack", "65.x", kubePromStack651, readyCond("stored artifact for "+kpsVer, monitoringAgo)),
+	}
+
+	// Each workload cluster gets the platform's base layer, applied remotely
+	// once the management cluster's own infrastructure is ready.
+	for _, wl := range demoWorkloads[env] {
+		ks := kustom("flux-system", wl.Name+"-infra", sourcev1.OCIRepositoryKind, "platform-manifests", "./infra/workloads", platformRev,
+			readyCond("Applied revision: "+platformRev, platformAgo), meta.DependencyReference{Name: "infra-core"})
+		ks.Spec.PostBuild = &kustomizev1.PostBuild{Substitute: map[string]string{
+			"cluster_name": wl.Name, "cluster_region": wl.Region, "environment": env,
+		}}
+		withInventory(ks,
+			"_apps__Namespace", "_inventory__Namespace",
+			"cert-manager_cert-manager_apps_Deployment",
+			"kube-system_aws-load-balancer-controller_apps_Deployment",
+			"kube-system_external-dns_apps_Deployment",
+		)
+		objs = append(objs, onWorkload(ks, wl.SecretRef))
+	}
+
+	primary := demoWorkloads[env][0]
+	inv := kustom("apps", "inventory-svc", sourcev1.OCIRepositoryKind, "inventory-svc", "./deploy", inventoryRev,
+		readyCond("Applied revision: "+inventoryRev, inventoryAgo), meta.DependencyReference{Namespace: "flux-system", Name: primary.Name + "-infra"})
+	inv.Spec.TargetNamespace = "inventory"
+	withInventory(inv, "inventory_inventory-svc_apps_Deployment", "inventory_inventory-svc__Service", "inventory_inventory-svc__ConfigMap")
+	objs = append(objs, onWorkload(inv, primary.SecretRef))
+
+	kps := helmRel("monitoring", "kube-prometheus-stack", "kube-prometheus-stack", "kube-prometheus-stack", kpsVer, kubePromStackAppVer,
+		readyCond("Helm upgrade succeeded", monitoringAgo), helmv2.Snapshots{
+			{Version: 3, ChartName: "kube-prometheus-stack", ChartVersion: kpsVer, AppVersion: kubePromStackAppVer, Status: "deployed", Action: "upgrade", LastDeployed: metav1.NewTime(time.Now().Add(-monitoringAgo))},
+			{Version: 2, ChartName: "kube-prometheus-stack", ChartVersion: "62.7.0", AppVersion: "v0.76.1", Status: "superseded", Action: "upgrade", LastDeployed: metav1.NewTime(time.Now().Add(-monitoringAgo - 34*24*time.Hour))},
+		})
+	withInventory(kps,
+		"monitoring_kube-prometheus-stack-operator_apps_Deployment",
+		"monitoring_kube-prometheus-stack-grafana_apps_Deployment",
+		"monitoring_kube-prometheus-stack-kube-state-metrics_apps_Deployment",
+		"monitoring_kube-prometheus-stack-prometheus-node-exporter_apps_DaemonSet",
+		"monitoring_kube-prometheus-stack-prometheus_monitoring.coreos.com_Prometheus",
+		"monitoring_kube-prometheus-stack-alertmanager_monitoring.coreos.com_Alertmanager",
+	)
+	return append(objs, kps)
+}
+
 func devFixtures() []client.Object {
 	objs := []client.Object{
 		ociRepo("flux-system", "payments-api", "oci://ghcr.io/jaredpricedev/charts/payments-api", "1.x", "1.5.0@sha256:a1b2c3d4e5f60708090a", readyCond("stored artifact for 1.5.0", 3*time.Minute)),
@@ -303,14 +419,15 @@ func devFixtures() []client.Object {
 		},
 		kustom("flux-system", "infra-core", "OCIRepository", "platform-manifests", "./infra", "6.15.1@sha256:deadbeef1234567890ab", readyCond("Applied revision: 6.15.1", 4*time.Minute)),
 		kustom("flux-system", "platform-apps", "GitRepository", "fleet-infra", "./clusters/dev/apps", "main@sha1:7c4e91a", readyCond("Applied revision: main@7c4e91a", 2*time.Minute), meta.DependencyReference{Name: "infra-core"}),
-		helmRel("apps", "payments-api", "payments-api", "payments-api", "1.5.0", "1.5.0", readyCond("Helm upgrade succeeded", 3*time.Minute), helmv2.Snapshots{
+		onWorkload(helmRel("apps", "payments-api", "payments-api", "payments-api", "1.5.0", "1.5.0", readyCond("Helm upgrade succeeded", 3*time.Minute), helmv2.Snapshots{
 			{Version: 4, ChartName: "payments-api", ChartVersion: "1.5.0", AppVersion: "1.5.0", Status: "deployed", Action: "upgrade", LastDeployed: metav1.NewTime(time.Now().Add(-3 * time.Minute))},
 			{Version: 3, ChartName: "payments-api", ChartVersion: "1.4.2", AppVersion: "1.4.2", Status: "superseded", Action: "upgrade", LastDeployed: metav1.NewTime(time.Now().Add(-2 * time.Hour))},
-		}),
-		helmRel("apps", "checkout-ui", "checkout-ui", "checkout-ui", "2.1.0", "2.1.0", readyCond("Helm upgrade succeeded", 6*time.Minute), helmv2.Snapshots{
+		}), primarySecret("dev")),
+		onWorkload(helmRel("apps", "checkout-ui", "checkout-ui", "checkout-ui", "2.1.0", "2.1.0", readyCond("Helm upgrade succeeded", 6*time.Minute), helmv2.Snapshots{
 			{Version: 2, ChartName: "checkout-ui", ChartVersion: "2.1.0", AppVersion: "2.1.0", Status: "deployed", Action: "upgrade", LastDeployed: metav1.NewTime(time.Now().Add(-6 * time.Minute))},
-		}),
+		}), primarySecret("dev")),
 	}
+	objs = append(objs, platformFixtures("dev", "6.15.1@sha256:deadbeef1234567890ab", 4*time.Minute, inventorySvc320, 52*time.Hour, 9*24*time.Hour)...)
 	return append(objs, sharedEcosystem("dev")...)
 }
 
@@ -322,15 +439,16 @@ func stagingFixtures() []client.Object {
 		// Intentional multi-hop failure chain for showcasing 1-click root-cause diagnosis & blast-radius topology:
 		ociRepo("flux-system", "billing-oci", "oci://ghcr.io/jaredpricedev/manifests/billing", "3.x", "", failCond("OCIArtifactFetchFailed", "failed to pull artifact: 401 unauthorized: ghcr pull secret expired", 90*time.Second)),
 		kustom("flux-system", "infra-core", "OCIRepository", "platform-manifests", "./infra", "6.15.0@sha256:cafe1234567890abcdef", readyCond("Applied revision: 6.15.0", 2*time.Hour)),
-		kustom("flux-system", "billing-infra", "OCIRepository", "billing-oci", "./infra", "", failCond("ArtifactFailed", "OCIRepository 'flux-system/billing-oci' is not ready", 85*time.Second)),
-		kustom("flux-system", "billing-app", "OCIRepository", "billing-oci", "./app", "", failCond("DependencyNotReady", "dependency 'flux-system/billing-infra' is not ready", 80*time.Second), meta.DependencyReference{Name: "billing-infra"}),
-		helmRel("apps", "payments-api", "payments-api", "payments-api", "1.4.2", "1.4.2", readyCond("Helm upgrade succeeded", 42*time.Minute), helmv2.Snapshots{
+		// The chain breaks on the workload cluster the billing stack deploys to.
+		onWorkload(kustom("flux-system", "billing-infra", "OCIRepository", "billing-oci", "./infra", "", failCond("ArtifactFailed", "OCIRepository 'flux-system/billing-oci' is not ready", 85*time.Second)), primarySecret("staging")),
+		onWorkload(kustom("flux-system", "billing-app", "OCIRepository", "billing-oci", "./app", "", failCond("DependencyNotReady", "dependency 'flux-system/billing-infra' is not ready", 80*time.Second), meta.DependencyReference{Name: "billing-infra"}), primarySecret("staging")),
+		onWorkload(helmRel("apps", "payments-api", "payments-api", "payments-api", "1.4.2", "1.4.2", readyCond("Helm upgrade succeeded", 42*time.Minute), helmv2.Snapshots{
 			{Version: 3, ChartName: "payments-api", ChartVersion: "1.4.2", AppVersion: "1.4.2", Status: "deployed", Action: "upgrade", LastDeployed: metav1.NewTime(time.Now().Add(-42 * time.Minute))},
 			{Version: 2, ChartName: "payments-api", ChartVersion: "1.4.1", AppVersion: "1.4.1", Status: "superseded", Action: "upgrade", LastDeployed: metav1.NewTime(time.Now().Add(-24 * time.Hour))},
-		}),
-		helmRel("apps", "checkout-ui", "checkout-ui", "checkout-ui", "2.0.3", "2.0.3", readyCond("Helm upgrade succeeded", 3*time.Hour), helmv2.Snapshots{
+		}), primarySecret("staging")),
+		onWorkload(helmRel("apps", "checkout-ui", "checkout-ui", "checkout-ui", "2.0.3", "2.0.3", readyCond("Helm upgrade succeeded", 3*time.Hour), helmv2.Snapshots{
 			{Version: 5, ChartName: "checkout-ui", ChartVersion: "2.0.3", AppVersion: "2.0.3", Status: "deployed", Action: "upgrade", LastDeployed: metav1.NewTime(time.Now().Add(-3 * time.Hour))},
-		}),
+		}), primarySecret("staging")),
 		&corev1.Event{
 			ObjectMeta:     metav1.ObjectMeta{Namespace: "flux-system", Name: "billing-oci-err"},
 			InvolvedObject: corev1.ObjectReference{Kind: "OCIRepository", Namespace: "flux-system", Name: "billing-oci"},
@@ -339,6 +457,7 @@ func stagingFixtures() []client.Object {
 			Count:   4, LastTimestamp: metav1.NewTime(time.Now().Add(-45 * time.Second)),
 		},
 	}
+	objs = append(objs, platformFixtures("staging", "6.15.0@sha256:cafe1234567890abcdef", 2*time.Hour, inventorySvc320, 47*time.Hour, 12*24*time.Hour)...)
 	return append(objs, sharedEcosystem("staging")...)
 }
 
@@ -348,15 +467,49 @@ func prodFixtures() []client.Object {
 		ociRepo("flux-system", "checkout-ui", "oci://ghcr.io/jaredpricedev/charts/checkout-ui", "2.x", "2.0.3@sha256:554433221100ffeeddcc", readyCond("stored artifact for 2.0.3", 14*time.Hour)),
 		ociRepo("flux-system", "platform-manifests", "oci://ghcr.io/jaredpricedev/manifests/platform", "6.x", "6.14.2@sha256:babe9876543210fedcba", readyCond("stored artifact for 6.14.2", 48*time.Hour)),
 		kustom("flux-system", "infra-core", "OCIRepository", "platform-manifests", "./infra", "6.14.2@sha256:babe9876543210fedcba", readyCond("Applied revision: 6.14.2", 48*time.Hour)),
-		helmRel("apps", "payments-api", "payments-api", "payments-api", "1.4.0", "1.4.0", readyCond("Helm upgrade succeeded", 26*time.Hour), helmv2.Snapshots{
+		onWorkload(helmRel("apps", "payments-api", "payments-api", "payments-api", "1.4.0", "1.4.0", readyCond("Helm upgrade succeeded", 26*time.Hour), helmv2.Snapshots{
 			{Version: 7, ChartName: "payments-api", ChartVersion: "1.4.0", AppVersion: "1.4.0", Status: "deployed", Action: "upgrade", LastDeployed: metav1.NewTime(time.Now().Add(-26 * time.Hour))},
 			{Version: 6, ChartName: "payments-api", ChartVersion: "1.3.9", AppVersion: "1.3.9", Status: "superseded", Action: "upgrade", LastDeployed: metav1.NewTime(time.Now().Add(-72 * time.Hour))},
-		}),
-		helmRel("apps", "checkout-ui", "checkout-ui", "checkout-ui", "2.0.3", "2.0.3", readyCond("Helm upgrade succeeded", 14*time.Hour), helmv2.Snapshots{
+		}), primarySecret("prod")),
+		onWorkload(helmRel("apps", "checkout-ui", "checkout-ui", "checkout-ui", "2.0.3", "2.0.3", readyCond("Helm upgrade succeeded", 14*time.Hour), helmv2.Snapshots{
 			{Version: 4, ChartName: "checkout-ui", ChartVersion: "2.0.3", AppVersion: "2.0.3", Status: "deployed", Action: "upgrade", LastDeployed: metav1.NewTime(time.Now().Add(-14 * time.Hour))},
-		}),
+		}), primarySecret("prod")),
+
+		// The EU region runs the same apps from the same charts, released
+		// from the apps-eu namespace onto the prod-euw1 workload cluster.
+		euRelease(helmRel("apps-eu", "payments-api", "payments-api", "payments-api", "1.4.0", "1.4.0", readyCond("Helm upgrade succeeded", 25*time.Hour), helmv2.Snapshots{
+			{Version: 5, ChartName: "payments-api", ChartVersion: "1.4.0", AppVersion: "1.4.0", Status: "deployed", Action: "upgrade", LastDeployed: metav1.NewTime(time.Now().Add(-25 * time.Hour))},
+			{Version: 4, ChartName: "payments-api", ChartVersion: "1.3.9", AppVersion: "1.3.9", Status: "superseded", Action: "upgrade", LastDeployed: metav1.NewTime(time.Now().Add(-71 * time.Hour))},
+		})),
+		// A values change for the EU CDN is being rolled out right now.
+		euRelease(progressingRelease(helmRel("apps-eu", "checkout-ui", "checkout-ui", "checkout-ui", "2.0.3", "2.0.3", nil, helmv2.Snapshots{
+			{Version: 4, ChartName: "checkout-ui", ChartVersion: "2.0.3", AppVersion: "2.0.3", Status: "pending-upgrade", Action: "upgrade", LastDeployed: metav1.NewTime(time.Now().Add(-45 * time.Second))},
+			{Version: 3, ChartName: "checkout-ui", ChartVersion: "2.0.3", AppVersion: "2.0.3", Status: "deployed", Action: "upgrade", LastDeployed: metav1.NewTime(time.Now().Add(-13 * time.Hour))},
+		}), 45*time.Second)),
 	}
+	objs = append(objs, platformFixtures("prod", "6.14.2@sha256:babe9876543210fedcba", 48*time.Hour, inventorySvc314, 230*time.Hour, 16*24*time.Hour)...)
 	return append(objs, sharedEcosystem("prod")...)
+}
+
+// euRelease makes a prod HelmRelease of the apps-eu namespace release into
+// the apps namespace of the prod-euw1 workload cluster.
+func euRelease(hr *helmv2.HelmRelease) client.Object {
+	hr.Spec.ReleaseName, hr.Spec.TargetNamespace, hr.Spec.StorageNamespace = hr.Name, "apps", "apps"
+	withInventory(hr, "apps_"+hr.Name+"_apps_Deployment", "apps_"+hr.Name+"__Service")
+	return onWorkload(hr, "prod-euw1-kubeconfig")
+}
+
+// progressingRelease makes hr show an upgrade helm-controller started ago
+// for a new generation of its spec, and has not finished yet.
+func progressingRelease(hr *helmv2.HelmRelease, ago time.Duration) *helmv2.HelmRelease {
+	const msg = "Running 'upgrade' action with timeout of 5m0s"
+	at := metav1.NewTime(time.Now().Add(-ago))
+	hr.Generation = hr.Status.ObservedGeneration + 1
+	hr.Status.Conditions = []metav1.Condition{
+		{Type: meta.ReadyCondition, Status: metav1.ConditionUnknown, Reason: meta.ProgressingReason, Message: msg, LastTransitionTime: at},
+		{Type: meta.ReconcilingCondition, Status: metav1.ConditionTrue, Reason: meta.ProgressingReason, Message: msg, LastTransitionTime: at},
+	}
+	return hr
 }
 
 // AppliedBy marks demo objects ("cluster/namespace/name") as applied by a
@@ -386,10 +539,12 @@ func markAppliedBy(clusterName string, objs []client.Object) {
 // OCIRepository, values the broken tag.
 var BrokenVersions = map[string]string{"staging/flux-system/checkout-ui": "2.1.0"}
 
-// simulateControllers plays source-controller and helm-controller for the
-// demo fleet: an OCIRepository moved to a new tag stores that tag's artifact,
-// and the HelmReleases charting from it upgrade to it. Without it, demo
-// promotions would never show up in the matrix.
+// simulateControllers plays source-controller, kustomize-controller and
+// helm-controller for the demo fleet: an OCIRepository moved to a new tag
+// stores that tag's artifact, and the Kustomizations reconciling from it and
+// the HelmReleases charting from it (in any namespace, whichever cluster
+// they deploy to) upgrade to it. Without it, demo promotions would never
+// show up in the matrix.
 func simulateControllers(ctx context.Context, c client.Client, clusterName string, ref store.ObjectRef, digests map[string]string) {
 	if ref.Kind != sourcev1.OCIRepositoryKind {
 		return
@@ -473,23 +628,23 @@ func simulateControllers(ctx context.Context, c client.Client, clusterName strin
 	}
 }
 
-// demoValues are the spec.values of the payments-api HelmRelease per
-// cluster: environments drift in more than their versions, which the
-// environment comparison view shows.
+// demoValues are the spec.values of HelmReleases ("cluster/namespace/name"):
+// environments, and regions within one, drift in more than their versions,
+// which the environment comparison view shows.
 var demoValues = map[string]string{
-	"dev":     `{"replicaCount":1,"featureFlags":{"newCheckout":true},"resources":{"limits":{"memory":"512Mi"}}}`,
-	"staging": `{"replicaCount":2,"featureFlags":{"newCheckout":true},"resources":{"limits":{"memory":"512Mi"}}}`,
-	"prod":    `{"replicaCount":4,"featureFlags":{"newCheckout":false},"resources":{"limits":{"memory":"256Mi"}},"podDisruptionBudget":{"minAvailable":3}}`,
+	"dev/apps/payments-api":     `{"replicaCount":1,"featureFlags":{"newCheckout":true},"resources":{"limits":{"memory":"512Mi"}}}`,
+	"staging/apps/payments-api": `{"replicaCount":2,"featureFlags":{"newCheckout":true},"resources":{"limits":{"memory":"512Mi"}}}`,
+	"prod/apps/payments-api":    `{"replicaCount":4,"featureFlags":{"newCheckout":false},"resources":{"limits":{"memory":"256Mi"}},"podDisruptionBudget":{"minAvailable":3}}`,
+	"prod/apps-eu/payments-api": `{"replicaCount":3,"region":"eu-west-1","featureFlags":{"newCheckout":false},"resources":{"limits":{"memory":"256Mi"}},"podDisruptionBudget":{"minAvailable":2}}`,
+	"prod/apps-eu/checkout-ui":  `{"replicaCount":2,"region":"eu-west-1","cdn":{"origin":"https://static.eu.checkout.example.com"}}`,
 }
 
 func setDemoValues(clusterName string, objs []client.Object) {
-	v, ok := demoValues[clusterName]
-	if !ok {
-		return
-	}
 	for _, o := range objs {
-		if hr, ok := o.(*helmv2.HelmRelease); ok && hr.Namespace == "apps" && hr.Name == "payments-api" {
-			hr.Spec.Values = &apiextensionsv1.JSON{Raw: []byte(v)}
+		if hr, ok := o.(*helmv2.HelmRelease); ok {
+			if v, ok := demoValues[clusterName+"/"+hr.Namespace+"/"+hr.Name]; ok {
+				hr.Spec.Values = &apiextensionsv1.JSON{Raw: []byte(v)}
+			}
 		}
 	}
 }

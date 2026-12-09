@@ -46,6 +46,14 @@ var demoApps = []demoApp{
 		prod:     []int{0, 2, 4, 5},
 		mode:     release.ModeClusterPatch,
 	},
+	{
+		name:     "inventory-svc",
+		versions: []string{"3.0.0", "3.0.2", "3.1.0", "3.1.3", "3.1.4", "3.2.0"},
+		released: []float64{80, 61, 40, 20, 8.5, 2.2},
+		staging:  5,
+		prod:     []int{0, 2, 3, 4},
+		mode:     release.ModeOCIRetag,
+	},
 }
 
 // incident is what went wrong with a version in a tier.
@@ -74,7 +82,7 @@ var demoHotfixes = map[string]time.Duration{
 }
 
 // History returns a realistic deployment history of the demo fleet over
-// the 90 days before now, oldest first: each version of three apps released
+// the 90 days before now, oldest first: each version of four apps released
 // to dev automatically, promoted to staging by hand and to prod on
 // approval, with a few failures, rollbacks and fixes along the way.
 func History(now time.Time) []release.Deployment {

@@ -41,6 +41,11 @@ multiCluster:
   #     ociTag: dev
   #     gitRepo: jaredpricedev/fleet-infra
   #     gitPath: clusters/dev/
+  #     # Workload clusters this cluster's Flux deploys to via spec.kubeConfig.secretRef.
+  #     workloads:
+  #       - name: dev-usw2
+  #         secretRef: dev-usw2-kubeconfig
+  #         region: us-west-2
   clusters: []
   # Auto-discover remote clusters from kubeconfig Secrets in a namespace.
   secretDiscovery:

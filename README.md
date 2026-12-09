@@ -67,6 +67,13 @@ multiCluster:
       ociTag: dev
       gitRepo: jaredpricedev/fleet-infra
       gitPath: clusters/dev/
+      # Workload clusters this management cluster's Flux deploys to through
+      # spec.kubeConfig.secretRef. Optional: they name and place targets on
+      # the fleet map; an unlisted target is named after its Secret.
+      workloads:
+        - name: dev-usw2
+          secretRef: dev-usw2-kubeconfig
+          region: us-west-2
     - name: staging
       displayName: Staging (us-east)
       tier: staging

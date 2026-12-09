@@ -3,6 +3,8 @@ package cluster
 import (
 	"context"
 	"errors"
+	"os"
+	"slices"
 	"testing"
 	"time"
 
@@ -233,5 +235,36 @@ func TestFreezeExpiryCallsCallbackAndWatchErrorMarksDisconnected(t *testing.T) {
 	infos := m.Clusters()
 	if infos[0].Connected || infos[0].Err == "" {
 		t.Fatalf("expected watch error to mark cluster disconnected: %+v", infos[0])
+	}
+}
+
+// A clusters.yaml lists each management cluster's workload clusters, and
+// the manager reports them with the cluster.
+func TestConfigWorkloads(t *testing.T) {
+	path := t.TempDir() + "/clusters.yaml"
+	const doc = `clusters:
+  - name: prod
+    tier: prod
+    workloads:
+      - name: prod-euw1
+        displayName: Prod EU
+        secretRef: prod-euw1-kubeconfig
+        region: eu-west-1
+      - name: prod-use1
+        secretRef: prod-use1-kubeconfig
+`
+	if err := os.WriteFile(path, []byte(doc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfgs, err := LoadConfigFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []WorkloadConfig{
+		{Name: "prod-euw1", DisplayName: "Prod EU", SecretRef: "prod-euw1-kubeconfig", Region: "eu-west-1"},
+		{Name: "prod-use1", SecretRef: "prod-use1-kubeconfig"},
+	}
+	if len(cfgs) != 1 || !slices.Equal(cfgs[0].Workloads, want) {
+		t.Fatalf("workloads = %+v, want %+v", cfgs, want)
 	}
 }

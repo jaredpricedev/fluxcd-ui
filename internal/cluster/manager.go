@@ -50,6 +50,22 @@ type ClusterConfig struct {
 	GitRepo   string `json:"gitRepo,omitempty" yaml:"gitRepo,omitempty"`     // e.g. org/fleet-infra
 	GitBranch string `json:"gitBranch,omitempty" yaml:"gitBranch,omitempty"` // e.g. main
 	GitPath   string `json:"gitPath,omitempty" yaml:"gitPath,omitempty"`     // e.g. clusters/prod
+
+	// Workloads names the workload clusters this cluster's Flux deploys to
+	// through spec.kubeConfig.secretRef. They give the fleet map display
+	// names and regions; a target that is not listed is still shown, named
+	// after its kubeconfig Secret.
+	Workloads []WorkloadConfig `json:"workloads,omitempty" yaml:"workloads,omitempty"`
+}
+
+// WorkloadConfig is a workload cluster a management cluster deploys to.
+type WorkloadConfig struct {
+	Name        string `json:"name" yaml:"name"`
+	DisplayName string `json:"displayName,omitempty" yaml:"displayName,omitempty"`
+	// SecretRef is the kubeconfig Secret the Kustomizations and
+	// HelmReleases name in spec.kubeConfig.secretRef.name.
+	SecretRef string `json:"secretRef" yaml:"secretRef"`
+	Region    string `json:"region,omitempty" yaml:"region,omitempty"`
 }
 
 // FreezeState tracks an active deployment freeze on a cluster/environment.
@@ -130,6 +146,7 @@ type Info struct {
 	Connected   bool
 	Err         string
 	Freeze      FreezeState
+	Workloads   []WorkloadConfig
 }
 
 // Manager holds all configured clusters and coordinates multi-cluster startup,
@@ -347,6 +364,7 @@ func (m *Manager) Clusters() []Info {
 			GitPath:     cl.Config.GitPath,
 			Connected:   cl.Connected,
 			Freeze:      m.freezes[name],
+			Workloads:   cl.Config.Workloads,
 		}
 		if cl.Err != nil {
 			info.Err = cl.Err.Error()

@@ -12,8 +12,8 @@ import (
 func TestHistory(t *testing.T) {
 	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
 	deps := History(now)
-	if n := len(deps); n < 50 || n > 75 {
-		t.Errorf("%d deployments, want about 60", n)
+	if n := len(deps); n < 65 || n > 90 {
+		t.Errorf("%d deployments, want about 75", n)
 	}
 
 	running := map[string]string{} // name/tier -> version
@@ -53,6 +53,7 @@ func TestHistory(t *testing.T) {
 		"payments-api/prod": "1.4.0", "payments-api/staging": "1.4.2", "payments-api/dev": "1.5.0",
 		"checkout-ui/prod": "2.0.3", "checkout-ui/staging": "2.0.3", "checkout-ui/dev": "2.1.0",
 		"platform-manifests/prod": "6.14.2", "platform-manifests/staging": "6.15.0", "platform-manifests/dev": "6.15.1",
+		"inventory-svc/prod": "3.1.4", "inventory-svc/staging": "3.2.0", "inventory-svc/dev": "3.2.0",
 	} {
 		if running[key] != want {
 			t.Errorf("%s runs %q, want %q", key, running[key], want)
