@@ -24,6 +24,7 @@ type Service struct {
 	Clusters *cluster.Manager
 	Exec     *Executor
 	Requests *Requests
+	History  *History
 	Audit    *audit.Log
 	State    state.Store
 	Log      *slog.Logger
@@ -47,6 +48,7 @@ func NewService(p *Policy, mgr *cluster.Manager, exec *Executor, st state.Store,
 		Clusters: mgr,
 		Exec:     exec,
 		Requests: NewRequests(st),
+		History:  NewHistory(st),
 		Audit:    auditLog,
 		State:    st,
 		Log:      log,
@@ -58,6 +60,7 @@ func NewService(p *Policy, mgr *cluster.Manager, exec *Executor, st state.Store,
 func (s *Service) SetClock(now func() time.Time) {
 	s.now = now
 	s.Requests.now = now
+	s.History.now = now
 }
 
 func (s *Service) audit(user string, groups []string, cluster, action, target, detail string, status audit.Status, err error) {
@@ -309,8 +312,25 @@ const (
 	TriggerRollback = "rollback"
 )
 
-// Promoted records a promotion that was made.
-func (s *Service) Promoted(ctx context.Context, plan *promote.Plan, mode, trigger, by string) {}
+// Promoted records a promotion that was made in the deployment history and
+// returns the deployment.
+func (s *Service) Promoted(ctx context.Context, plan *promote.Plan, mode, trigger, by string) Deployment {
+	d := Deployment{
+		KindID: plan.KindID, Kind: plan.Kind, Namespace: plan.Namespace, Name: plan.Name,
+		Cluster: plan.ToCluster, Tier: plan.ToTier,
+		Version: plan.FromVersion, Digest: plan.FromDigest, PreviousVersion: plan.ToVersion,
+		Mode: cmp.Or(mode, ModeClusterPatch), Trigger: trigger, By: by,
+	}
+	if ref, ok := s.StageOf(ctx, plan.KindID, plan.Kind, plan.Namespace, plan.Name, plan.ToCluster); ok {
+		d.Pipeline = ref.Pipeline.Name
+	}
+	d.LeadStart = s.History.FirstSeen(ctx, d.Object(), d.Version)
+	d, err := s.History.Add(ctx, d)
+	if err != nil {
+		s.Log.Warn("recording deployment", "object", d.Object(), "cluster", d.Cluster, "err", err)
+	}
+	return d
+}
 
 // Tick expires stale requests and makes approved ones whose gates now allow.
 func (s *Service) Tick(ctx context.Context) {
