@@ -17,13 +17,14 @@ var healthOrder = []store.Health{
 
 // inventoryView is the managed objects section of a drawer.
 type inventoryView struct {
-	Path      string // the object's /objects/... path
-	ClusterQS string // optional ?cluster=... suffix
-	Count     int
-	Groups    []inventoryGroup
-	Enabled   bool // health checks are enabled
-	Checked   bool // health was checked
-	Summary   []healthCount
+	Path         string // the object's /objects/... path
+	ClusterQS    string // optional ?cluster=... suffix
+	Count        int
+	Groups       []inventoryGroup
+	Enabled      bool   // health checks are enabled
+	Checked      bool   // health was checked
+	RemoteTarget string // non-empty when object deploys to a remote cluster via spec.kubeConfig
+	Summary      []healthCount
 }
 
 type inventoryGroup struct {
@@ -46,7 +47,18 @@ type healthCount struct {
 
 // newInventoryView builds the section; health is nil until checked.
 func newInventoryView(path, clusterQS string, d flux.Detail, enabled bool, health map[string]store.ObjectHealth) inventoryView {
-	v := inventoryView{Path: path, ClusterQS: clusterQS, Count: d.InventoryCount(), Enabled: enabled, Checked: health != nil}
+	if d.RemoteTarget != "" {
+		enabled = false
+		health = nil
+	}
+	v := inventoryView{
+		Path:         path,
+		ClusterQS:    clusterQS,
+		Count:        d.InventoryCount(),
+		Enabled:      enabled,
+		Checked:      health != nil,
+		RemoteTarget: d.RemoteTarget,
+	}
 	counts := map[store.Health]int{}
 	for _, g := range d.Inventory {
 		ig := inventoryGroup{Kind: g.Kind, APIVersion: g.APIVersion}

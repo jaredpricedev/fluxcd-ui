@@ -254,7 +254,7 @@
                    data-node-w="{{.W}}"
                    data-node-h="{{.H}}"
                    data-node-color="{{nodeStroke .State .Blasted}}">
-                  <title>{{.Kind}} {{.Namespace}}/{{.Name}} ({{.State}}){{with .Revision}} · {{.}}{{end}}{{with .AppliedBy}} · applied by {{.}}{{end}}{{with .Message}} — {{.}}{{end}}</title>
+                  <title>{{.Kind}} {{.Namespace}}/{{.Name}} ({{.State}}){{with .Revision}} · {{.}}{{end}}{{with .RemoteTarget}} · remote target ({{.}}){{end}}{{with .AppliedBy}} · applied by {{.}}{{end}}{{with .Message}} — {{.}}{{end}}</title>
                   <rect width="{{.W}}" height="{{.H}}" rx="10"
                         data-node-rect
                         class="fill-white dark:fill-slate-950"
@@ -267,6 +267,8 @@
                   <text x="55" y="20" class="text-[10px]">🔒</text>
                   {{- else if .Frozen}}
                   <text x="55" y="20" class="text-[10px]">❄</text>
+                  {{- else if .RemoteTarget}}
+                  <text x="55" y="20" class="fill-sky-600 text-[10px] font-semibold dark:fill-sky-400">↗</text>
                   {{- end}}
                   <text x="{{add .W -30}}" y="20" text-anchor="end" class="fill-slate-400 font-mono text-[10px]">{{.Revision}}</text>
                   <g data-focus-url="/topology?focus={{.ID}}{{if $.MultiCluster}}&cluster={{$.Cluster}}{{end}}{{if $.Namespace}}&ns={{$.Namespace}}{{end}}{{if $.Owners}}&owners=1{{end}}" class="cursor-pointer">

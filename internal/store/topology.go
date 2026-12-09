@@ -32,6 +32,7 @@ type GraphNode struct {
 	ErrorSnippet    string // concise 1-line status/error preview for the card
 	GateHeld        bool   // managed by freeze-gate hold
 	Frozen          bool   // suspended by cluster freeze
+	RemoteTarget    string // spec.kubeConfig.secretRef.name when deploying to a remote cluster
 	AppliedBy       string // parent Kustomization/Flux Operator applying this object
 	UpstreamCount   int    // transitive upstream prerequisites
 	DownstreamCount int    // transitive downstream impact ("what-if" blast radius)
@@ -251,6 +252,9 @@ func (s *Store) TopologyFiltered(ctx context.Context, f TopologyFilter) *Topolog
 
 			switch o := obj.(type) {
 			case *kustomizev1.Kustomization:
+				if o.Spec.KubeConfig != nil && o.Spec.KubeConfig.SecretRef.Name != "" {
+					n.RemoteTarget = o.Spec.KubeConfig.SecretRef.Name
+				}
 				if ref := o.Spec.SourceRef; ref.Name != "" {
 					if sk, ok := flux.KindByGroupKind(sourcev1.GroupVersion.Group, ref.Kind); ok {
 						srcNS := cmp.Or(ref.Namespace, o.Namespace)
@@ -262,6 +266,9 @@ func (s *Store) TopologyFiltered(ctx context.Context, f TopologyFilter) *Topolog
 					edges = append(edges, GraphEdge{FromID: "kustomizations/" + depNS + "/" + dep.Name, ToID: id, Kind: "dependsOn"})
 				}
 			case *helmv2.HelmRelease:
+				if o.Spec.KubeConfig != nil && o.Spec.KubeConfig.SecretRef.Name != "" {
+					n.RemoteTarget = o.Spec.KubeConfig.SecretRef.Name
+				}
 				if chartRef, ok := helmReleaseChart(o); ok {
 					if sk, ok := flux.KindByGroupKind(sourcev1.GroupVersion.Group, chartRef.Kind); ok {
 						edges = append(edges, GraphEdge{FromID: sk.ID + "/" + chartRef.Namespace + "/" + chartRef.Name, ToID: id, Kind: "source"})

@@ -29,14 +29,20 @@
     <section class="px-6 pb-6">
       <div class="mb-3 flex items-center gap-3">
         <h3 class="text-xs font-semibold tracking-wide text-slate-500 uppercase">Diff with source</h3>
+        {{- if not .Detail.RemoteTarget}}
         <button type="button" hx-get="/objects/{{.Kind.ID}}/{{.Namespace}}/{{.Name}}/diff{{.ClusterQS}}" hx-target="#drawer-diff" hx-swap="innerHTML" hx-disabled-elt="this"
                 class="ml-auto inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 shadow-xs hover:bg-slate-50 disabled:cursor-wait disabled:opacity-60 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700">
           <svg viewBox="0 0 20 20" fill="currentColor" class="size-3.5 in-[.htmx-request]:animate-spin" aria-hidden="true"><path fill-rule="evenodd" d="M15.31 11.42a5.5 5.5 0 0 1-9.2 2.47l-.32-.32h2.43a.75.75 0 0 0 0-1.5H4.25a.75.75 0 0 0-.75.75v3.98a.75.75 0 0 0 1.5 0v-2.35l.31.31a7 7 0 0 0 11.71-3.14.75.75 0 1 0-1.45-.39Zm1.23-3.72a.75.75 0 0 0 .22-.53V3.2a.75.75 0 0 0-1.5 0v2.35l-.31-.31A7 7 0 0 0 3.24 8.38a.75.75 0 1 0 1.45.39 5.5 5.5 0 0 1 9.2-2.47l.31.31h-2.43a.75.75 0 0 0 0 1.5h3.98a.75.75 0 0 0 .53-.22Z" clip-rule="evenodd"/></svg>
           Compute diff
         </button>
+        {{- end}}
       </div>
       <div id="drawer-diff">
+        {{- with .Detail.RemoteTarget}}
+        <p class="text-sm text-slate-500">Deploys to a remote cluster via kubeconfig Secret <span class="font-mono text-xs text-slate-700 dark:text-slate-300">{{.}}</span> — live diff against the management cluster is skipped.</p>
+        {{- else}}
         <p class="text-sm text-slate-500">Build the source's latest artifact, as kustomize-controller would, and compare it with the cluster.</p>
+        {{- end}}
       </div>
     </section>
     {{- end}}
@@ -45,7 +51,7 @@
       <div class="mb-3 flex items-center gap-3">
         <h3 class="text-xs font-semibold tracking-wide text-slate-500 uppercase">Values and manifest</h3>
         {{- with .Detail.History}}{{with index . 0}}<span class="font-mono text-xs text-slate-400">revision {{.Revision}}</span>{{end}}{{end}}
-        {{- if .Can.Inspect}}
+        {{- if and .Can.Inspect (not .Detail.RemoteTarget)}}
         <button type="button" hx-get="/objects/{{.Kind.ID}}/{{.Namespace}}/{{.Name}}/release{{.ClusterQS}}" hx-target="#drawer-release" hx-swap="innerHTML" hx-disabled-elt="this"
                 class="ml-auto inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 shadow-xs hover:bg-slate-50 disabled:cursor-wait disabled:opacity-60 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700">
           <svg viewBox="0 0 20 20" fill="currentColor" class="size-3.5 in-[.htmx-request]:animate-spin" aria-hidden="true"><path fill-rule="evenodd" d="M4.5 2A1.5 1.5 0 0 0 3 3.5v13A1.5 1.5 0 0 0 4.5 18h11a1.5 1.5 0 0 0 1.5-1.5V7.62a1.5 1.5 0 0 0-.44-1.06l-4.12-4.12A1.5 1.5 0 0 0 11.38 2H4.5Zm2.25 8.5a.75.75 0 0 0 0 1.5h6.5a.75.75 0 0 0 0-1.5h-6.5Zm0 3a.75.75 0 0 0 0 1.5h6.5a.75.75 0 0 0 0-1.5h-6.5Z" clip-rule="evenodd"/></svg>
@@ -54,7 +60,9 @@
         {{- end}}
       </div>
       <div id="drawer-release">
-        {{- if .Can.Inspect}}
+        {{- if .Detail.RemoteTarget}}
+        <p class="text-sm text-slate-500">Deploys to a remote cluster via kubeconfig Secret <span class="font-mono text-xs text-slate-700 dark:text-slate-300">{{.Detail.RemoteTarget}}</span> — the Helm release Secret is stored on that target cluster and is not queried here.</p>
+        {{- else if .Can.Inspect}}
         <p class="text-sm text-slate-500">Load the values Flux passed to Helm and the manifest Helm rendered, as stored in the current release.</p>
         {{- else}}
         <p class="text-sm text-slate-500">You are not allowed to inspect this release.</p>
@@ -125,9 +133,12 @@
     </div>
     <h2 id="drawer-title" class="mt-1 truncate text-lg font-semibold"><span class="text-slate-400 dark:text-slate-500">{{.Namespace}}/</span>{{.Name}}</h2>
     {{- if not .Missing}}
-    <div class="mt-2 flex flex-wrap items-center gap-3">
+    <div class="mt-2 flex flex-wrap items-center gap-2.5">
       {{- template "pill" .Detail.Status.State}}
       {{- if .Detail.Pending}}{{template "pending" .Detail.Row}}{{end}}
+      {{- with .Detail.RemoteTarget}}
+      <span class="inline-flex items-center gap-1 rounded-full bg-sky-50 px-2.5 py-0.5 font-mono text-[11px] font-medium text-sky-700 ring-1 ring-sky-600/20 ring-inset dark:bg-sky-500/15 dark:text-sky-300" title="Deploys to a remote cluster via spec.kubeConfig.secretRef">↗ remote: {{.}}</span>
+      {{- end}}
     </div>
     {{- if .Actions}}{{template "actions" .}}{{end}}
     {{- end}}
@@ -435,7 +446,9 @@
       Managed objects
       <span class="rounded-full bg-slate-100 px-2 py-0.5 font-medium tabular-nums normal-case text-slate-600 dark:bg-slate-800 dark:text-slate-300">{{.Count}}</span>
     </h3>
-    {{- if .Checked}}
+    {{- if .RemoteTarget}}
+    <span class="ml-auto rounded-full bg-sky-50 px-2 py-0.5 font-mono text-[10px] font-medium text-sky-700 ring-1 ring-sky-600/20 ring-inset dark:bg-sky-500/15 dark:text-sky-300">remote: {{.RemoteTarget}}</span>
+    {{- else if .Checked}}
     {{- range .Summary}}
     <span class="inline-flex items-center gap-1 text-xs {{healthClass .Health}}"><span class="size-1.5 rounded-full {{healthDot .Health}}"></span>{{.Count}} {{.Health}}</span>
     {{- end}}
@@ -451,6 +464,11 @@
     </span>
     {{- end}}
   </div>
+  {{- with .RemoteTarget}}
+  <p class="mb-3 rounded-lg border border-sky-200 bg-sky-50/70 px-3 py-2 text-xs text-sky-900 dark:border-sky-500/30 dark:bg-sky-500/10 dark:text-sky-200">
+    Deployed to a remote cluster via kubeconfig Secret <span class="font-mono font-medium">{{.}}</span>. Inventory entries are listed from Flux status; live object health and pod drill-down on the target cluster are not queried.
+  </p>
+  {{- end}}
   {{- if .Groups}}
   <div class="divide-y divide-slate-100 rounded-lg border border-slate-200 dark:divide-slate-800 dark:border-slate-800">
     {{- range .Groups}}
@@ -467,11 +485,11 @@
         <li class="py-0.5">
           <div class="flex min-w-0 items-center gap-2">
             {{- if $.Checked}}<span class="size-1.5 shrink-0 rounded-full {{healthDot .Health.Health}}" title="{{.Health.Health}}{{with .Health.Message}}: {{.}}{{end}}"></span>{{end}}
-            {{- if .KindID}}
+            {{- if and .KindID (not $.RemoteTarget)}}
             <button type="button" class="truncate text-left text-indigo-600 hover:underline dark:text-indigo-400" hx-get="/objects/{{.KindID}}/{{.Namespace}}/{{.Name}}{{$.ClusterQS}}" hx-target="#drawer" hx-swap="innerHTML">
               {{- with .Namespace}}<span class="text-indigo-400 dark:text-indigo-300/70">{{.}}/</span>{{end}}{{.Name -}}
             </button>
-            {{- else if isWorkloadKind .Kind}}
+            {{- else if and (isWorkloadKind .Kind) (not $.RemoteTarget)}}
             <button type="button" class="truncate text-left text-indigo-600 hover:underline dark:text-indigo-400" hx-get="/workloads/{{.Kind}}/{{.Namespace}}/{{.Name}}{{$.ClusterQS}}" hx-target="#drawer-workload" hx-swap="innerHTML">
               {{- with .Namespace}}<span class="text-indigo-400 dark:text-indigo-300/70">{{.}}/</span>{{end}}{{.Name -}}
             </button>

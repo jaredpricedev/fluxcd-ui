@@ -71,6 +71,9 @@
                 class="text-slate-300 opacity-0 transition-opacity hover:text-amber-400 group-hover:opacity-100 data-[starred=true]:text-amber-400 data-[starred=true]:opacity-100 dark:text-slate-600"
                 title="Pin to Watchlist" aria-label="Pin to Watchlist">★</button>
         <span class="text-slate-400 dark:text-slate-500">{{.Namespace}}/</span><span class="font-medium">{{.Name}}</span>
+        {{- with .RemoteTarget}}
+        <span class="rounded bg-sky-50 px-1.5 py-0.5 font-mono text-[10px] font-medium text-sky-700 ring-1 ring-sky-600/20 ring-inset dark:bg-sky-500/15 dark:text-sky-300" title="Deploys to remote cluster via kubeconfig Secret {{.}}">↗ remote</span>
+        {{- end}}
       </div>
     </td>
     {{- range .Cells}}

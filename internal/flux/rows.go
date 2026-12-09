@@ -173,6 +173,10 @@ func describeHelmRelease(o *helmv2.HelmRelease) Detail {
 	f.add("Version constraint", version)
 	f.add("Source", source)
 	f.add("Release", o.GetReleaseNamespace()+"/"+o.GetReleaseName())
+	if o.Spec.KubeConfig != nil && o.Spec.KubeConfig.SecretRef.Name != "" {
+		d.RemoteTarget = o.Spec.KubeConfig.SecretRef.Name
+		f.addMono("Target kubeconfig", d.RemoteTarget)
+	}
 	if latest != nil {
 		f.addMono("Deployed chart", latest.ChartVersion)
 		f.addMono("App version", latest.AppVersion)
@@ -238,6 +242,10 @@ func describeKustomization(o *kustomizev1.Kustomization) Detail {
 	f.add("Source", source)
 	f.addMono("Path", path)
 	f.add("Target namespace", o.Spec.TargetNamespace)
+	if o.Spec.KubeConfig != nil && o.Spec.KubeConfig.SecretRef.Name != "" {
+		d.RemoteTarget = o.Spec.KubeConfig.SecretRef.Name
+		f.addMono("Target kubeconfig", d.RemoteTarget)
+	}
 	f.add("Prune", strconv.FormatBool(o.Spec.Prune))
 	f.addMono("Last applied revision", o.Status.LastAppliedRevision)
 	f.addMono("Last attempted revision", o.Status.LastAttemptedRevision)

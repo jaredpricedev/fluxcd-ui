@@ -792,6 +792,14 @@ func (s *Server) handleReleaseDiff(w http.ResponseWriter, r *http.Request) {
 		s.render(w, http.StatusForbidden, "release-diff", releaseDiffView{Err: err})
 		return
 	}
+	if k, ok := flux.KindByID("helmreleases"); ok {
+		if d, err := be.Get(r.Context(), k, ns, name); err == nil && d.RemoteTarget != "" {
+			s.render(w, http.StatusOK, "release-diff", releaseDiffView{
+				Err: fmt.Errorf("this HelmRelease deploys to a remote cluster via kubeconfig Secret %q; revision diffs are not queried from the management cluster", d.RemoteTarget),
+			})
+			return
+		}
+	}
 	fromRev, _ := strconv.Atoi(r.URL.Query().Get("from"))
 	toRev, _ := strconv.Atoi(r.URL.Query().Get("to"))
 	if fromRev <= 0 || toRev <= 0 {

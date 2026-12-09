@@ -51,6 +51,9 @@ type Row struct {
 	// ReconcileRequestedAt is the last reconciliation request, when its token
 	// is a timestamp (as set by the flux CLI and this UI).
 	ReconcileRequestedAt time.Time
+	// RemoteTarget is the name of spec.kubeConfig.secretRef when a Kustomization
+	// or HelmRelease deploys to a remote cluster instead of the local one.
+	RemoteTarget string
 }
 
 // Detail is one object in the detail drawer.

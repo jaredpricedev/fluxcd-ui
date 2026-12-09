@@ -754,6 +754,10 @@ func (s *Server) handleInventory(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "failed to get object", http.StatusInternalServerError)
 		return
 	}
+	if detail.RemoteTarget != "" {
+		s.render(w, http.StatusOK, "inventory", newInventoryView(objectPath(k, namespace, name), clusterQS, detail, false, nil))
+		return
+	}
 	var entries []flux.InventoryEntry
 	for _, g := range detail.Inventory {
 		entries = append(entries, g.Entries...)
@@ -775,10 +779,18 @@ func (s *Server) handleDiff(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	be, _ := s.backendFor(r)
+	ns, name := r.PathValue("namespace"), r.PathValue("name")
 	var v diffView
-	v.Result, v.Err = be.DiffKustomization(r.Context(), r.PathValue("namespace"), r.PathValue("name"))
+	if k, ok := flux.KindByID("kustomizations"); ok {
+		if d, err := be.Get(r.Context(), k, ns, name); err == nil && d.RemoteTarget != "" {
+			v.Err = fmt.Errorf("this Kustomization deploys to a remote cluster via kubeconfig Secret %q; live diff against the management cluster is skipped", d.RemoteTarget)
+			s.render(w, http.StatusOK, "diff", v)
+			return
+		}
+	}
+	v.Result, v.Err = be.DiffKustomization(r.Context(), ns, name)
 	if v.Err != nil {
-		s.log.Warn("diffing kustomization", "namespace", r.PathValue("namespace"), "name", r.PathValue("name"), "err", v.Err)
+		s.log.Warn("diffing kustomization", "namespace", ns, "name", name, "err", v.Err)
 	}
 	s.render(w, http.StatusOK, "diff", v)
 }
@@ -899,6 +911,13 @@ func (s *Server) handleRelease(w http.ResponseWriter, r *http.Request) {
 		v.Err = err
 		s.render(w, actionErrorStatus(err), "release", v)
 		return
+	}
+	if k, ok := flux.KindByID("helmreleases"); ok {
+		if d, err := be.Get(ctx, k, ref.Namespace, ref.Name); err == nil && d.RemoteTarget != "" {
+			v.Err = fmt.Errorf("this HelmRelease deploys to a remote cluster via kubeconfig Secret %q; its Helm release Secret is stored on the target cluster and is not queried here", d.RemoteTarget)
+			s.render(w, http.StatusOK, "release", v)
+			return
+		}
 	}
 	v.Content, v.Err = be.HelmReleaseContent(ctx, ref.Namespace, ref.Name)
 	if v.Err != nil {

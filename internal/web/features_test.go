@@ -9,9 +9,16 @@ import (
 	"testing"
 	"time"
 
+	helmv2 "github.com/fluxcd/helm-controller/api/v2"
+	kustomizev1 "github.com/fluxcd/kustomize-controller/api/v1"
+	"github.com/fluxcd/pkg/apis/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+
 	"github.com/jaredpricedev/fluxcd-ui/internal/audit"
 	"github.com/jaredpricedev/fluxcd-ui/internal/authz"
 	"github.com/jaredpricedev/fluxcd-ui/internal/demo"
+	"github.com/jaredpricedev/fluxcd-ui/internal/flux"
 	"github.com/jaredpricedev/fluxcd-ui/internal/release"
 	"github.com/jaredpricedev/fluxcd-ui/internal/state"
 	"github.com/jaredpricedev/fluxcd-ui/internal/store"
@@ -215,4 +222,61 @@ func TestPromotionRequestsNeedApproval(t *testing.T) {
 	if res, body := doAsOIDC(srv, http.MethodPost, "/promotions/execute", form, eng); res.StatusCode != http.StatusOK {
 		t.Fatalf("soaked staging promotion = %d: %s", res.StatusCode, body)
 	}
+}
+
+func TestRemoteTargetKubeConfigGuardrails(t *testing.T) {
+	scheme, err := flux.NewScheme()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ks := &kustomizev1.Kustomization{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "flux-system", Name: "spoke-apps"},
+		Spec: kustomizev1.KustomizationSpec{
+			SourceRef:  kustomizev1.CrossNamespaceSourceReference{Kind: "GitRepository", Name: "fleet"},
+			KubeConfig: &meta.KubeConfigReference{SecretRef: &meta.SecretKeyReference{Name: "spoke-01-kubeconfig"}},
+		},
+		Status: kustomizev1.KustomizationStatus{
+			Inventory: &kustomizev1.ResourceInventory{
+				Entries: []kustomizev1.ResourceRef{{ID: "apps_web_apps_Deployment", Version: "v1"}},
+			},
+		},
+	}
+	hr := &helmv2.HelmRelease{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "flux-system", Name: "spoke-ingress"},
+		Spec: helmv2.HelmReleaseSpec{
+			KubeConfig: &meta.KubeConfigReference{SecretRef: &meta.SecretKeyReference{Name: "spoke-01-kubeconfig"}},
+		},
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(ks, hr).Build()
+	broker := store.NewBroker(time.Millisecond)
+	st := store.New(c, broker, "kustomizations", "helmreleases")
+	srv, err := New(st, broker, Options{
+		Version: "test", Diff: true, ManagedStatus: true, ReleaseContent: true,
+	}, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := authz.Identity{User: "jared"}
+
+	// Overview table shows the remote badge.
+	_, body := doAsOIDC(srv, http.MethodGet, "/", "", id)
+	assertContains(t, body, "spoke-apps", "↗ remote", "spoke-01-kubeconfig")
+
+	// Drawer shows remote target pill, skips live inventory auto-fetch & workload links, and explains diff skip.
+	_, body = doAsOIDC(srv, http.MethodGet, "/objects/kustomizations/flux-system/spoke-apps", "", id)
+	assertContains(t, body, "↗ remote: spoke-01-kubeconfig", "live diff against the management cluster is skipped")
+	if strings.Contains(body, "/inventory") || strings.Contains(body, "/workloads/Deployment/apps/web") {
+		t.Fatalf("remote Kustomization drawer should not query mgmt inventory or workloads")
+	}
+
+	// Direct /diff and /release calls return clear remote explanations.
+	_, body = doAsOIDC(srv, http.MethodGet, "/objects/kustomizations/flux-system/spoke-apps/diff", "", id)
+	assertContains(t, body, "spoke-01-kubeconfig", "remote cluster")
+
+	_, body = doAsOIDC(srv, http.MethodGet, "/objects/helmreleases/flux-system/spoke-ingress/release", "", id)
+	assertContains(t, body, "spoke-01-kubeconfig", "stored on the target cluster")
+
+	// Topology tooltip & card mark remote target.
+	_, body = doAsOIDC(srv, http.MethodGet, "/topology", "", id)
+	assertContains(t, body, "remote target (spoke-01-kubeconfig)")
 }
