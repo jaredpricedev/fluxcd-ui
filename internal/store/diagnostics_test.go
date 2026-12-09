@@ -130,3 +130,35 @@ func TestTopologyLargeFleetAutoFocusAndSearch(t *testing.T) {
 		t.Fatalf("show-all = nodes:%d renderedGroups:%d width:%d height:%d", len(ga.Nodes), len(ga.RenderedGroups), ga.Width, ga.Height)
 	}
 }
+
+// When 50 unrelated Kustomizations share one GitRepository/OCIRepository hub,
+// focusing one app must show ONLY its 2-node lineage (hub -> app), not all 51
+// nodes merged into a single hairball.
+func TestTopologySharedHubDoesNotMergeUnrelatedApps(t *testing.T) {
+	scheme, err := flux.NewScheme()
+	if err != nil {
+		t.Fatal(err)
+	}
+	objs := []client.Object{
+		&sourcev1.OCIRepository{ObjectMeta: metav1.ObjectMeta{Namespace: "flux-system", Name: "shared-repo"}},
+	}
+	for i := range 50 {
+		objs = append(objs, &kustomizev1.Kustomization{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "flux-system", Name: fmt.Sprintf("svc-%02d", i)},
+			Spec:       kustomizev1.KustomizationSpec{SourceRef: kustomizev1.CrossNamespaceSourceReference{Kind: "OCIRepository", Name: "shared-repo"}},
+		})
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).Build()
+	st := New(c, NewBroker(time.Millisecond), "ocirepositories", "kustomizations")
+
+	// Default auto-focus picks ONE 2-node app stack (shared-repo -> svc-00), not all 51 nodes.
+	g := st.TopologyFiltered(context.Background(), TopologyFilter{})
+	if !g.AutoFocused || len(g.Nodes) != 2 || len(g.Edges) != 1 {
+		t.Fatalf("auto-focus on shared hub = auto:%v nodes:%d edges:%d, want true, 2, 1", g.AutoFocused, len(g.Nodes), len(g.Edges))
+	}
+	// Focusing svc-25 pulls in shared-repo -> svc-25 only (2 nodes, not 51).
+	gf := st.TopologyFiltered(context.Background(), TopologyFilter{Focus: "kustomizations/flux-system/svc-25"})
+	if len(gf.Nodes) != 2 || len(gf.Edges) != 1 {
+		t.Fatalf("focus svc-25 = nodes:%d edges:%d, want 2, 1", len(gf.Nodes), len(gf.Edges))
+	}
+}

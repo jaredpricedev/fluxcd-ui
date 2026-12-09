@@ -72,6 +72,7 @@ type TopologyGraph struct {
 	Edges          []GraphEdge
 	Groups         []GraphGroup // all connected stacks for the sidebar index
 	RenderedGroups []GraphGroup // group frames laid out in the SVG canvas
+	Namespaces     []string     // sorted namespaces across the cluster
 	Width          int
 	Height         int
 	TotalNodes     int // total nodes in cluster/namespace before focus/filter
@@ -95,6 +96,10 @@ const (
 	padY               = 24
 	shelfTargetWidth   = 1500
 	autoFocusThreshold = 40
+	// sharedHubFanout is the out-degree above which a source node (e.g. a
+	// shared HelmRepository or GitRepository) is treated as a hub rather than
+	// merging all of its unrelated consumers into one giant stack.
+	sharedHubFanout = 5
 )
 
 // Topology builds a layered GitOps lineage DAG (Sources -> Charts -> Delivery
@@ -114,6 +119,7 @@ func (s *Store) Topology(ctx context.Context, namespace string, onlyFailing bool
 // crossings.
 func (s *Store) TopologyFiltered(ctx context.Context, f TopologyFilter) *TopologyGraph {
 	nodes := map[string]*GraphNode{}
+	nsSet := map[string]bool{}
 	var edges []GraphEdge
 
 	layerFor := map[string]int{
@@ -148,6 +154,9 @@ func (s *Store) TopologyFiltered(ctx context.Context, f TopologyFilter) *Topolog
 				continue
 			}
 			ns, name := obj.GetNamespace(), obj.GetName()
+			if ns != "" {
+				nsSet[ns] = true
+			}
 			if f.Namespace != "" && ns != f.Namespace {
 				continue
 			}
@@ -262,7 +271,16 @@ func (s *Store) TopologyFiltered(ctx context.Context, f TopologyFilter) *Topolog
 		}
 	}
 
-	// Discover undirected connected components (independent app/infra stacks).
+	// Discover connected stacks without bridging unrelated apps through
+	// high-fanout shared source hubs (e.g. a shared HelmRepository or
+	// GitRepository feeding dozens of apps).
+	sharedHubs := map[string]bool{}
+	for id, outs := range outAdj {
+		if nodes[id].Layer <= 1 && len(outs) > sharedHubFanout {
+			sharedHubs[id] = true
+		}
+	}
+
 	type component struct {
 		group   GraphGroup
 		nodeIDs []string
@@ -277,7 +295,7 @@ func (s *Store) TopologyFiltered(ctx context.Context, f TopologyFilter) *Topolog
 	var comps []component
 	nodeToComp := map[string]int{}
 	for _, start := range allIDs {
-		if visited[start] {
+		if visited[start] || sharedHubs[start] {
 			continue
 		}
 		var memberIDs []string
@@ -288,7 +306,7 @@ func (s *Store) TopologyFiltered(ctx context.Context, f TopologyFilter) *Topolog
 			q = q[1:]
 			memberIDs = append(memberIDs, cur)
 			for _, nb := range undir[cur] {
-				if !visited[nb] {
+				if !visited[nb] && !sharedHubs[nb] {
 					visited[nb] = true
 					q = append(q, nb)
 				}
@@ -325,6 +343,35 @@ func (s *Store) TopologyFiltered(ctx context.Context, f TopologyFilter) *Topolog
 			nodeIDs: memberIDs,
 		})
 	}
+	// Include shared hubs themselves as selectable stacks in the sidebar.
+	for _, id := range allIDs {
+		if !sharedHubs[id] {
+			continue
+		}
+		n := nodes[id]
+		label := n.Name
+		if n.Namespace != "" && f.Namespace == "" {
+			label = n.Namespace + "/" + n.Name
+		}
+		failing, blasted := 0, 0
+		if n.State == flux.StateFailed {
+			failing = 1
+		}
+		if n.Blasted {
+			blasted = 1
+		}
+		comps = append(comps, component{
+			group: GraphGroup{
+				ID:        n.ID,
+				Label:     label + " (shared source)",
+				Namespace: n.Namespace,
+				Nodes:     1 + len(outAdj[id]),
+				Failing:   failing,
+				Blasted:   blasted,
+			},
+			nodeIDs: []string{id},
+		})
+	}
 
 	// Sort stacks: failing/blasted first, then largest multi-node stacks, then alphabetical.
 	slices.SortFunc(comps, func(a, b component) int {
@@ -357,16 +404,19 @@ func (s *Store) TopologyFiltered(ctx context.Context, f TopologyFilter) *Topolog
 
 	switch {
 	case f.Focus != "":
-		if ci, ok := nodeToComp[f.Focus]; ok {
-			selectedGroup = ci
-			focusedLabel = comps[ci].group.Label
-			// Keep the focused node + all upstream and downstream nodes in its stack.
-			if n := nodes[f.Focus]; n != nil {
-				n.Focused = true
+		if n := nodes[f.Focus]; n != nil {
+			n.Focused = true
+			if ci, ok := nodeToComp[f.Focus]; ok {
+				selectedGroup = ci
+				focusedLabel = comps[ci].group.Label
+			} else {
+				focusedLabel = n.Label
 			}
-			for _, id := range comps[ci].nodeIDs {
-				keep[id] = true
-			}
+			// Directed lineage: upstream ancestors + downstream descendants
+			// only (never bounces sideways through a shared HelmRepository into
+			// unrelated sibling apps).
+			keep[f.Focus] = true
+			walkDirected([]string{f.Focus}, outAdj, inAdj, keep)
 		}
 	case qLower != "":
 		var seeds []string
@@ -379,8 +429,7 @@ func (s *Store) TopologyFiltered(ctx context.Context, f TopologyFilter) *Topolog
 				keep[id] = true
 			}
 		}
-		// Pull in full upstream & downstream lineage of every matched node.
-		walkBoth(seeds, outAdj, inAdj, keep)
+		walkDirected(seeds, outAdj, inAdj, keep)
 		focusedLabel = fmt.Sprintf("Search %q (%d nodes)", f.Query, len(keep))
 	case f.OnlyFailing:
 		keepBlastRadius(nodes, validEdges, keep)
@@ -390,11 +439,23 @@ func (s *Store) TopologyFiltered(ctx context.Context, f TopologyFilter) *Topolog
 		if totalBlasted > 0 {
 			keepBlastRadius(nodes, validEdges, keep)
 			focusedLabel = fmt.Sprintf("Blast radius (%d of %d objects)", len(keep), len(nodes))
-		} else if len(comps) > 0 {
-			selectedGroup = 0
-			focusedLabel = comps[0].group.Label
-			for _, id := range comps[0].nodeIDs {
-				keep[id] = true
+		} else {
+			// Prefer the first non-hub stack so a shared hub with 150 consumers
+			// isn't auto-selected as the default view.
+			pick := 0
+			for i, c := range comps {
+				if !sharedHubs[c.group.ID] {
+					pick = i
+					break
+				}
+			}
+			if len(comps) > 0 {
+				selectedGroup = pick
+				focusedLabel = comps[pick].group.Label
+				for _, id := range comps[pick].nodeIDs {
+					keep[id] = true
+				}
+				walkDirected(comps[pick].nodeIDs, outAdj, inAdj, keep)
 			}
 		}
 	default:
@@ -414,22 +475,34 @@ func (s *Store) TopologyFiltered(ctx context.Context, f TopologyFilter) *Topolog
 		groups[i] = g
 	}
 
-	// Layout each component that has kept nodes using barycenter ordering, then
-	// pack components onto balanced 2D shelves so even large multi-stack views
-	// stay compact and legible.
+	// Layout each kept connected sub-graph cleanly. When focusing a single stack
+	// (or search/blast-radius), lay out the kept subgraph together so shared
+	// upstream hubs sit directly to the left of their consumers instead of in
+	// a separate box.
 	var laid []laidComponent
-	for _, c := range comps {
+	if selectedGroup >= 0 || f.Focus != "" || qLower != "" || f.OnlyFailing {
 		var kept []*GraphNode
-		for _, id := range c.nodeIDs {
+		for _, id := range allIDs {
 			if keep[id] {
 				kept = append(kept, nodes[id])
 			}
 		}
-		if len(kept) == 0 {
-			continue
+		if len(kept) > 0 {
+			laid = append(laid, layoutComponent(GraphGroup{Label: focusedLabel, Nodes: len(kept)}, kept, inAdj))
 		}
-		lc := layoutComponent(c.group, kept, inAdj)
-		laid = append(laid, lc)
+	} else {
+		for _, c := range comps {
+			var kept []*GraphNode
+			for _, id := range c.nodeIDs {
+				if keep[id] {
+					kept = append(kept, nodes[id])
+				}
+			}
+			if len(kept) == 0 {
+				continue
+			}
+			laid = append(laid, layoutComponent(c.group, kept, inAdj))
+		}
 	}
 
 	// Pack laid components into shelves.
@@ -478,6 +551,12 @@ func (s *Store) TopologyFiltered(ctx context.Context, f TopologyFilter) *Topolog
 		finalEdges = append(finalEdges, e)
 	}
 
+	allNS := make([]string, 0, len(nsSet))
+	for ns := range nsSet {
+		allNS = append(allNS, ns)
+	}
+	slices.Sort(allNS)
+
 	totalW := max(maxW+padX, 320)
 	totalH := max(curY+rowH+padY, 160)
 	return &TopologyGraph{
@@ -485,6 +564,7 @@ func (s *Store) TopologyFiltered(ctx context.Context, f TopologyFilter) *Topolog
 		Edges:          finalEdges,
 		Groups:         groups,
 		RenderedGroups: renderedGroups,
+		Namespaces:     allNS,
 		Width:          totalW,
 		Height:         totalH,
 		TotalNodes:     len(nodes),
@@ -517,21 +597,40 @@ func keepBlastRadius(nodes map[string]*GraphNode, edges []GraphEdge, keep map[st
 	}
 }
 
-func walkBoth(seeds []string, outAdj, inAdj map[string][]string, keep map[string]bool) {
-	q := append([]string(nil), seeds...)
-	for len(q) > 0 {
-		cur := q[0]
-		q = q[1:]
-		for _, nxt := range outAdj[cur] {
-			if !keep[nxt] {
-				keep[nxt] = true
-				q = append(q, nxt)
+// walkDirected walks strictly upstream (inAdj) and strictly downstream (outAdj)
+// from seeds without bouncing sideways through shared hub sources.
+func walkDirected(seeds []string, outAdj, inAdj map[string][]string, keep map[string]bool) {
+	// Upstream ancestors.
+	up := append([]string(nil), seeds...)
+	seenUp := map[string]bool{}
+	for _, id := range seeds {
+		seenUp[id] = true
+	}
+	for len(up) > 0 {
+		cur := up[0]
+		up = up[1:]
+		for _, prev := range inAdj[cur] {
+			keep[prev] = true
+			if !seenUp[prev] {
+				seenUp[prev] = true
+				up = append(up, prev)
 			}
 		}
-		for _, prev := range inAdj[cur] {
-			if !keep[prev] {
-				keep[prev] = true
-				q = append(q, prev)
+	}
+	// Downstream descendants.
+	down := append([]string(nil), seeds...)
+	seenDown := map[string]bool{}
+	for _, id := range seeds {
+		seenDown[id] = true
+	}
+	for len(down) > 0 {
+		cur := down[0]
+		down = down[1:]
+		for _, nxt := range outAdj[cur] {
+			keep[nxt] = true
+			if !seenDown[nxt] {
+				seenDown[nxt] = true
+				down = append(down, nxt)
 			}
 		}
 	}

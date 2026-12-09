@@ -190,13 +190,18 @@
       .catch(() => {});
   };
 
-  // --- SVG Topology Pan & Zoom (1:1 readable coordinates) ---
-  let zoom = 1, panX = 0, panY = 0, dragging = false, dragStartX = 0, dragStartY = 0;
-  const applyTransform = () => {
-    const stage = document.getElementById('topology-stage');
-    if (stage) stage.setAttribute('transform', `translate(${panX.toFixed(1)},${panY.toFixed(1)}) scale(${zoom.toFixed(3)})`);
+  // --- SVG Topology Pan & Zoom (GPU-composited 1:1 coordinates + rAF) ---
+  let zoom = 1, panX = 0, panY = 0, dragging = false, moved = false;
+  let dragStartX = 0, dragStartY = 0, downX = 0, downY = 0, rafId = 0;
+  const flushTransform = () => {
+    rafId = 0;
+    const canvas = document.getElementById('topology-canvas');
+    if (canvas) canvas.style.transform = `translate3d(${panX.toFixed(1)}px,${panY.toFixed(1)}px,0) scale(${zoom.toFixed(3)})`;
     const lbl = document.getElementById('topology-zoom-label');
     if (lbl) lbl.textContent = `${Math.round(zoom * 100)}%`;
+  };
+  const applyTransform = () => {
+    if (!rafId) rafId = requestAnimationFrame(flushTransform);
   };
   const fitTopology = (minReadable) => {
     const vp = document.getElementById('topology-viewport');
@@ -208,17 +213,9 @@
     const pad = 20;
     const rawFit = Math.min((vw - pad * 2) / gw, (vh - pad * 2) / gh, 1);
     zoom = minReadable ? Math.max(0.75, rawFit) : Math.max(0.1, rawFit);
-    if (gw * zoom < vw) {
-      panX = (vw - gw * zoom) / 2;
-    } else {
-      panX = pad;
-    }
-    if (gh * zoom < vh) {
-      panY = (vh - gh * zoom) / 2;
-    } else {
-      panY = pad;
-    }
-    applyTransform();
+    panX = gw * zoom < vw ? (vw - gw * zoom) / 2 : pad;
+    panY = gh * zoom < vh ? (vh - gh * zoom) / 2 : pad;
+    flushTransform();
   };
   const initTopology = () => {
     const vp = document.getElementById('topology-viewport');
@@ -241,24 +238,33 @@
       const my = e.clientY - rect.top;
       const prev = zoom;
       zoom = Math.min(2.5, Math.max(0.1, zoom * (e.deltaY < 0 ? 1.15 : 0.87)));
-      // Zoom toward mouse cursor.
       panX = mx - ((mx - panX) / prev) * zoom;
       panY = my - ((my - panY) / prev) * zoom;
       applyTransform();
     }, { passive: false });
     vp.addEventListener('mousedown', (e) => {
-      if (e.target.closest('g[hx-get]')) return;
       dragging = true;
+      moved = false;
+      downX = e.clientX;
+      downY = e.clientY;
       dragStartX = e.clientX - panX;
       dragStartY = e.clientY - panY;
     });
     window.addEventListener('mousemove', (e) => {
       if (!dragging) return;
+      if (Math.abs(e.clientX - downX) > 4 || Math.abs(e.clientY - downY) > 4) moved = true;
       panX = e.clientX - dragStartX;
       panY = e.clientY - dragStartY;
       applyTransform();
     });
     window.addEventListener('mouseup', () => { dragging = false; });
+    vp.addEventListener('click', (e) => {
+      if (moved) return;
+      const node = e.target.closest('[data-node-url]');
+      if (node && window.htmx) {
+        window.htmx.ajax('GET', node.dataset.nodeUrl, { target: '#drawer', swap: 'innerHTML' });
+      }
+    });
   };
 
   // --- Global Click Delegation ---

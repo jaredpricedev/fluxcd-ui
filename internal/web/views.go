@@ -200,7 +200,11 @@ func (s *Server) handleTopology(w http.ResponseWriter, r *http.Request) {
 	} else if tb, ok := be.(topologyBackend); ok {
 		tp.Graph = tb.Topology(r.Context(), ns, onlyFailing)
 	}
-	tp.Namespaces = s.collectNamespaces(r.Context(), be)
+	if tp.Graph != nil && len(tp.Graph.Namespaces) > 0 {
+		tp.Namespaces = tp.Graph.Namespaces
+	} else {
+		tp.Namespaces = s.collectNamespaces(r.Context(), be)
+	}
 	s.render(w, http.StatusOK, "topology-page", tp)
 }
 
