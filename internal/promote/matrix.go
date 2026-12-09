@@ -222,7 +222,7 @@ func BuildMatrix(ctx context.Context, mgr *cluster.Manager, ociReady, gitReady b
 			if !prev.Present || !cur.Present || prev.State != flux.StateReady {
 				continue
 			}
-			bump := ClassifyBump(cur.Version, prev.Version, cur.Digest, prev.Digest)
+			bump := classifyLabeled(cur.Version, prev.Version, cur.Digest, prev.Digest, cur.Label, prev.Label)
 			if bump != "" {
 				cur.Behind = true
 				cur.BumpType = bump
@@ -318,7 +318,7 @@ func PlanVersion(ctx context.Context, mgr *cluster.Manager, kindID, namespace, n
 		FromLabel:    fromLabel,
 		ToLabel:      DisplayVersion(toVer, toDet.Label),
 		TargetOCITag: cmp.Or(toCl.Config.OCITag, toCl.Config.Tier),
-		BumpType:     ClassifyBump(toVer, fromVer, toDig, fromDig),
+		BumpType:     classifyLabeled(toVer, fromVer, toDig, fromDig, DisplayVersion(toVer, toDet.Label), fromLabel),
 		GitRepo:      toCl.Config.GitRepo,
 		GitBranch:    cmp.Or(toCl.Config.GitBranch, "main"),
 		GitPath:      toCl.Config.GitPath,
@@ -385,6 +385,20 @@ func (p *Plan) Offers(mode string) bool { return slices.Contains(p.AvailableMode
 func freezeExempt(ctx context.Context, st *store.Store, k flux.Kind, namespace, name string) bool {
 	ann, err := st.Annotations(ctx, k, namespace, name)
 	return err == nil && cluster.FreezeExempt(ann)
+}
+
+// classifyLabeled is ClassifyBump for artifacts that may follow
+// environment tags: those differ only by digest, and their labels, when
+// they are versions (a chart's 6.7.1 and 6.8.0), tell what kind of change
+// it is.
+func classifyLabeled(curVer, candVer, curDig, candDig, curLabel, candLabel string) string {
+	bump := ClassifyBump(curVer, candVer, curDig, candDig)
+	if bump == "digest" && curLabel != curVer && candLabel != candVer && curLabel != "" && candLabel != "" {
+		if b := ClassifyBump(curLabel, candLabel, "", ""); b != "" && b != "digest" {
+			return b
+		}
+	}
+	return bump
 }
 
 // ClassifyBump compares current vs candidate SemVer / digest and returns

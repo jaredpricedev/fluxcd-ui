@@ -14,7 +14,7 @@
     {{- range .}}
     <li class="flex flex-wrap items-center justify-between gap-2 px-4 py-2 text-xs" data-blocked="{{.Object}}@{{.Version}}">
       <p class="min-w-0"><span class="font-semibold text-orange-700 dark:text-orange-300">⛔ Blocked</span>
-        <span class="font-medium">{{.Target}}</span> <span class="font-mono font-semibold">{{.Version}}</span>{{with .Digest}} <span class="font-mono text-[10px] text-slate-400" title="{{.}}">{{shortRev .}}</span>{{end}}
+        <span class="font-medium">{{.Target}}</span> <span class="font-mono font-semibold">{{.Shown}}</span>{{with .Digest}} <span class="font-mono text-[10px] text-slate-400" title="{{.}}">{{shortRev .}}</span>{{end}}
         <span class="text-slate-500">failed verification in {{.Cluster}} <span title="{{timestamp .Time}}">{{ago .Time}} ago</span>: {{.Reason}}</span></p>
       {{- if .CanUnblock}}
       <form hx-post="/promotions/unblock" hx-swap="none">

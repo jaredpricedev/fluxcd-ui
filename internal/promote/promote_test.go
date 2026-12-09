@@ -135,3 +135,22 @@ func TestDisplayVersionShowsWhatAnEnvironmentTagHolds(t *testing.T) {
 		}
 	}
 }
+
+func TestEnvironmentTagBumpsAreClassifiedByTheirLabels(t *testing.T) {
+	tests := []struct{ curLabel, candLabel, want string }{
+		{"6.7.1", "6.8.0", "minor"},
+		{"6.8.0", "7.0.0", "major"},
+		{"6.8.0", "6.7.1", "digest"}, // back to an older chart: still another artifact
+		{"6.8.0", "6.8.0", "digest"}, // the same version pushed again
+		{"main@sha1:3ea6de0", "main@sha1:0463e1b", "digest"},
+	}
+	for _, tt := range tests {
+		got := classifyLabeled("staging", "dev2", "sha256:a", "sha256:b", tt.curLabel, tt.candLabel)
+		if got != tt.want {
+			t.Errorf("%s -> %s = %q, want %q", tt.curLabel, tt.candLabel, got, tt.want)
+		}
+	}
+	if got := classifyLabeled("staging", "dev2", "sha256:a", "sha256:a", "6.7.1", "6.8.0"); got != "" {
+		t.Errorf("same digest = %q, want up to date", got)
+	}
+}

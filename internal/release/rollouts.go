@@ -166,7 +166,9 @@ type Block struct {
 	Version string `json:"version"`
 	// Digest is the artifact that failed. A tag pushed again with another
 	// digest is a different artifact and is not blocked by this one.
-	Digest  string    `json:"digest,omitempty"`
+	Digest string `json:"digest,omitempty"`
+	// Label is what people read for the version (see promote.DisplayVersion).
+	Label   string    `json:"label,omitempty"`
 	Cluster string    `json:"cluster"`
 	Reason  string    `json:"reason"`
 	Time    time.Time `json:"time"`
@@ -242,3 +244,6 @@ func (r Rollout) Shown() string { return cmp.Or(r.Label, r.Version) }
 
 // PreviousShown is what people read for the version it replaces.
 func (r Rollout) PreviousShown() string { return cmp.Or(r.PreviousLabel, r.PreviousVersion) }
+
+// Shown is what people read for the blocked version.
+func (b Block) Shown() string { return cmp.Or(b.Label, b.Version) }

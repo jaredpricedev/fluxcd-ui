@@ -327,7 +327,7 @@ func (s *Service) finish(ctx context.Context, r Rollout, phase, result, msg stri
 // from automatic promotion and, where the stage says so, rolled back.
 func (s *Service) fail(ctx context.Context, r Rollout, why string) {
 	now := s.now().UTC()
-	if err := s.Rollouts.Block(ctx, r.Object(), Block{Version: r.Version, Digest: r.Digest, Cluster: r.Cluster, Reason: why}); err != nil {
+	if err := s.Rollouts.Block(ctx, r.Object(), Block{Version: r.Version, Digest: r.Digest, Label: r.Label, Cluster: r.Cluster, Reason: why}); err != nil {
 		s.Log.Warn("blocking version", "object", r.Object(), "version", r.Version, "err", err)
 	}
 	msg := fmt.Sprintf("%s failed verification in %s: %s", r.Shown(), r.Cluster, why)

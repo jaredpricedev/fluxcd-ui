@@ -340,10 +340,16 @@ func run(cfg appConfig, log *slog.Logger) error {
 			log.Warn("seeding the demo deployment history", "err", err)
 		}
 	}
-	go runAsLeader(ctx, cfg, log, func(ctx context.Context) {
-		rel.Reconcile(ctx)
-		runEvery(ctx, 15*time.Second, rel.Reconcile)
-	})
+	// The release controller changes clusters (automatic promotions,
+	// rollbacks, freeze windows, approved requests): only with actions.
+	if cfg.webOpts.Actions {
+		go runAsLeader(ctx, cfg, log, func(ctx context.Context) {
+			rel.Reconcile(ctx)
+			runEvery(ctx, 15*time.Second, rel.Reconcile)
+		})
+	} else if len(policy.Pipelines) > 0 || len(policy.FreezeWindows) > 0 {
+		log.Info("actions are disabled: pipelines and freeze windows are shown but not run (start with --enable-actions)")
+	}
 
 	switch cfg.authorization {
 	case "groups":
@@ -497,6 +503,8 @@ func stateNamespace(cfg appConfig) string {
 func runAsLeader(ctx context.Context, cfg appConfig, log *slog.Logger, fn func(context.Context)) {
 	ns := stateNamespace(cfg)
 	if ns == "" {
+		log.Warn("no state namespace: the release controller runs in this process without leader election; " +
+			"if fluxcd-ui also runs in a cluster it manages, start this one with --state-namespace set to that release's namespace")
 		fn(ctx)
 		return
 	}
