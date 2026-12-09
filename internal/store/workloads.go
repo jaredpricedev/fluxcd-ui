@@ -106,7 +106,12 @@ func (s *Store) ControllerHealth(ctx context.Context) ([]ControllerStatus, error
 	if s.clientset == nil {
 		return nil, ErrLogsUnavailable
 	}
-	pods, err := s.clientset.CoreV1().Pods(s.fluxNamespace).List(ctx, metav1.ListOptions{})
+	if werr := s.WatchErr(); werr != nil {
+		return nil, fmt.Errorf("cluster unreachable: %s", ShortWatchErr(werr))
+	}
+	listCtx, cancel := context.WithTimeout(ctx, healthProbeTimeout)
+	defer cancel()
+	pods, err := s.clientset.CoreV1().Pods(s.fluxNamespace).List(listCtx, metav1.ListOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("listing controller pods in %s: %w", s.fluxNamespace, err)
 	}

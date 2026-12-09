@@ -83,8 +83,10 @@ func TestPruneControllerState(t *testing.T) {
 		"ocirepositories/apps/gone|staging@1.0.0@": now.Add(time.Minute),  // deleted object
 	}
 	s.ctl.warned = map[string]bool{
-		"ocirepositories/apps/keep|staging@1.0.0@": true,
-		"ocirepositories/apps/gone|staging@1.0.0@": true,
+		"ocirepositories/apps/keep|staging@1.0.0@":                           true,
+		"ocirepositories/apps/keep|staging@suspend-owner@kustomize-controller": true,
+		"ocirepositories/apps/gone|staging@1.0.0@":                           true,
+		"ocirepositories/apps/gone|staging@suspend-owner@kustomize-controller": true,
 	}
 
 	s.pruneControllerState(
@@ -93,9 +95,12 @@ func TestPruneControllerState(t *testing.T) {
 		map[string]bool{"ocirepositories/apps/keep|staging@1.0.0@": true},
 	)
 
-	if len(s.ctl.status) != 1 || len(s.ctl.health) != 1 || len(s.ctl.retryAt) != 1 || len(s.ctl.warned) != 1 {
+	if len(s.ctl.status) != 1 || len(s.ctl.health) != 1 || len(s.ctl.retryAt) != 1 || len(s.ctl.warned) != 2 {
 		t.Fatalf("unpruned entries left behind: status=%d health=%d retryAt=%d warned=%d",
 			len(s.ctl.status), len(s.ctl.health), len(s.ctl.retryAt), len(s.ctl.warned))
+	}
+	if !s.ctl.warned["ocirepositories/apps/keep|staging@suspend-owner@kustomize-controller"] {
+		t.Fatal("suspend-owner warning must be retained while its stage is active to avoid repeated notifications")
 	}
 	if !s.ctl.statusChanged {
 		t.Fatal("expected statusChanged to be set when a stale stage status was pruned")

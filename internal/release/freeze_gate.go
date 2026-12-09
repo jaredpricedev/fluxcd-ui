@@ -548,15 +548,25 @@ func (s *Service) reconcileOneFreezeGate(
 	by := pipelineBy(ref.Pipeline.Name)
 
 	var srcInfo *store.OCIRepoInfo
-	if srcCl, ok := s.Clusters.Get(srcCluster); ok && srcCl.Store != nil && srcCl.Store.CheckWatchHealth(ctx) == nil {
-		if info, err := srcCl.Store.OCIRepo(ctx, toInfo.Namespace, srcName); err == nil {
-			srcInfo = &info
-		}
+	srcUnreachable := false
+	if srcCl, ok := s.Clusters.Get(srcCluster); !ok || srcCl.Store == nil {
+		srcUnreachable = true
+	} else if srcCl.Store.CheckWatchHealth(ctx) != nil {
+		srcUnreachable = true
+	} else if info, err := srcCl.Store.OCIRepo(ctx, toInfo.Namespace, srcName); err == nil {
+		srcInfo = &info
+	}
+	if srcUnreachable {
+		// Reset observed soak start so outage time never counts toward soak.
+		s.markSourceUnhealthy("ocirepositories/"+toInfo.Namespace+"/"+srcName, srcCluster)
 	}
 
 	eval := s.evalGatePending(ctx, toCl, toInfo, srcInfo, stage, rec)
 	if !eval.pending {
 		if !eval.usedHead {
+			if srcUnreachable {
+				return fmt.Sprintf("held · upstream cluster %s unreachable", srcCluster)
+			}
 			return "held · up to date (registry not checked)"
 		}
 		return "held · up to date"

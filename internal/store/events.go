@@ -58,7 +58,7 @@ type eventInformers struct {
 	indexers  []toolscache.Indexer
 }
 
-func newEventInformers(cs kubernetes.Interface, groupVersions []string, notify func()) (*eventInformers, error) {
+func newEventInformers(cs kubernetes.Interface, groupVersions []string, notify func(), onWatchErr toolscache.WatchErrorHandlerWithContext) (*eventInformers, error) {
 	ei := &eventInformers{}
 	for _, gv := range groupVersions {
 		selector := fields.OneTermEqualSelector("involvedObject.apiVersion", gv).String()
@@ -66,6 +66,11 @@ func newEventInformers(cs kubernetes.Interface, groupVersions []string, notify f
 			o.FieldSelector = selector
 		}))
 		inf := f.Core().V1().Events().Informer()
+		if onWatchErr != nil {
+			if err := inf.SetWatchErrorHandlerWithContext(onWatchErr); err != nil {
+				return nil, err
+			}
+		}
 		if err := inf.SetTransform(cache.TransformStripManagedFields()); err != nil {
 			return nil, err
 		}

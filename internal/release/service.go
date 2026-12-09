@@ -191,10 +191,12 @@ func roundDur(d time.Duration) string {
 func (s *Service) sourceHealth(ctx context.Context, kindID, ns, name, clusterName, version, digest string) (store.ReleaseStatus, time.Duration, error) {
 	cl, ok := s.Clusters.Get(clusterName)
 	if !ok || cl.Store == nil {
+		s.markSourceUnhealthy(kindID+"/"+ns+"/"+name, clusterName)
 		return store.ReleaseStatus{}, 0, fmt.Errorf("cluster %q unavailable", clusterName)
 	}
 	if werr := cl.Store.CheckWatchHealth(ctx); werr != nil {
-		return store.ReleaseStatus{}, 0, fmt.Errorf("cluster %q unreachable: %w", clusterName, werr)
+		s.markSourceUnhealthy(kindID+"/"+ns+"/"+name, clusterName)
+		return store.ReleaseStatus{}, 0, fmt.Errorf("cluster %q unreachable (%s)", clusterName, store.ShortWatchErr(werr))
 	}
 	rs, err := cl.Store.ReleaseStatus(ctx, kindID, ns, name)
 	if err != nil {
@@ -211,6 +213,20 @@ func (s *Service) sourceHealth(ctx context.Context, kindID, ns, name, clusterNam
 type observedHealth struct {
 	artifact string
 	since    time.Time // zero: seen unhealthy
+}
+
+// markSourceUnhealthy records that obj in clusterName could not be confirmed
+// healthy (e.g. during an API server outage), so when it becomes reachable
+// again the soak clock restarts rather than counting outage duration.
+func (s *Service) markSourceUnhealthy(obj, clusterName string) {
+	key := stageKey(obj, clusterName)
+	s.ctl.mu.Lock()
+	defer s.ctl.mu.Unlock()
+	if s.ctl.health == nil {
+		s.ctl.health = map[string]observedHealth{}
+	}
+	prev := s.ctl.health[key]
+	s.ctl.health[key] = observedHealth{artifact: prev.artifact}
 }
 
 // observeHealth returns since when a source has been healthy. The status

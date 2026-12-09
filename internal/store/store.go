@@ -62,10 +62,11 @@ type Store struct {
 	broker        *Broker
 	log           *slog.Logger
 
-	mu         sync.RWMutex
-	states     map[string]*KindState
-	watchErr   error
-	watchErrAt time.Time
+	mu           sync.RWMutex
+	states       map[string]*KindState
+	watchErr     error
+	watchErrAt   time.Time
+	lastWatchLog time.Time
 
 	// afterPatch, when set, runs after each successful write: demo mode
 	// uses it to play the Flux controllers' part.
@@ -176,7 +177,10 @@ func NewForCluster(cfg *rest.Config, broker *Broker, fluxNamespace string, log *
 			}
 		}
 	}
-	if s.events, err = newEventInformers(cs, groupVersions, func() { broker.Notify(TopicEvents) }); err != nil {
+	if s.events, err = newEventInformers(cs, groupVersions, func() {
+		s.SetWatchError(nil)
+		broker.Notify(TopicEvents)
+	}, s.onWatchError); err != nil {
 		return nil, fmt.Errorf("creating event informers: %w", err)
 	}
 	return s, nil
@@ -200,6 +204,9 @@ func (s *Store) Start(ctx context.Context) error {
 		go s.waitForSync(ctx, k, inf)
 	}
 	s.events.start(ctx)
+	if s.clientset != nil {
+		go s.probeLoop(ctx)
+	}
 	return s.cache.Start(ctx)
 }
 
@@ -213,18 +220,101 @@ func (s *Store) State(id string) KindState {
 	return KindState{}
 }
 
-// WatchErr returns the latest cluster watch error without blocking on I/O, or
-// nil when watches are healthy.
+const (
+	healthProbeInterval = 10 * time.Second
+	healthProbeTimeout  = 3 * time.Second
+	watchLogInterval    = time.Minute
+)
+
+// probeLoop periodically probes the cluster API server (/version with a 3s
+// context timeout) so outages that client-go's reflector hides—connection
+// refused retries and dropped-packet partitions—are detected within seconds.
+func (s *Store) probeLoop(ctx context.Context) {
+	ticker := time.NewTicker(healthProbeInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			_ = s.probeHealth(ctx)
+		}
+	}
+}
+
+func (s *Store) probeHealth(ctx context.Context) error {
+	if s.clientset == nil {
+		return nil
+	}
+	rc := s.clientset.Discovery().RESTClient()
+	var perr error
+	if rc != nil {
+		probeCtx, cancel := context.WithTimeout(ctx, healthProbeTimeout)
+		perr = rc.Get().AbsPath("/version").Do(probeCtx).Error()
+		cancel()
+	} else {
+		_, perr = s.clientset.Discovery().ServerVersion()
+	}
+	now := time.Now()
+	s.mu.Lock()
+	prev := s.watchErr
+	if perr == nil {
+		s.watchErr = nil
+		s.watchErrAt = time.Time{}
+		s.lastWatchLog = time.Time{}
+	} else {
+		s.watchErr = perr
+		s.watchErrAt = now
+	}
+	logNow := perr != nil && (prev == nil || now.Sub(s.lastWatchLog) >= watchLogInterval)
+	if logNow {
+		s.lastWatchLog = now
+	}
+	s.mu.Unlock()
+	if perr == nil && prev != nil {
+		s.log.Info("cluster API server reachable again")
+	} else if logNow {
+		s.log.Warn("cluster health probe failed", "err", ShortWatchErr(perr))
+	}
+	return perr
+}
+
+// ShortWatchErr summarizes a cluster transport error concisely for UI banners
+// and audit logs without leaking verbose URL/transport internals.
+func ShortWatchErr(err error) string {
+	if err == nil {
+		return ""
+	}
+	msg := err.Error()
+	low := strings.ToLower(msg)
+	switch {
+	case strings.Contains(low, "connection refused"):
+		return "API server connection refused"
+	case strings.Contains(low, "deadline exceeded") || strings.Contains(low, "i/o timeout"):
+		return "API server timed out"
+	case strings.Contains(low, "no route to host") || strings.Contains(low, "network is unreachable") || strings.Contains(low, "host is unreachable"):
+		return "API server host unreachable"
+	case strings.Contains(low, "no such host"):
+		return "API server DNS lookup failed"
+	case len(msg) > 120:
+		return msg[:117] + "..."
+	default:
+		return msg
+	}
+}
+
+// WatchErr returns the latest cluster watch/probe error without blocking on
+// I/O, or nil when the cluster is healthy.
 func (s *Store) WatchErr() error {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.watchErr
 }
 
-// CheckWatchHealth reports whether this cluster's informer watches are
-// healthy. When a watch error was recorded more than 10s ago and a clientset
-// is available, it probes the API server so a cluster that recovered without
-// object mutations clears its error state promptly.
+// CheckWatchHealth reports whether this cluster's API server and informer
+// watches are healthy. When a watch error was recorded more than 10s ago and a
+// clientset is available, it runs an immediate 3s probe so recovery is noticed
+// promptly.
 func (s *Store) CheckWatchHealth(ctx context.Context) error {
 	s.mu.RLock()
 	err, at := s.watchErr, s.watchErrAt
@@ -232,31 +322,10 @@ func (s *Store) CheckWatchHealth(ctx context.Context) error {
 	if err == nil {
 		return nil
 	}
-	if time.Since(at) < 10*time.Second || s.clientset == nil {
+	if time.Since(at) < healthProbeInterval || s.clientset == nil {
 		return err
 	}
-	probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
-	done := make(chan error, 1)
-	go func() {
-		_, perr := s.clientset.Discovery().ServerVersion()
-		done <- perr
-	}()
-	select {
-	case perr := <-done:
-		s.mu.Lock()
-		if perr == nil {
-			s.watchErr = nil
-			s.watchErrAt = time.Time{}
-		} else {
-			s.watchErr = perr
-			s.watchErrAt = time.Now()
-		}
-		s.mu.Unlock()
-		return perr
-	case <-probeCtx.Done():
-		return err
-	}
+	return s.probeHealth(ctx)
 }
 
 // SetWatchError records (or clears, when err == nil) a cluster watch error.
@@ -406,33 +475,42 @@ func (s *Store) waitForSync(ctx context.Context, k flux.Kind, inf cache.Informer
 
 // onWatchError records list/watch failures (typically missing RBAC or an
 // unreachable API server) against both the kind and the cluster store, logging
-// with the store's cluster-scoped logger.
+// rate-limited warnings with the store's cluster-scoped logger.
 func (s *Store) onWatchError(ctx context.Context, r *toolscache.Reflector, err error) {
-	// Typed informers describe their type as e.g. "*v1.GitRepository".
+	now := time.Now()
 	desc := r.TypeDescription()
 	kindID := desc
-	for _, k := range flux.Kinds {
-		if !strings.HasSuffix(desc, "."+k.GVK.Kind) {
-			continue
+	var matched *flux.Kind
+	for i := range flux.Kinds {
+		if strings.HasSuffix(desc, "."+flux.Kinds[i].GVK.Kind) {
+			matched = &flux.Kinds[i]
+			kindID = matched.ID
+			break
 		}
-		kindID = k.ID
-		s.mu.Lock()
-		st := s.states[k.ID]
-		notify := !st.Synced && st.Err == nil
+	}
+	s.mu.Lock()
+	var notify bool
+	if matched != nil {
+		st := s.states[matched.ID]
+		notify = !st.Synced && st.Err == nil
 		if !st.Synced {
 			st.Err = err
 		}
-		s.watchErr = err
-		s.watchErrAt = time.Now()
-		s.mu.Unlock()
-		s.log.Warn("cluster watch error", "kind", kindID, "err", err)
-		if notify {
-			s.broker.Notify(k.ID, TopicChanged)
-		}
-		return
 	}
-	s.SetWatchError(err)
-	s.log.Warn("cluster watch error", "kind", kindID, "err", err)
+	prev := s.watchErr
+	s.watchErr = err
+	s.watchErrAt = now
+	logNow := prev == nil || now.Sub(s.lastWatchLog) >= watchLogInterval
+	if logNow {
+		s.lastWatchLog = now
+	}
+	s.mu.Unlock()
+	if logNow {
+		s.log.Warn("cluster watch error", "kind", kindID, "err", ShortWatchErr(err))
+	}
+	if notify && matched != nil {
+		s.broker.Notify(matched.ID, TopicChanged)
+	}
 }
 
 // discoverInstalled reports, per kind ID, the GroupVersionKind the cluster serves.

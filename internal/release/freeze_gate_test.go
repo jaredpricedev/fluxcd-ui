@@ -402,20 +402,37 @@ func TestFreezeGateBackupFallbackAndFetchTimeout(t *testing.T) {
 		t.Fatalf("expected fetch timeout to re-hold and preserve source metadata, got suspended=%v hold=%+v", pInfo.Suspended, pInfo.GateHold)
 	}
 
-	// Unreachable backup (watch error) must NOT count as healthy soak, and break-glass
-	// release must report manual break-glass instead of "proven in backup".
-	backup.store.SetWatchError(errors.New("dial tcp 10.0.0.2:6443: connection refused"))
+	// Unreachable backup (watch error) must NOT count as healthy soak, must surface
+	// unreachable status in fallback mode, and must restart soak after recovery.
+	backup.store.SetWatchError(errors.New("Get \"https://10.0.0.2:6443/version\": dial tcp 10.0.0.2:6443: connect: connection refused"))
+	svc.Reconcile(ctx)
+	if st, _ := svc.StageStatus("ocirepositories/flux-system/app", "primary"); !strings.Contains(st.Message, "upstream cluster backup unreachable") {
+		t.Fatalf("fallback stage note during outage = %q, want upstream unreachable", st.Message)
+	}
 	plan, err := svc.Plan(ctx, "ocirepositories", "flux-system", "app", "backup", "primary")
 	if err != nil || !plan.Offers(release.ModeFreezeGate) {
 		t.Fatalf("break-glass Plan with unreachable backup = %+v, %v", plan, err)
 	}
 	g := svc.Gate(ctx, plan)
-	if g.SourceErr == nil || g.SoakMet() {
-		t.Fatalf("unreachable backup must fail Gate soak check: SourceErr=%v SoakMet=%v", g.SourceErr, g.SoakMet())
+	if g.SourceErr == nil || g.SoakMet() || strings.Contains(g.SourceErr.Error(), "https://") {
+		t.Fatalf("unreachable backup Gate: SourceErr=%v SoakMet=%v (want concise non-URL error)", g.SourceErr, g.SoakMet())
 	}
 	detail, err := svc.Exec.Execute(ctx, plan, release.ModeFreezeGate, "admin", false)
-	if err != nil || !strings.Contains(detail, "break-glass") {
+	if err != nil || !strings.Contains(detail, "manual break-glass release — upstream backup unavailable") {
 		t.Fatalf("break-glass Execute detail = %q, err=%v", detail, err)
+	}
+
+	// After backup recovers from a 10m outage, soak must restart from recovery (0s),
+	// not include the 10m outage duration!
+	now = now.Add(10 * time.Minute)
+	backup.store.SetWatchError(nil)
+	planRecovered, err := svc.Plan(ctx, "ocirepositories", "flux-system", "app", "backup", "primary")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gRecovered := svc.Gate(ctx, planRecovered)
+	if gRecovered.SourceErr != nil || gRecovered.SoakMet() || gRecovered.HealthyFor != 0 {
+		t.Fatalf("soak after outage recovery = HealthyFor:%s SoakMet:%v err:%v; want 0s restart", gRecovered.HealthyFor, gRecovered.SoakMet(), gRecovered.SourceErr)
 	}
 
 	// Flux Operator DirectPatchError must name fluxcd.controlplane.io/reconcile: disabled.

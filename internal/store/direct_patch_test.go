@@ -2,6 +2,9 @@ package store
 
 import (
 	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -10,6 +13,8 @@ import (
 	fluxmeta "github.com/fluxcd/pkg/apis/meta"
 	sourcev1 "github.com/fluxcd/source-controller/api/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	"github.com/jaredpricedev/fluxcd-ui/internal/flux"
@@ -256,5 +261,44 @@ func TestFluxOperatorDirectPatchOwnerAndGateHold(t *testing.T) {
 	}
 	if !rs.Healthy() {
 		t.Fatalf("gate-held OCIRepository with healthy consumer should be Healthy(), got state=%s summary=%s", rs.State, rs.Summary())
+	}
+}
+
+func TestProbeHealthDetectsOutageAndRecovery(t *testing.T) {
+	if got := ShortWatchErr(errors.New(`Get "https://1.2.3.4:6443/version": dial tcp 1.2.3.4:6443: connect: connection refused`)); got != "API server connection refused" {
+		t.Fatalf("ShortWatchErr = %q", got)
+	}
+	if got := ShortWatchErr(errors.New("context deadline exceeded")); got != "API server timed out" {
+		t.Fatalf("ShortWatchErr timeout = %q", got)
+	}
+
+	healthy := true
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !healthy {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"major":"1","minor":"31","gitVersion":"v1.31.0"}`))
+	}))
+	defer srv.Close()
+
+	cs, err := kubernetes.NewForConfig(&rest.Config{Host: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := New(fake.NewClientBuilder().Build(), NewBroker(time.Millisecond))
+	st.clientset = cs
+
+	if err := st.probeHealth(context.Background()); err != nil || st.WatchErr() != nil {
+		t.Fatalf("healthy probe = %v, watchErr=%v", err, st.WatchErr())
+	}
+	healthy = false
+	if err := st.probeHealth(context.Background()); err == nil || st.WatchErr() == nil {
+		t.Fatalf("unhealthy probe must set WatchErr: err=%v watchErr=%v", err, st.WatchErr())
+	}
+	healthy = true
+	if err := st.probeHealth(context.Background()); err != nil || st.WatchErr() != nil {
+		t.Fatalf("recovery probe must clear WatchErr: err=%v watchErr=%v", err, st.WatchErr())
 	}
 }

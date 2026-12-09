@@ -150,7 +150,7 @@ func (e *Executor) Execute(ctx context.Context, plan *promote.Plan, mode, user s
 		case plan.FromDigest != "":
 			detail = fmt.Sprintf("Released freeze-gate on %s in %s (fetching build proven in %s; will re-hold automatically)", ref, plan.ToCluster, plan.FromCluster)
 		default:
-			detail = fmt.Sprintf("Released freeze-gate on %s in %s (manual break-glass release — backup %s unavailable; will re-hold automatically)", ref, plan.ToCluster, plan.FromCluster)
+			detail = fmt.Sprintf("Released freeze-gate on %s in %s (manual break-glass release — upstream %s unavailable; will re-hold automatically)", ref, plan.ToCluster, plan.FromCluster)
 		}
 	default:
 		return "", fmt.Errorf("unknown promotion mode %q", mode)

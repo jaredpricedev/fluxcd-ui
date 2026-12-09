@@ -353,7 +353,7 @@ func (m *Manager) Clusters() []Info {
 		} else if cl.Store != nil {
 			if werr := cl.Store.WatchErr(); werr != nil {
 				info.Connected = false
-				info.Err = werr.Error()
+				info.Err = store.ShortWatchErr(werr)
 			}
 		}
 		out = append(out, info)

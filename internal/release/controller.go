@@ -208,9 +208,15 @@ func (s *Service) pruneControllerState(activeStages, activeObjects, activeCandid
 		}
 	}
 	for k := range s.ctl.warned {
-		if !activeCandidates[k] {
-			delete(s.ctl.warned, k)
+		if activeCandidates[k] {
+			continue
 		}
+		// Keep suspend-owner warnings for as long as the stage exists so
+		// repeated SSA apply + re-hold cycles do not re-emit notifications.
+		if stage, rest, ok := strings.Cut(k, "@"); ok && strings.HasPrefix(rest, "suspend-owner@") && activeStages[stage] {
+			continue
+		}
+		delete(s.ctl.warned, k)
 	}
 }
 

@@ -435,9 +435,11 @@ func (s *Store) managedWorkloads(ctx context.Context, obj client.Object, detail 
 // HelmRelease whose install failed before recording one, those labelled as
 // belonging to it.
 func (s *Store) workloadProblems(ctx context.Context, obj client.Object, detail flux.Detail) []DiagnosticCheck {
-	if s.clientset == nil {
+	if s.clientset == nil || s.WatchErr() != nil {
 		return nil
 	}
+	ctx, cancel := context.WithTimeout(ctx, healthProbeTimeout)
+	defer cancel()
 	refs := s.managedWorkloads(ctx, obj, detail, maxDiagnosedWorkloads)
 
 	var checks []DiagnosticCheck
