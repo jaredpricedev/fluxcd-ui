@@ -124,3 +124,31 @@ func TestAppliedChartJudgesEnvironmentTagsByDigest(t *testing.T) {
 		}
 	}
 }
+
+// The release status of a HelmRelease splits its version as the promotions
+// matrix does, so a pipeline's soak and verification find the version.
+func TestHelmReleaseStatusSplitsTheChartDigest(t *testing.T) {
+	scheme, err := flux.NewScheme()
+	if err != nil {
+		t.Fatal(err)
+	}
+	hr := func(name, rev string) *helmv2.HelmRelease {
+		return &helmv2.HelmRelease{ObjectMeta: om("apps", name), Status: helmv2.HelmReleaseStatus{LastAttemptedRevision: rev}}
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(
+		hr("oci-chart", "6.7.1+4d5bd3562f0b"), hr("repo-chart", "6.7.0"),
+	).Build()
+	st := New(c, NewBroker(time.Millisecond))
+	for name, want := range map[string][2]string{
+		"oci-chart":  {"6.7.1", "4d5bd3562f0b"},
+		"repo-chart": {"6.7.0", ""},
+	} {
+		rs, err := st.ReleaseStatus(context.Background(), "helmreleases", "apps", name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rs.Version != want[0] || rs.Digest != want[1] {
+			t.Errorf("%s: version %q digest %q, want %q %q", name, rs.Version, rs.Digest, want[0], want[1])
+		}
+	}
+}

@@ -118,7 +118,15 @@ func (s *Store) ReleaseStatus(ctx context.Context, kindID, namespace, name strin
 		}
 		s.consumerStatus(ctx, o, &rs)
 	case *helmv2.HelmRelease:
-		rs.Version, rs.Digest = SplitVersion(cmp.Or(o.Status.LastAttemptedRevision, detail.Revision))
+		// The chart version, and the start of its artifact's digest when
+		// helm-controller appends it (6.7.1+4d5bd3562f0b): split as the
+		// promotions matrix splits it, so the versions compare.
+		rev := cmp.Or(o.Status.LastAttemptedRevision, detail.Revision)
+		if v, d, ok := strings.Cut(rev, "+"); ok && !strings.Contains(rev, "@") {
+			rs.Version, rs.Digest = v, d
+		} else {
+			rs.Version, rs.Digest = SplitVersion(rev)
+		}
 		if latest := flux.LatestSnapshot(o.Status.History); latest != nil {
 			rs.DeployedAt = latest.LastDeployed.Time
 		}
