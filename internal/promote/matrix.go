@@ -45,6 +45,7 @@ type Cell struct {
 	RolloutPhase string // phase of the latest rollout here: verifying, succeeded, ...
 	RolloutNote  string
 	Blocked      string // a version blocked from automatic promotion
+	Request      string // an open promotion request into this cell ("1.2.0 awaiting approval 0/1")
 }
 
 // MatrixRow is one promotable OCIRepository or HelmRelease tracked across clusters.

@@ -166,7 +166,7 @@ func TestPromotionRequestsNeedApproval(t *testing.T) {
 	eng := authz.Identity{User: "alex", Groups: []string{"k8s-engineers"}}
 
 	_, body := doAsOIDC(srv, http.MethodGet, "/promotions/preview?kind=ocirepositories&ns=flux-system&name=payments-api&from=staging&to=prod", "", eng)
-	assertContains(t, body, "Pipeline apps", "Needs 1 approval", "Request approval via")
+	assertContains(t, body, "Pipeline apps", "Needs 1 approval", "Request promotion (direct patch of prod)")
 
 	form := url.Values{"kind": {"ocirepositories"}, "ns": {"flux-system"}, "name": {"payments-api"},
 		"from": {"staging"}, "to": {"prod"}, "mode": {"cluster-patch"}}.Encode()

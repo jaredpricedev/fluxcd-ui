@@ -239,6 +239,7 @@ type promotePreviewData struct {
 	CanPromote        bool
 	CanOverrideFreeze bool
 	CanOverrideGates  bool
+	Actions           bool // actions are enabled at all
 	// GitOpsOwner is the Kustomization ("namespace/name") that applies the
 	// target object from Git: it reverts a direct patch.
 	GitOpsOwner string
@@ -253,7 +254,7 @@ func (s *Server) handlePromotePreview(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	rel := s.opts.Release
 	plan, err := rel.Exec.Plan(r.Context(), q.Get("kind"), q.Get("ns"), q.Get("name"), q.Get("from"), q.Get("to"))
-	data := promotePreviewData{Plan: plan, Err: err}
+	data := promotePreviewData{Plan: plan, Err: err, Actions: s.opts.Actions}
 	if err == nil {
 		data.Gate = rel.Gate(r.Context(), plan)
 		ctx := authz.WithClusterTier(r.Context(), plan.ToTier)

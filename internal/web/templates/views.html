@@ -262,6 +262,7 @@
                     Promote {{$cell.PromoteVer}} from {{$cell.PromoteFrom}} →
                   </button>
                   {{- end}}
+                  {{- with $cell.Request}}<a href="#promotion-requests" class="block max-w-56 text-[11px] font-medium text-violet-700 hover:underline dark:text-violet-300" data-cell-request>⏳ {{.}}</a>{{end}}
                   {{- with $cell.Blocked}}<p class="max-w-56 text-[11px] text-orange-700 dark:text-orange-300">⛔ {{.}}</p>
                   {{- else}}{{with $cell.StageNote}}<p class="max-w-56 text-[11px] text-slate-500" data-stage-note>🤖 {{.}}</p>{{end}}{{end}}
                 </div>
@@ -371,21 +372,20 @@
         {{- end}}
         <div class="flex flex-wrap items-center justify-end gap-2">
           <button type="button" data-close-modal class="rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300">Cancel</button>
-          {{- if $.Gate.NeedsApproval}}<span class="text-xs font-medium text-violet-700 dark:text-violet-300">Request approval via:</span>{{end}}
           {{- range .AvailableModes}}
           {{- if eq . "oci-retag"}}
-          <button type="submit" data-action name="mode" value="oci-retag" class="rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500">Re-tag OCI :{{$.Plan.TargetOCITag}} &amp; Reconcile</button>
+          <button type="submit" data-action name="mode" value="oci-retag" class="rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500">{{if $.Gate.NeedsApproval}}Request promotion (re-tag OCI :{{$.Plan.TargetOCITag}}){{else}}Re-tag OCI :{{$.Plan.TargetOCITag}} &amp; Reconcile{{end}}</button>
           {{- else if eq . "git-pr"}}
-          <button type="submit" data-action name="mode" value="git-pr" class="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500">Open GitOps PR ({{$.Plan.GitRepo}})</button>
+          <button type="submit" data-action name="mode" value="git-pr" class="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500">{{if $.Gate.NeedsApproval}}Request promotion (GitOps PR to {{$.Plan.GitRepo}}){{else}}Open GitOps PR ({{$.Plan.GitRepo}}){{end}}</button>
           {{- else if eq . "cluster-patch"}}
-          <button type="submit" data-action name="mode" value="cluster-patch" class="rounded-lg border border-indigo-400 bg-indigo-50 px-3 py-1.5 text-xs font-semibold text-indigo-700 hover:bg-indigo-100 dark:border-indigo-500/40 dark:bg-indigo-500/15 dark:text-indigo-300">Direct Patch {{$.Plan.ToCluster}}</button>
+          <button type="submit" data-action name="mode" value="cluster-patch" class="rounded-lg border border-indigo-400 bg-indigo-50 px-3 py-1.5 text-xs font-semibold text-indigo-700 hover:bg-indigo-100 dark:border-indigo-500/40 dark:bg-indigo-500/15 dark:text-indigo-300">{{if $.Gate.NeedsApproval}}Request promotion (direct patch of {{$.Plan.ToCluster}}){{else}}Direct Patch {{$.Plan.ToCluster}}{{end}}</button>
           {{- end}}
           {{- end}}
         </div>
       </form>
       {{- else}}
       <p class="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs text-slate-600 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-400">
-        You do not have permission to promote to <strong>{{.ToCluster}}</strong> ({{.ToTier}}). Production promotions require an admin group (or enable <code class="font-mono">--enable-actions</code>).
+        {{- if $.Actions}}You do not have permission to promote to <strong>{{.ToCluster}}</strong> ({{.ToTier}}).{{if eq .ToTier "prod" "production"}} Production promotions require an admin group.{{end}}{{else}}Actions are disabled: start fluxcd-ui with <code class="font-mono">--enable-actions</code> to promote.{{end}}
       </p>
       {{- end}}
       {{- end}}

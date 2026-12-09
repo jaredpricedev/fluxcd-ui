@@ -2,6 +2,7 @@ package release
 
 import (
 	"context"
+	"fmt"
 	"strconv"
 	"strings"
 
@@ -23,6 +24,10 @@ func (s *Service) AnnotateMatrix(ctx context.Context, m *promote.Matrix) {
 		rollouts, _ = s.Rollouts.List(ctx) // newest first
 	}
 	blocked, _ := s.Rollouts.Blocked(ctx)
+	var requests []Request
+	if s.Requests != nil {
+		requests, _ = s.Requests.List(ctx)
+	}
 	pending := 0
 	for ri := range m.Rows {
 		row := &m.Rows[ri]
@@ -40,6 +45,12 @@ func (s *Service) AnnotateMatrix(ctx context.Context, m *promote.Matrix) {
 			for _, r := range rollouts {
 				if r.Object() == row.Key && r.Cluster == c.Cluster {
 					c.RolloutPhase, c.RolloutNote = r.Phase, r.Version+": "+r.Message
+					break
+				}
+			}
+			for _, r := range requests {
+				if r.Status.Open() && r.KindID == row.KindID && r.Namespace == row.Namespace && r.Name == row.Name && r.To == c.Cluster {
+					c.Request = requestNote(r)
 					break
 				}
 			}
@@ -91,4 +102,12 @@ func (s *Service) AnnotateMatrix(ctx context.Context, m *promote.Matrix) {
 		}
 	}
 	m.PendingPromotes = pending
+}
+
+// requestNote describes an open request in a matrix cell.
+func requestNote(r Request) string {
+	if r.Status == RequestApproved {
+		return r.Version + " approved: waiting for its soak or the freeze to end"
+	}
+	return fmt.Sprintf("%s awaiting approval %d/%d", r.Version, len(r.ApprovedBy()), r.MinApprovals)
 }
