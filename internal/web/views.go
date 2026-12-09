@@ -235,6 +235,8 @@ type promotionsPage struct {
 	OpenRequests int
 	Frozen       int
 	View         string // "" (lanes) or "matrix"
+	DemoPush     bool
+	DemoApps     []string
 }
 
 // requestView is a promotion request and what the viewer may do with it.
@@ -247,7 +249,7 @@ type requestView struct {
 	WhyNot string
 }
 
-func (s *Server) handlePromotions(w http.ResponseWriter, r *http.Request) {
+func (s *Server) buildPromotionsPage(r *http.Request) promotionsPage {
 	nav := s.buildNav(r, "promotions")
 	ref := store.ObjectRef{Kind: "OCIRepository", Namespace: "flux-system"}
 	pp := promotionsPage{
@@ -256,6 +258,8 @@ func (s *Server) handlePromotions(w http.ResponseWriter, r *http.Request) {
 		CanPromote: s.opts.Actions && s.allowed(r, authz.VerbPromote, ref),
 		CanFreeze:  s.opts.Actions && s.allowed(r, authz.VerbFreeze, ref),
 		View:       r.URL.Query().Get("view"),
+		DemoPush:   s.opts.DemoPush != nil,
+		DemoApps:   s.opts.DemoApps,
 	}
 	f := s.buildFleet(r.Context())
 	pp.Groups = s.groupLanes(s.buildLanes(r, pp.Matrix, f))
@@ -282,7 +286,36 @@ func (s *Server) handlePromotions(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	s.render(w, http.StatusOK, "promotions-page", pp)
+	return pp
+}
+
+func (s *Server) handlePromotions(w http.ResponseWriter, r *http.Request) {
+	s.render(w, http.StatusOK, "promotions-page", s.buildPromotionsPage(r))
+}
+
+func (s *Server) handlePromotionsFragment(w http.ResponseWriter, r *http.Request) {
+	s.render(w, http.StatusOK, "promotions-live", s.buildPromotionsPage(r))
+}
+
+func (s *Server) handleDemoPush(w http.ResponseWriter, r *http.Request) {
+	if s.opts.DemoPush == nil {
+		http.Error(w, "demo push not enabled", http.StatusNotFound)
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		s.render(w, http.StatusBadRequest, "toast", toast{Error: true, Message: err.Error()})
+		return
+	}
+	target := r.FormValue("app")
+	msg, err := s.opts.DemoPush(r.Context(), target)
+	if err != nil {
+		s.render(w, http.StatusBadRequest, "toast", toast{Error: true, Message: err.Error()})
+		return
+	}
+	if s.opts.Release != nil {
+		s.opts.Release.InvalidateHeadCache()
+	}
+	s.render(w, http.StatusOK, "toast", toast{Message: msg})
 }
 
 type promotePreviewData struct {

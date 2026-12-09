@@ -115,6 +115,10 @@ type Options struct {
 	// Notifier, when set, sends freezes, promotions and approvals to Slack,
 	// Teams, webhooks or Flux's notification-controller.
 	Notifier *notify.Notifier
+	// DemoPush, when set (in --demo-gate mode), simulates a kmbldr CI push on
+	// tag "1.0.0" for the named app (or "all") with fresh per-cluster digests.
+	DemoPush func(ctx context.Context, app string) (string, error)
+	DemoApps []string
 }
 
 type cachedControllers struct {
@@ -176,6 +180,8 @@ func New(backend Backend, broker *store.Broker, opts Options, log *slog.Logger) 
 	s.mux.HandleFunc("GET /api/palette", s.handlePaletteAPI)
 	s.mux.HandleFunc("GET /topology", s.handleTopology)
 	s.mux.HandleFunc("GET /promotions", s.handlePromotions)
+	s.mux.HandleFunc("GET /fragments/promotions", s.handlePromotionsFragment)
+	s.mux.HandleFunc("POST /demo/push", s.handleDemoPush)
 	s.mux.HandleFunc("GET /promotions/preview", s.handlePromotePreview)
 	s.mux.HandleFunc("POST /promotions/execute", s.handlePromoteExecute)
 	s.mux.HandleFunc("POST /promotions/requests/{id}/{action}", s.handleRequestAction)

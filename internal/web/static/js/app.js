@@ -829,6 +829,42 @@
     });
   }, 15000);
 
+  // Realtime 1-second soak ticker for active promotion/freeze-gate soak bars.
+  const fmtSoak = (sec) => {
+    sec = Math.max(0, Math.round(sec));
+    if (sec >= 48 * 3600) return Math.floor(sec / 86400) + 'd';
+    if (sec >= 3600) {
+      const h = Math.floor(sec / 3600);
+      const m = Math.floor((sec % 3600) / 60);
+      return m ? `${h}h${m}m` : `${h}h`;
+    }
+    if (sec >= 60) {
+      const m = Math.floor(sec / 60);
+      const s = sec % 60;
+      return s ? `${m}m${s}s` : `${m}m`;
+    }
+    return `${sec}s`;
+  };
+  setInterval(() => {
+    if (document.hidden) return;
+    const now = Date.now();
+    document.querySelectorAll('[data-soak-elapsed][data-soak-total]').forEach((el) => {
+      const base = parseInt(el.dataset.soakElapsed, 10);
+      const total = parseInt(el.dataset.soakTotal, 10);
+      if (Number.isNaN(base) || Number.isNaN(total) || total <= 0) return;
+      if (!el.dataset.soakStamp) el.dataset.soakStamp = String(now);
+      const delta = Math.floor((now - parseInt(el.dataset.soakStamp, 10)) / 1000);
+      const cur = Math.min(total, base + Math.max(0, delta));
+      const pct = Math.min(100, Math.floor((cur * 100) / total));
+      const rect = el.querySelector('svg rect');
+      if (rect) rect.setAttribute('width', String(pct));
+      const svg = el.querySelector('svg');
+      if (svg) svg.setAttribute('aria-label', `${pct}%`);
+      const lbl = el.querySelector('[data-soak-label]');
+      if (lbl) lbl.textContent = `${fmtSoak(cur)} of ${fmtSoak(total)}`;
+    });
+  }, 1000);
+
   // Live indicator.
   let disconnected = false;
   const setLive = (state, label) => {

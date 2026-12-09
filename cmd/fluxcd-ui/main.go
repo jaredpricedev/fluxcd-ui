@@ -59,6 +59,7 @@ type appConfig struct {
 	secretNS        string
 	secretSelector  string
 	demoMode        bool
+	demoGateMode    bool
 	authorization   string
 	subjectPrefix   string
 	adminGroups     string
@@ -118,6 +119,7 @@ func main() {
 	flag.StringVar(&cfg.secretNS, "cluster-secret-namespace", "", "namespace to discover remote cluster kubeconfig Secrets from")
 	flag.StringVar(&cfg.secretSelector, "cluster-secret-selector", "fluxcd-ui.jaredpricedev.io/cluster=true", "label selector for remote cluster kubeconfig Secrets")
 	flag.BoolVar(&cfg.demoMode, "demo", false, "run with a realistic 3-cluster (dev/staging/prod) in-memory demo fleet")
+	flag.BoolVar(&cfg.demoGateMode, "demo-gate", false, "run a live 2-cluster (dev1 -> dev2) OCIRepository freeze-gate demo with overwritten 1.0.0 digests, soak, and approvals")
 
 	// Promotion flags (OCI Registry v2 & GitOps PR).
 	flag.StringVar(&cfg.ociCfg.Username, "oci-username", os.Getenv("OCI_USERNAME"), "OCI registry username for direct tag promotion")
@@ -223,11 +225,25 @@ func run(cfg appConfig, log *slog.Logger) error {
 	cfg.webOpts.GitPromoter = gitPromoter
 
 	var (
-		mgr     *cluster.Manager
-		primary *store.Store
+		mgr      *cluster.Manager
+		primary  *store.Store
+		gateDemo *demo.GateDemo
 	)
 
-	if cfg.demoMode {
+	if cfg.demoGateMode {
+		log.Info("starting in live dev1 -> dev2 freeze-gate demo mode (overwritten 1.0.0 digests)")
+		gateDemo, err = demo.BuildGateDemo(broker, auditLog, log)
+		if err != nil {
+			return err
+		}
+		mgr = gateDemo.Manager
+		cl, _ := mgr.Get(mgr.DefaultName())
+		primary = cl.Store
+		cfg.webOpts.Clusters = mgr
+		cfg.webOpts.OCIPromoter = gateDemo.OCIPromoter
+		cfg.webOpts.DemoPush = gateDemo.PushBuild
+		cfg.webOpts.DemoApps = gateDemo.Apps
+	} else if cfg.demoMode {
 		log.Info("starting in multi-cluster demo mode (dev, staging, prod)")
 		mgr, err = demo.BuildManager(broker, auditLog, log)
 		if err != nil {
@@ -315,9 +331,14 @@ func run(cfg appConfig, log *slog.Logger) error {
 	auditLog.Attach(st)
 	go auditLog.Run(ctx, 3*time.Second, log)
 
-	policy, err := loadPolicy(cfg)
-	if err != nil {
-		return err
+	var policy *release.Policy
+	if gateDemo != nil && cfg.policyConfig == "" {
+		policy = gateDemo.Policy
+	} else {
+		policy, err = loadPolicy(cfg)
+		if err != nil {
+			return err
+		}
 	}
 	rel := release.NewService(policy, mgr, &release.Executor{
 		Clusters: mgr, OCI: cfg.webOpts.OCIPromoter, Git: cfg.webOpts.GitPromoter,
@@ -387,6 +408,12 @@ func run(cfg appConfig, log *slog.Logger) error {
 	handler = srv
 	if oidcProv != nil {
 		handler = oidcProv.Middleware(srv)
+	} else if cfg.demoGateMode && cfg.webOpts.UserHeader == "" {
+		demoID := authz.Identity{User: "jared", Groups: []string{"k8s-admins", "k8s-engineers"}}
+		next := handler
+		handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			next.ServeHTTP(w, r.WithContext(authz.WithIdentity(r.Context(), demoID)))
+		})
 	}
 
 	errs := make(chan error, 3)
@@ -399,7 +426,7 @@ func run(cfg appConfig, log *slog.Logger) error {
 			}
 		}()
 	}
-	if !cfg.demoMode {
+	if !cfg.demoMode && !cfg.demoGateMode {
 		go func() {
 			if err := mgr.Start(ctx); err != nil {
 				errs <- fmt.Errorf("running cluster caches: %w", err)
@@ -444,9 +471,13 @@ func run(cfg appConfig, log *slog.Logger) error {
 			runAsLeader(ctx, cfg, log, func(leaderCtx context.Context) {
 				var wg sync.WaitGroup
 				if cfg.webOpts.Actions {
+					tickEvery := 15 * time.Second
+					if cfg.demoGateMode {
+						tickEvery = 3 * time.Second
+					}
 					wg.Go(func() {
 						rel.Reconcile(leaderCtx)
-						runEvery(leaderCtx, 15*time.Second, rel.Reconcile)
+						runEvery(leaderCtx, tickEvery, rel.Reconcile)
 					})
 					wg.Go(func() {
 						mgr.WatchFreezes(leaderCtx)
@@ -522,7 +553,7 @@ func loadPolicy(cfg appConfig) (*release.Policy, error) {
 		return demo.Policy(), nil
 	}
 	clustersFile := cfg.clustersConfig
-	if cfg.demoMode {
+	if cfg.demoMode || cfg.demoGateMode {
 		clustersFile = ""
 	}
 	return release.LoadPolicy(clustersFile, cfg.policyConfig)
@@ -545,7 +576,7 @@ func runEvery(ctx context.Context, interval time.Duration, fn func(context.Conte
 // stateNamespace is the namespace that keeps durable state and the
 // controller's leader lease: empty in demo mode and out of cluster.
 func stateNamespace(cfg appConfig) string {
-	if cfg.demoMode {
+	if cfg.demoMode || cfg.demoGateMode {
 		return ""
 	}
 	if cfg.stateNamespace != "" {
@@ -614,7 +645,7 @@ func runAsLeader(ctx context.Context, cfg appConfig, log *slog.Logger, fn func(c
 func openState(cfg appConfig, log *slog.Logger) (state.Store, error) {
 	ns := stateNamespace(cfg)
 	if ns == "" {
-		if !cfg.demoMode {
+		if !cfg.demoMode && !cfg.demoGateMode {
 			log.Warn("no --state-namespace: the audit trail, promotion requests and rollouts are kept in memory only")
 		}
 		return state.NewMemory(), nil

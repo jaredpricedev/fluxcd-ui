@@ -16,9 +16,10 @@ import (
 // OCIConfig configures credentials for OCI Distribution v2 registry re-tagging
 // (works with GHCR, Harbor, ECR, ACR, Zot, and standard OCI registries).
 type OCIConfig struct {
-	Username string
-	Password string
-	Insecure bool
+	Username  string
+	Password  string
+	Insecure  bool
+	Transport http.RoundTripper
 }
 
 // OCIPromoter re-tags immutable OCI manifests across environment channels
@@ -32,7 +33,7 @@ type OCIPromoter struct {
 func NewOCIPromoter(cfg OCIConfig) *OCIPromoter {
 	return &OCIPromoter{
 		cfg:  cfg,
-		http: &http.Client{Timeout: 30 * time.Second},
+		http: &http.Client{Timeout: 30 * time.Second, Transport: cfg.Transport},
 	}
 }
 

@@ -30,8 +30,8 @@
   {{- $al := .}}
   <div class="flex basis-full flex-wrap items-center justify-between gap-2 rounded-lg border border-red-200 bg-red-50/70 px-2.5 py-1.5 text-[11px] dark:border-red-500/30 dark:bg-red-950/30" data-lane-alert-compact>
     <p class="min-w-0 flex-1 text-slate-700 dark:text-slate-300">
-      <span class="font-semibold text-red-700 dark:text-red-300">⛔ {{$al.Label}} blocked from {{$al.ToCluster}}</span>
-      {{- with $al.RolledBackTo}} <span class="font-medium text-emerald-700 dark:text-emerald-300">({{$al.ToCluster}} rolled back to {{.}})</span>{{end}}
+      <span class="font-semibold text-red-700 dark:text-red-300">⛔ {{$al.Heading}}</span>
+      {{- with $al.SafeBadge}} <span class="font-medium text-emerald-700 dark:text-emerald-300">({{.}})</span>{{end}}
       <span class="text-slate-500 dark:text-slate-400"> — {{$al.Reason}}</span>
     </p>
     <a href="/apps/{{$.App}}" class="shrink-0 font-medium text-red-700 hover:underline dark:text-red-300">Inspect →</a>
@@ -78,7 +78,7 @@
       <p class="text-center text-[11px] font-semibold">{{.Label}}</p>
       {{- with .Detail}}<p class="line-clamp-2 text-center text-[11px] text-slate-500 dark:text-slate-400" title="{{.}}">{{.}}</p>{{end}}
       {{- if .SoakText}}
-      <div class="mx-auto mt-1 w-28">{{template "progress" .SoakPct}}<p class="mt-0.5 text-center text-[10px] text-slate-500 tabular-nums">{{.SoakText}}</p></div>
+      <div class="mx-auto mt-1 w-28"{{if and (not .Ready) (gt .SoakTotalSec 0)}} data-soak-elapsed="{{.SoakElapsedSec}}" data-soak-total="{{.SoakTotalSec}}"{{end}}>{{template "progress" .SoakPct}}<p class="mt-0.5 text-center text-[10px] text-slate-500 tabular-nums" data-soak-label>{{.SoakText}}</p></div>
       {{- end}}
       {{- with .ActionLabel}}
       <div class="mt-1.5 text-center"><button type="button" hx-get="{{$st.Transition.PreviewURL}}" hx-target="#modal" hx-swap="innerHTML" class="btn {{if or $st.Transition.Ready (eq $st.Transition.Kind "held")}}btn-primary{{end}}"{{if not (or $st.Transition.Ready (eq $st.Transition.Kind "held"))}} title="The version has not soaked yet: the preview shows what blocks it"{{end}}>{{.}}{{if ne $st.Transition.Kind "held"}} {{$st.Cell.PromoteLabel}}{{end}} →</button></div>
@@ -118,9 +118,9 @@
   <div class="mt-3 flex flex-wrap items-start justify-between gap-3 rounded-xl border border-red-200 bg-red-50/70 px-3.5 py-2.5 text-xs dark:border-red-500/30 dark:bg-red-950/30" data-lane-alert>
     <div class="min-w-0 flex-1 space-y-1">
       <div class="flex flex-wrap items-center gap-2">
-        <span class="font-semibold text-red-700 dark:text-red-300">⛔ {{$al.Label}} blocked from {{$al.ToCluster}}</span>
-        {{- with $al.RolledBackTo}}
-        <span class="chip bg-emerald-50 text-emerald-700 ring-emerald-200 dark:bg-emerald-500/15 dark:text-emerald-300 dark:ring-emerald-500/30">{{$al.ToCluster}} rolled back to {{.}}</span>
+        <span class="font-semibold text-red-700 dark:text-red-300">⛔ {{$al.Heading}}</span>
+        {{- with $al.SafeBadge}}
+        <span class="chip bg-emerald-50 text-emerald-700 ring-emerald-200 dark:bg-emerald-500/15 dark:text-emerald-300 dark:ring-emerald-500/30">{{.}}</span>
         {{- end}}
       </div>
       <p class="break-words text-slate-700 dark:text-slate-300">{{$al.Reason}}</p>
@@ -154,6 +154,52 @@
       </div>
     </section>
 
+    {{- if .DemoPush}}
+    <section class="card flex flex-wrap items-center justify-between gap-3 border-indigo-200 bg-indigo-50/50 px-4 py-3 dark:border-indigo-500/30 dark:bg-indigo-950/25" aria-label="Demo CI trigger">
+      <div class="min-w-0 text-xs">
+        <p class="font-semibold text-indigo-800 dark:text-indigo-200">Live dev1 → dev2 Freeze-Gate Simulator (overwritten tag <span class="font-mono">1.0.0</span>)</p>
+        <p class="mt-0.5 text-slate-600 dark:text-slate-400">Push a fresh <span class="font-mono">1.0.0</span> commit with distinct per-cluster digests into <span class="font-mono">dev1</span> &amp; the registry while <span class="font-mono">dev2</span> stays held.</p>
+      </div>
+      <form hx-post="/demo/push" hx-swap="none" class="flex flex-wrap items-center gap-2">
+        <select name="app" class="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-900">
+          <option value="all">All apps ({{len .DemoApps}})</option>
+          {{- range .DemoApps}}
+          <option value="{{.}}">{{.}}</option>
+          {{- end}}
+        </select>
+        <button type="submit" class="btn btn-primary">Push new 1.0.0 build</button>
+      </form>
+    </section>
+    {{- end}}
+
+    <div id="promotions-live" class="space-y-6" hx-get="/fragments/promotions" hx-trigger="sse:changed throttle:2s, every 15s [!document.hidden]" hx-swap="innerHTML" hx-disinherit="*">
+      {{- template "promotions-live" .}}
+    </div>
+
+    <div id="freeze" class="min-w-0 scroll-mt-28 space-y-4">
+      <div>
+        <h2 class="flex items-center gap-2 text-sm font-semibold">{{template "icon" "snow"}}Freezes</h2>
+        <p class="text-xs text-slate-500">Freeze a management cluster to stop every promotion and reconciliation into it.</p>
+      </div>
+      {{- template "freeze-windows" .Release.Windows}}
+      {{- template "freeze-panel" .}}
+    </div>
+
+    <details class="card group/m overflow-hidden"{{if eq .View "matrix"}} open{{end}}>
+      <summary class="card-head cursor-pointer list-none">
+        <div>
+          <h2 class="text-sm font-semibold">Matrix</h2>
+          <p class="text-xs text-slate-500">Every object × every cluster, with the raw version, digest and controller notes.</p>
+        </div>
+        <span class="text-xs text-slate-500 group-open/m:hidden">Show ▾</span><span class="hidden text-xs text-slate-500 group-open/m:inline">Hide ▴</span>
+      </summary>
+      <div class="p-3">{{template "promotion-matrix" .}}</div>
+    </details>
+  </main>
+{{- template "chrome-foot" .}}
+{{- end}}
+
+{{define "promotions-live" -}}
     <section class="grid grid-cols-2 gap-3 md:grid-cols-4" aria-label="Release summary">
       <div class="card p-4"><p class="eyebrow">In flight</p><p class="mt-2 text-2xl font-semibold tabular-nums">{{.InFlight}}<span class="text-base text-slate-400"> / {{.LaneCount}}</span></p></div>
       <a href="#promotion-requests" class="card p-4 hover:border-slate-300"><p class="eyebrow">Awaiting approval</p><p class="mt-2 text-2xl font-semibold tabular-nums {{if .OpenRequests}}text-amber-600 dark:text-amber-300{{end}}">{{.OpenRequests}}</p></a>
@@ -202,32 +248,9 @@
     <section class="card px-6 py-12 text-center text-sm text-slate-500">No OCIRepositories or HelmReleases found across configured clusters.</section>
     {{- end}}
 
-    <div class="space-y-6">
-      <div class="min-w-0">
-        {{- template "release-rollouts" .Release}}
-      </div>
-      <div id="freeze" class="min-w-0 scroll-mt-28 space-y-4">
-        <div>
-          <h2 class="flex items-center gap-2 text-sm font-semibold">{{template "icon" "snow"}}Freezes</h2>
-          <p class="text-xs text-slate-500">Freeze a management cluster to stop every promotion and reconciliation into it.</p>
-        </div>
-        {{- template "freeze-windows" .Release.Windows}}
-        {{- template "freeze-panel" .}}
-      </div>
+    <div class="min-w-0">
+      {{- template "release-rollouts" .Release}}
     </div>
-
-    <details class="card group/m overflow-hidden"{{if eq .View "matrix"}} open{{end}}>
-      <summary class="card-head cursor-pointer list-none">
-        <div>
-          <h2 class="text-sm font-semibold">Matrix</h2>
-          <p class="text-xs text-slate-500">Every object × every cluster, with the raw version, digest and controller notes.</p>
-        </div>
-        <span class="text-xs text-slate-500 group-open/m:hidden">Show ▾</span><span class="hidden text-xs text-slate-500 group-open/m:inline">Hide ▴</span>
-      </summary>
-      <div class="p-3">{{template "promotion-matrix" .}}</div>
-    </details>
-  </main>
-{{- template "chrome-foot" .}}
 {{- end}}
 
 {{define "promotion-requests" -}}

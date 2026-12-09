@@ -134,6 +134,17 @@ spec:
 	}, nil
 }
 
+// InvalidateHeadCache clears cached OCI registry HEAD results so the next
+// evaluation observes freshly pushed manifests immediately.
+func (s *Service) InvalidateHeadCache() {
+	if s == nil {
+		return
+	}
+	s.ctl.mu.Lock()
+	clear(s.ctl.headCache)
+	s.ctl.mu.Unlock()
+}
+
 // headPrimary queries the OCI registry for the latest manifest digest of
 // ociURL:tag using a lightweight HEAD request (cached briefly unless fresh).
 // When the digest differs from currentDigest, it also inspects the tiny

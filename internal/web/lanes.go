@@ -23,16 +23,17 @@ import (
 // promotion after a soak, an approval, a gate, a freeze).
 
 type laneAlert struct {
-	FromCluster  string
-	ToCluster    string
-	Version      string
-	Digest       string
-	Label        string
-	RolledBackTo string
-	Reason       string
-	Object       string
-	CompareURL   string
-	CanUnblock   bool
+	FromCluster string
+	ToCluster   string
+	Version     string
+	Digest      string
+	Label       string
+	Heading     string
+	SafeBadge   string
+	Reason      string
+	Object      string
+	CompareURL  string
+	CanUnblock  bool
 }
 
 type lane struct {
@@ -67,9 +68,11 @@ type laneTransition struct {
 	Kind       string
 	Label      string
 	Detail     string
-	SoakPct    int
-	SoakText   string
-	PreviewURL string
+	SoakPct        int
+	SoakText       string
+	SoakElapsedSec int
+	SoakTotalSec   int
+	PreviewURL     string
 	Auto       bool
 	Approval   bool
 	Gate       bool
@@ -189,9 +192,9 @@ func (s *Server) buildLanes(r *http.Request, m *promote.Matrix, f *fleet) []*lan
 					if from == "" && len(l.Stages) > 0 {
 						from = l.Stages[len(l.Stages)-1].Info.Name
 					}
-					rbTo := ""
+					safeBadge := ""
 					if c.RolloutPhase == release.PhaseRolledBack && c.Label != "" {
-						rbTo = c.Label
+						safeBadge = c.Cluster + " rolled back to " + c.Label
 					}
 					canUnblock := s.opts.Actions && s.allowedCtx(authz.WithClusterTier(r.Context(), info.Tier), r, authz.VerbPromote, store.ObjectRef{
 						Kind: row.Kind, Namespace: row.Namespace, Name: row.Name,
@@ -199,17 +202,40 @@ func (s *Server) buildLanes(r *http.Request, m *promote.Matrix, f *fleet) []*lan
 					cmpURL := fmt.Sprintf("/compare?kind=%s&ns=%s&name=%s&a=%s&b=%s",
 						url.QueryEscape(row.KindID), url.QueryEscape(row.Namespace), url.QueryEscape(row.Name),
 						url.QueryEscape(from), url.QueryEscape(c.Cluster))
+					lbl := cmp.Or(c.PromoteLabel, c.PromoteVer)
 					l.Alerts = append(l.Alerts, laneAlert{
-						FromCluster:  from,
-						ToCluster:    c.Cluster,
-						Version:      c.PromoteVer,
-						Digest:       c.PromoteDig,
-						Label:        cmp.Or(c.PromoteLabel, c.PromoteVer),
-						RolledBackTo: rbTo,
-						Reason:       c.Blocked,
-						Object:       row.Key,
-						CompareURL:   cmpURL,
-						CanUnblock:   canUnblock,
+						FromCluster: from,
+						ToCluster:   c.Cluster,
+						Version:     c.PromoteVer,
+						Digest:      c.PromoteDig,
+						Label:       lbl,
+						Heading:     lbl + " blocked from " + c.Cluster,
+						SafeBadge:   safeBadge,
+						Reason:      c.Blocked,
+						Object:      row.Key,
+						CompareURL:  cmpURL,
+						CanUnblock:  canUnblock,
+					})
+				} else if c.GateHeld && c.Behind && ls.Transition.Kind == "blocked" {
+					from := c.PromoteFrom
+					if from == "" && len(l.Stages) > 0 {
+						from = l.Stages[len(l.Stages)-1].Info.Name
+					}
+					safeBadge := ""
+					if cur := cmp.Or(c.Label, shortDigestLabel(c.Digest)); cur != "" {
+						safeBadge = c.Cluster + " protected on " + cur
+					}
+					cmpURL := fmt.Sprintf("/compare?kind=%s&ns=%s&name=%s&a=%s&b=%s",
+						url.QueryEscape(row.KindID), url.QueryEscape(row.Namespace), url.QueryEscape(row.Name),
+						url.QueryEscape(from), url.QueryEscape(c.Cluster))
+					reason := cmp.Or(c.StageNote, fmt.Sprintf("Latest build is not healthy in %s; %s remains held.", from, c.Cluster))
+					l.Alerts = append(l.Alerts, laneAlert{
+						FromCluster: from,
+						ToCluster:   c.Cluster,
+						Heading:     "Held from " + c.Cluster + " — " + from + " build failing",
+						SafeBadge:   safeBadge,
+						Reason:      reason,
+						CompareURL:  cmpURL,
 					})
 				}
 			}
@@ -319,12 +345,26 @@ func (s *Server) transition(r *http.Request, rel *release.Service, row promote.M
 		t.Kind, t.Label = "awaiting", "Awaiting approval"
 		t.Detail = c.Request
 	case c.GateHeld && c.Behind:
+		t.PreviewURL = previewURL(row, c.PromoteFrom, c.Cluster)
+		upstreamFailing := (upstream != nil && upstream.State == flux.StateFailed) ||
+			strings.Contains(c.StageNote, "not healthy") ||
+			strings.Contains(c.StageNote, "unreachable")
+		if upstreamFailing {
+			t.Kind = "blocked"
+			t.Label = "Held — " + cmp.Or(c.PromoteFrom, "upstream") + " failing"
+			if cur := cmp.Or(c.Label, shortDigestLabel(c.Digest)); cur != "" {
+				t.Detail = "protected on " + cur
+			} else {
+				t.Detail = "waiting for healthy build"
+			}
+			t.Ready = false
+			break
+		}
 		t.Kind, t.Label = "held", "New build held at gate"
 		t.Detail = "pending " + shortDigestLabel(c.GatePendingDigest)
 		if c.StageNote != "" {
 			t.Detail = c.StageNote
 		}
-		t.PreviewURL = previewURL(row, c.PromoteFrom, c.Cluster)
 		soakMet := true
 		if rel != nil && t.SoakDur > 0 && c.PromoteFrom != "" {
 			srcName := row.Name
@@ -335,6 +375,8 @@ func (s *Server) transition(r *http.Request, rel *release.Service, row promote.M
 				clamped := min(healthy, t.SoakDur)
 				t.SoakPct = int(clamped * 100 / t.SoakDur)
 				t.SoakText = formatSoakProgress(clamped, t.SoakDur)
+				t.SoakElapsedSec = int(clamped / time.Second)
+				t.SoakTotalSec = int(t.SoakDur / time.Second)
 				soakMet = healthy >= t.SoakDur
 			}
 		}
@@ -354,6 +396,8 @@ func (s *Server) transition(r *http.Request, rel *release.Service, row promote.M
 				clamped := min(healthy, t.SoakDur)
 				t.SoakPct = int(clamped * 100 / t.SoakDur)
 				t.SoakText = formatSoakProgress(clamped, t.SoakDur)
+				t.SoakElapsedSec = int(clamped / time.Second)
+				t.SoakTotalSec = int(t.SoakDur / time.Second)
 				soakMet = healthy >= t.SoakDur
 			}
 		}
@@ -416,7 +460,9 @@ func (l *lane) summarize() {
 		switch t.Kind {
 		case "blocked":
 			l.Tone = "fail"
-			if st.Cell.PromoteLabel != "" {
+			if st.Cell.Blocked == "" && t.Label != "" {
+				l.Status = t.Label
+			} else if st.Cell.PromoteLabel != "" {
 				l.Status = st.Cell.PromoteLabel + " blocked from " + to
 			} else {
 				l.Status = "Blocked from " + to
