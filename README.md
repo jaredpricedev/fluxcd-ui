@@ -7,7 +7,7 @@ A fast, air-gap-friendly, multi-cluster **Flux CD Control Plane** written in Go 
 - **Multi-Cluster Fleet Hub:** Manage `dev`, `staging`, and `prod` clusters from one UI via YAML config (`--clusters-config`), multi-context kubeconfig (`--kubeconfig-contexts`), or Kubernetes Secret auto-discovery (`--cluster-secret-namespace`).
 - **Native Keycloak OIDC & Group Gating:** Built-in OpenID Connect (PKCE, JWKS verification, AES-GCM encrypted session cookies, automatic refresh-token rotation, Keycloak `end_session_endpoint` sign-out). Gate the entire UI to authorized Kubernetes engineers (`--oidc-allowed-groups=k8s-engineers,k8s-admins`) and map Keycloak groups directly to **Admin / Operator / Viewer** role tiers with production promotion guards (`--authorization=groups`).
 - **OCI + SemVer Promotion Matrix (`/promotions`):** Side-by-side multi-cluster version matrix for `OCIRepository` and `HelmRelease` workloads with automatic SemVer bump classification (`patch`, `minor`, `major`, `digest`), pre-flight YAML previews, **OCI Registry v2 manifest re-tagging**, **GitOps Pull Requests** (GitHub, GitLab, Gitea), direct cluster patch, and **Cluster Freeze Windows** with auto-expiry timers.
-- **Release pipelines (`pipelines:`):** Chain clusters into stages in the order versions move (`dev1 → dev2 → staging → prod`, whatever your clusters are called). A stage can **auto-promote** a version that passed the previous stage, require a **soak** time there first, and require **approvals** (four-eyes, approver groups, expiry). Every promotion is **verified**; in a pipeline a version that fails is **rolled back automatically** and blocked from further automatic promotion.
+- **Release pipelines (`pipelines:`):** Chain clusters into stages in the order versions move (`dev1 → dev2 → staging → prod`, whatever your clusters are called). A stage can **auto-promote** a version that passed the previous stage, require a **soak** time there first, and require **approvals** (four-eyes, approver groups, expiry). Supports `oci-retag`, `git-pr`, `cluster-patch`, and **`freeze-gate`** (holds primary's `OCIRepository` suspended while keeping Kustomizations/HelmReleases active for drift correction, ideal for per-cluster builds on overwritten tags). Every promotion is **verified**; in a pipeline a version that fails is **rolled back automatically** (where applicable) and blocked from further automatic promotion.
 - **Scheduled freezes (`freezeWindows:`):** Recurring (`Fri 16:00 → Mon 08:00`, nightly) or one-off (holiday) freezes in a time zone, per cluster or tier, optionally only some namespaces, with a `freeze-exempt` annotation for objects that must keep moving.
 - **Environment comparison (`/compare`):** Why does it work in staging and not prod? Versions, digests, spec diff, Helm values diff (audited, permission-gated) and running container images side by side.
 - **Durable audit trail & SIEM forwarding:** The audit trail, approvals, rollouts and deployment history are kept in ConfigMaps in the release namespace (shared by replicas, kept across restarts), and audit entries can be shipped to stdout (`audit.logEntries`) or a webhook (`audit.webhook`).
@@ -143,7 +143,7 @@ pipelines:
         soak: 1h
       - cluster: prod
         soak: 24h                   # "healthy in staging for 24h"
-        mode: git-pr                # cluster-patch (default), git-pr, oci-retag
+        mode: git-pr                # cluster-patch (default), git-pr, oci-retag, freeze-gate
         approval: {required: true, minApprovals: 2, groups: ["k8s-admins"]}
         verify: {timeout: 15m, healthyFor: 5m, failureGrace: 2m, rollback: true}
 ```
@@ -155,15 +155,15 @@ pipelines:
 
 Rollouts, blocked versions and requests are shown on `/promotions`, and every step is in the audit trail and the notifications.
 
-#### Objects that a Kustomization applies
+#### Objects that a Kustomization or Flux Operator applies
 
-A direct patch (`cluster-patch`, the default mode) changes the object in the cluster. When a Flux Kustomization applies that object — from Git or from an OCI artifact; kustomize-controller labels what it applies with `kustomize.toolkit.fluxcd.io/name` — the Kustomization puts its own version back at its next reconciliation, and would keep a digest the promotion pinned after its source moves on. So fluxcd-ui does not patch such objects (for a HelmRelease using `chartRef`, the OCIRepository it takes its chart from):
+A direct patch (`cluster-patch`, the default mode) changes the object in the cluster. When a Flux Kustomization (labelled `kustomize.toolkit.fluxcd.io/name`) or **Flux Operator** `ResourceSet` / `FluxInstance` (labelled `fluxcd.controlplane.io/name` or `resourceset.fluxcd.controlplane.io/name`) applies that object, the controller puts its own version back at its next reconciliation, and would keep a digest the promotion pinned after its source moves on. So fluxcd-ui does not patch such objects (for a HelmRelease using `chartRef`, the OCIRepository it takes its chart from):
 
 - the promotion preview explains why and does not offer the direct patch, and the server refuses one posted anyway, as well as a request for one;
 - a pipeline stage whose target is applied this way does not promote it: the stage note says why, and a `promotion-failed` notification is sent once per version;
 - a rollback of such an object fails with the same reason rather than being undone silently.
 
-Promote these objects with the `oci-retag` mode (each cluster's OCIRepository follows its own tag, `ociTag`, which fluxcd-ui moves to the promoted digest) or `git-pr`, or change the version where the Kustomization takes it from. An object annotated `kustomize.toolkit.fluxcd.io/reconcile: disabled`, or `kustomize.toolkit.fluxcd.io/ssa: Ignore` or `IfNotPresent`, is left alone by kustomize-controller and is patched directly as usual; so are objects whose Kustomization no longer exists.
+Promote these objects with `oci-retag` (each cluster's OCIRepository follows its own tag, `ociTag`, which fluxcd-ui moves to the promoted digest), `freeze-gate` (when each cluster builds its own artifact on an overwritten tag), or `git-pr`, or change the version where the Kustomization takes it from. An object annotated `kustomize.toolkit.fluxcd.io/reconcile: disabled`, `fluxcd.controlplane.io/reconcile: disabled`, or `kustomize.toolkit.fluxcd.io/ssa: Ignore` / `IfNotPresent`, is left alone by the controller and is patched directly as usual; so are objects whose Kustomization no longer exists.
 
 #### Tags that are pushed again
 
@@ -177,13 +177,54 @@ A tag is not a version: `1.5.0` can be pushed again with other content. fluxcd-u
 
 With `oci-retag`, each cluster's OCIRepository follows its own tag (`ociTag`: `dev1`, `staging`, …) and a promotion moves that tag in the registry to the digest the previous stage runs; the cluster's objects do not change. The tag then says where, not what, so fluxcd-ui shows what it holds: the artifact's `org.opencontainers.image.version` annotation (set by `helm push`), else its `org.opencontainers.image.revision` (set by `flux push artifact --revision`, e.g. `1.4.0@sha1:3ea6de0`). Clusters are compared by digest; HelmReleases taking their chart from such a source are judged by the digest helm-controller appends to the chart version (`6.8.0+d0ab3dd8da70`).
 
+#### Freeze-gate mode (per-cluster builds on overwritten tags)
+
+When CI builds a separate OCI artifact per cluster (baking environment-specific values into each build) and overwrites the same tag (such as `1.0.0`), `oci-retag` cannot copy the backup cluster's digest onto the primary cluster. `mode: freeze-gate` gates promotion from a backup cluster to a primary cluster with **zero changes to your builder**:
+
+```yaml
+pipelines:
+  - name: per-cluster-builds
+    match:
+      kinds: ["OCIRepository"]
+      namespaces: ["flux-system"]
+    stages:
+      - cluster: dev2                 # backup cluster (receives builds first)
+      - cluster: dev1                 # primary cluster (held at OCIRepository)
+        autoPromote: true
+        soak: 30m
+        mode: freeze-gate
+        freezeGate:
+          sourceSuffix: "-dev2"       # optional: map cluster-suffixed names
+          targetSuffix: "-dev1"
+          buildSkew: 15m              # max CI skew when commit metadata is absent
+          fetchTimeout: 2m            # max time unsuspended while fetching 1 build
+        approval: {required: true, minApprovals: 1, groups: ["k8s-admins"]}
+```
+
+How it works:
+
+- **Hold at `OCIRepository`, keep delivery active:** fluxcd-ui enrolls each matching `OCIRepository` in the target cluster with `spec.suspend: true` and a separate `fluxcd-ui.jaredpricedev.io/gate-hold` annotation (independent of cluster freeze windows). Kustomizations and HelmReleases stay **unsuspended**, so drift correction, `valuesFrom`/`substituteFrom` rotations, and Helm remediation continue running 24/7 against the last proven artifact.
+- **Hybrid pending-build detection:**
+  - When OCI registry credentials are configured (`promotion.oci.existingSecret` / `--oci-username`), fluxcd-ui issues lightweight `HEAD` requests to detect primary's pending digest without downloading tarballs, inspects the manifest JSON for `org.opencontainers.image.revision` (enforcing exact commit equality between backup and primary when present), and enforces `buildSkew` + mid-soak stability checks when commit metadata is absent.
+  - Without registry credentials, it falls back automatically to backup-driven detection (persisting the last released backup digest in durable state).
+- **Crash-safe seconds-long release window:** When backup passes soak (and any required approvals are granted), fluxcd-ui transitions `gate-hold` from `held` → `releasing` (`spec.suspend: false`), requests an immediate reconcile, and **re-suspends the `OCIRepository` as soon as `source-controller` pulls the new digest** (or when `fetchTimeout` expires). Even if fluxcd-ui restarts mid-release, the next leader finishes re-holding. Downstream Kustomizations/HelmReleases are then verified healthy while the `OCIRepository` is already re-held.
+- **Digest-pinned approvals & break-glass:** High-stakes approval requests pin primary's expected registry digest; if CI overwrites the tag before an approver approves, the request is superseded instead of releasing an untested build. If the backup cluster is offline during an emergency, admins with `override-gates` can still trigger an audited manual release from `/promotions`.
+- **Operational notes:**
+  - Because `source-controller` stores cached artifacts on an `emptyDir` by default, back `source-controller`'s `/data` volume with a small PVC (e.g. via a Flux Operator `FluxInstance` kustomize patch) so cached tarballs survive pod restarts while `OCIRepository` sources are held.
+  - fluxcd-ui checks `managedFields` and displays a warning if `kustomize-controller` or `flux-operator` owns `spec.suspend` (which happens if your manifests explicitly emit `spec.suspend: false`).
+
 ### Comparing environments
 
 `/compare?kind=helmreleases&ns=apps&name=payments-api&a=staging&b=prod` (or **Compare environments** under a promotions row, or in the object drawer) shows the object in every cluster, then two clusters side by side: status fields, a diff of the specs (status and server-managed metadata removed), the Helm values diff (loaded on request, only for users allowed `inspect` with `helmRelease.content.enabled`, and audited), and the container images and digests of the workloads it manages.
 
-### Audit trail and durable state
+### Audit trail, durable state and multi-replica HA
 
-With `POD_NAMESPACE` set (the chart does), the audit trail, promotion requests, rollouts and the deployment history are kept in ConfigMaps labelled `fluxcd-ui.jaredpricedev.io/state=true` in the release namespace, so they survive restarts and are shared by replicas. `audit.maxEntries` bounds the trail. `audit.logEntries: true` writes each entry as a JSON log line for a log shipper, and `audit.webhook.url` (with a bearer token from `audit.webhook.existingSecret`) POSTs each entry to a SIEM.
+With `POD_NAMESPACE` set (the chart does), the audit trail, promotion requests, rollouts, freeze-gate baselines, stage status snapshots and deployment history are kept in ConfigMaps labelled `fluxcd-ui.jaredpricedev.io/state=true` in the release namespace, so they survive restarts and are shared by all replicas. `audit.maxEntries` bounds the trail. `audit.logEntries: true` writes each entry as a JSON log line for a log shipper, and `audit.webhook.url` (with a bearer token from `audit.webhook.existingSecret`) POSTs each entry to a SIEM.
+
+When running with `replicaCount > 1`:
+- **Leader-elected singleton loops:** The release controller, scheduled freeze windows, freeze expiry loop, and failure notification watcher all run exclusively on the replica holding the `fluxcd-ui-release-controller` Kubernetes Lease.
+- **Atomic promotion execution:** Approved promotion requests are claimed via optimistic compare-and-swap before execution, preventing double-execution when an HTTP approval races with the leader's reconcile loop.
+- **Live freeze sync:** Cluster freeze state is read live from each replica's informer cache annotations rather than a one-shot startup snapshot, so freezes and unfreezes on any replica are visible across all replicas immediately.
 
 ### Promoting HelmReleases that use `chartRef`
 

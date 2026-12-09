@@ -84,27 +84,45 @@ What to check:
 
 ## 2. Decide how each cluster takes a new version
 
-fluxcd-ui can promote in three ways (`mode` of a pipeline stage, or chosen
+fluxcd-ui can promote in four ways (`mode` of a pipeline stage, or chosen
 in the preview):
 
 | How the target cluster's OCIRepository gets its version | Mode | Notes |
 | --- | --- | --- |
 | A Kustomization applies it, and its `spec.ref.tag` is the cluster's own tag (`dev2`, `staging`) | `oci-retag` | fluxcd-ui moves that tag in the registry to the digest the previous cluster runs, then reconciles the OCIRepository. Nothing in the cluster or in Git changes. **Tested end to end.** |
+| Each cluster gets its own per-cluster build on an overwritten tag (e.g. `1.0.0`), and you cannot change the builder | `freeze-gate` | fluxcd-ui holds the target `OCIRepository` suspended (`gate-hold` annotation) while keeping Kustomizations/HelmReleases active, detects pending builds via OCI `HEAD` (or backup-driven fallback), resumes for one fetch once backup soaks/approves, and immediately re-holds. |
 | A Kustomization applies it, and the version is written in Git | `git-pr` | Opens a PR changing the tag (and pinning the digest). Not tested in the lab. |
 | Created by hand / not applied by a Kustomization | `cluster-patch` (default) | Patches `spec.ref` in the cluster, pinning the tested digest. |
 
-**The guard.** A direct patch of an object a Kustomization applies would
-be put back by kustomize-controller at its next reconciliation, and a
-digest the patch pinned would stay behind after the source moves on (we
-reproduced this: `spec.ref` ended up with the Kustomization's tag and
-fluxcd-ui's old digest). So objects labelled
-`kustomize.toolkit.fluxcd.io/name` are never patched directly: the preview
-explains why, the server refuses a forged request (HTTP 409, audited as denied), and a pipeline stage
-in `cluster-patch` mode reports it once (`promotion-failed`) instead of
-promoting. Escape hatches: annotate the object
-`kustomize.toolkit.fluxcd.io/reconcile: disabled` (or
-`kustomize.toolkit.fluxcd.io/ssa: IfNotPresent`), or delete the
+**The guard.** A direct patch of an object applied by a Flux Kustomization
+or Flux Operator (`ResourceSet` / `FluxInstance`) would be put back by the
+controller at its next reconciliation, and a digest the patch pinned would
+stay behind after the source moves on (we reproduced this: `spec.ref` ended
+up with the Kustomization's tag and fluxcd-ui's old digest). So objects
+labelled `kustomize.toolkit.fluxcd.io/name`, `fluxcd.controlplane.io/name`,
+or `resourceset.fluxcd.controlplane.io/name` are never patched directly: the
+preview explains why, the server refuses a forged request (HTTP 409, audited
+as denied), and a pipeline stage in `cluster-patch` mode reports it once
+(`promotion-failed`) instead of promoting. Escape hatches: annotate the
+object `kustomize.toolkit.fluxcd.io/reconcile: disabled`,
+`fluxcd.controlplane.io/reconcile: disabled`, or
+`kustomize.toolkit.fluxcd.io/ssa: IfNotPresent`, or delete the owning
 Kustomization.
+
+**Before enabling `freeze-gate`:**
+1. Verify that your parent Kustomization or Flux Operator does not own
+   `spec.suspend` (i.e. manifests omit `spec.suspend: false`):
+   `kubectl get ocirepositories -A -o yaml --show-managed-fields`
+2. Check whether your artifacts already carry `org.opencontainers.image.revision`
+   (which enables exact commit matching between backup and primary):
+   `kubectl get ocirepositories -A -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.status.artifact.metadata}{"\n"}{end}'`
+3. Back `source-controller`'s `/data` volume with a small PVC (for example
+   via a Flux Operator `FluxInstance` kustomize patch) so cached tarballs
+   survive `source-controller` pod restarts while `OCIRepository` objects are
+   held suspended.
+4. Provide read-only registry credentials (`promotion.oci.existingSecret`)
+   for OCI `HEAD` pending-digest detection and digest-pinned approvals;
+   without credentials, `freeze-gate` falls back to backup-driven releases.
 
 **HelmReleases using `chartRef`.** Promote the chart's OCIRepository row
 (with `oci-retag`); the HelmReleases consuming it follow. fluxcd-ui judges
@@ -284,7 +302,9 @@ alice (admin) approved bob's request and it was executed at once.
 | No "Re-tag OCI" button | No registry credentials (`promotion.oci.existingSecret` / `--oci-username`), or the row is a HelmRelease: promote its chart OCIRepository. |
 | Stage note "cannot promote by a direct patch" | The stage has no `mode: oci-retag` and its target is applied by a Kustomization. |
 | Stage note "… is not healthy in dev1: rolling out to …" for a long time | A consumer has not applied the digest: check that Kustomization/HelmRelease. |
-| Log: "no state namespace: the release controller runs in this process without leader election" | Running out of cluster without `--state-namespace`: fine alone, but don't run two such instances with actions against the same clusters. |
+| Warning: "… owns spec.suspend in managedFields" on a `freeze-gate` row | Your manifests explicitly set `spec.suspend: false`, so Server-Side Apply will un-suspend the held `OCIRepository` on its next reconcile. Omit `spec.suspend` in the generated manifest (or hold the parent). |
+| Approved `freeze-gate` request is marked `superseded` | Primary's overwritten tag changed in the registry between request creation and approval; wait for backup to soak the newer build and approve the new request. |
+| Log: "no state namespace: singleton controllers run in this process without leader election" | Running out of cluster without `--state-namespace`: fine alone, but don't run two such instances with actions against the same clusters. |
 
 ## Open points
 
