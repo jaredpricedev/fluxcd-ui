@@ -238,7 +238,7 @@ func DiscoverFromSecrets(ctx context.Context, hubCfg *rest.Config, namespace, la
 			Name:          name,
 			DisplayName:   cmp.Or(sec.Annotations["fluxcd-ui/display-name"], name),
 			Tier:          tier,
-			Order:         100 + i,
+			Order:         discoveredOrder(sec.Annotations["fluxcd-ui/order"], i),
 			FluxNamespace: cmp.Or(sec.Annotations["fluxcd-ui/flux-namespace"], defaultFluxNS),
 			OCITag:        cmp.Or(sec.Annotations["fluxcd-ui/oci-tag"], tier),
 			GitRepo:       sec.Annotations["fluxcd-ui/git-repo"],
@@ -632,6 +632,15 @@ func (m *Manager) freezeLoop(ctx context.Context) {
 			}
 		}
 	}
+}
+
+// discoveredOrder is a discovered cluster's column: the fluxcd-ui/order
+// annotation, or else after the configured clusters in discovery order.
+func discoveredOrder(annotation string, i int) int {
+	if n, err := strconv.Atoi(strings.TrimSpace(annotation)); err == nil && n > 0 {
+		return n
+	}
+	return 100 + i
 }
 
 func normalizeConfig(cfg *ClusterConfig) {
