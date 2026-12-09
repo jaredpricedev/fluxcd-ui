@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jaredpricedev/fluxcd-ui/internal/authz"
 	"github.com/jaredpricedev/fluxcd-ui/internal/cluster"
 	"github.com/jaredpricedev/fluxcd-ui/internal/flux"
 	"github.com/jaredpricedev/fluxcd-ui/internal/promote"
@@ -21,6 +22,19 @@ import (
 // between stages what moves the next version along (an automatic
 // promotion after a soak, an approval, a gate, a freeze).
 
+type laneAlert struct {
+	FromCluster  string
+	ToCluster    string
+	Version      string
+	Digest       string
+	Label        string
+	RolledBackTo string
+	Reason       string
+	Object       string
+	CompareURL   string
+	CanUnblock   bool
+}
+
 type lane struct {
 	ID       string // for anchors
 	Row      promote.MatrixRow
@@ -28,6 +42,7 @@ type lane struct {
 	App      string // the app it belongs to
 	Pipeline string
 	Stages   []laneStage
+	Alerts   []laneAlert
 	InFlight bool
 	Status   string // what is happening, in a few words
 	Tone     string // ok, active, wait, fail
@@ -169,6 +184,34 @@ func (s *Server) buildLanes(r *http.Request, m *promote.Matrix, f *fleet) []*lan
 			}
 			if i > 0 {
 				ls.Transition = s.transition(r, rel, row, c, ls.Stage, l.Stages)
+				if c.Blocked != "" {
+					from := c.PromoteFrom
+					if from == "" && len(l.Stages) > 0 {
+						from = l.Stages[len(l.Stages)-1].Info.Name
+					}
+					rbTo := ""
+					if c.RolloutPhase == release.PhaseRolledBack && c.Label != "" {
+						rbTo = c.Label
+					}
+					canUnblock := s.opts.Actions && s.allowedCtx(authz.WithClusterTier(r.Context(), info.Tier), r, authz.VerbPromote, store.ObjectRef{
+						Kind: row.Kind, Namespace: row.Namespace, Name: row.Name,
+					})
+					cmpURL := fmt.Sprintf("/compare?kind=%s&ns=%s&name=%s&a=%s&b=%s",
+						url.QueryEscape(row.KindID), url.QueryEscape(row.Namespace), url.QueryEscape(row.Name),
+						url.QueryEscape(from), url.QueryEscape(c.Cluster))
+					l.Alerts = append(l.Alerts, laneAlert{
+						FromCluster:  from,
+						ToCluster:    c.Cluster,
+						Version:      c.PromoteVer,
+						Digest:       c.PromoteDig,
+						Label:        cmp.Or(c.PromoteLabel, c.PromoteVer),
+						RolledBackTo: rbTo,
+						Reason:       c.Blocked,
+						Object:       row.Key,
+						CompareURL:   cmpURL,
+						CanUnblock:   canUnblock,
+					})
+				}
 			}
 			l.Stages = append(l.Stages, ls)
 		}
@@ -265,7 +308,13 @@ func (s *Server) transition(r *http.Request, rel *release.Service, row promote.M
 	case !c.Present:
 		t.Kind, t.Label = "absent", "Not deployed"
 	case c.Blocked != "":
-		t.Kind, t.Label, t.Detail = "blocked", "Blocked", c.Blocked
+		t.Kind = "blocked"
+		t.Label = cmp.Or(c.PromoteLabel, "Version") + " blocked"
+		if c.RolloutPhase == release.PhaseRolledBack && c.Label != "" {
+			t.Detail = "rolled back to " + c.Label
+		} else {
+			t.Detail = "failed verification in " + c.Cluster
+		}
 	case c.Request != "":
 		t.Kind, t.Label = "awaiting", "Awaiting approval"
 		t.Detail = c.Request
@@ -366,7 +415,12 @@ func (l *lane) summarize() {
 		to := st.Info.Name
 		switch t.Kind {
 		case "blocked":
-			l.Tone, l.Status = "fail", "Blocked from "+to
+			l.Tone = "fail"
+			if st.Cell.PromoteLabel != "" {
+				l.Status = st.Cell.PromoteLabel + " blocked from " + to
+			} else {
+				l.Status = "Blocked from " + to
+			}
 		case "verifying":
 			l.Tone, l.Status = "active", "Verifying in "+to
 		case "awaiting":

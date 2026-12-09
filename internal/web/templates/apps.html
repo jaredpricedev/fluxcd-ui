@@ -228,7 +228,8 @@
                 <p class="truncate text-[13px] font-medium"><span class="font-mono">{{or .PreviousLabel .PreviousVersion "∅"}} → {{or .Label .Version}}</span> <span class="text-slate-500">in {{.Cluster}}</span></p>
                 <time datetime="{{timestamp .Time}}" class="shrink-0 text-[11px] text-slate-400">{{ago .Time}}</time>
               </div>
-              <p class="truncate text-[11px] text-slate-500">{{.Trigger}} · {{.Mode}}{{with .By}} · {{.}}{{end}} · {{.Result}}{{with .Message}} — {{.}}{{end}}</p>
+              <p class="text-[11px] text-slate-500">{{.Trigger}} · {{.Mode}}{{with .By}} · {{.}}{{end}} · <span class="{{if eq .Result "succeeded"}}text-emerald-600 dark:text-emerald-400{{else if ne .Result "pending"}}font-medium text-red-600 dark:text-red-400{{end}}">{{.Result}}</span></p>
+              {{- with .Message}}<p class="mt-0.5 break-words text-[11px] text-slate-600 dark:text-slate-400">{{.}}</p>{{end}}
             </div>
           </li>
           {{- end}}

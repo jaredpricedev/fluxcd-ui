@@ -47,7 +47,12 @@ func (s *Service) AnnotateMatrix(ctx context.Context, m *promote.Matrix) {
 			}
 			for _, r := range rollouts {
 				if r.Object() == row.Key && r.Cluster == c.Cluster {
-					c.RolloutPhase, c.RolloutNote = r.Phase, r.Version+": "+r.Message
+					if r.RollbackOf != "" && r.Phase == PhaseSucceeded {
+						c.RolloutPhase = PhaseRolledBack
+						c.RolloutNote = "rolled back to " + r.Shown() + ": " + r.Message
+					} else {
+						c.RolloutPhase, c.RolloutNote = r.Phase, r.Shown()+": "+r.Message
+					}
 					break
 				}
 			}
