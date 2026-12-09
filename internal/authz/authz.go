@@ -30,6 +30,9 @@ const (
 	VerbFreeze = "freeze"
 	// VerbRestart lets a user rollout-restart managed workloads.
 	VerbRestart = "restart"
+	// VerbOverrideFreeze lets a user promote into a frozen cluster without
+	// lifting the freeze. With group roles only admins hold it.
+	VerbOverrideFreeze = "override-freeze"
 )
 
 // Identity is a user, and their groups, as vouched for by OIDC or an

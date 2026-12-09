@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"html/template"
 	"regexp"
+	"slices"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -156,6 +157,8 @@ func templateFuncs() template.FuncMap {
 				return "bg-indigo-50 text-indigo-700 ring-indigo-600/20 dark:bg-indigo-500/10 dark:text-indigo-400 dark:ring-indigo-500/20"
 			}
 		},
+		// has reports whether list contains v.
+		"has": func(list []string, v string) bool { return slices.Contains(list, v) },
 		"bumpClass": func(bump string) string {
 			switch bump {
 			case "major":

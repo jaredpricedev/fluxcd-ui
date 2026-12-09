@@ -17,6 +17,7 @@ import (
 
 	"github.com/jaredpricedev/fluxcd-ui/internal/cluster"
 	"github.com/jaredpricedev/fluxcd-ui/internal/flux"
+	"github.com/jaredpricedev/fluxcd-ui/internal/store"
 )
 
 // Cell represents one workload's deployed version in a single cluster.
@@ -283,7 +284,23 @@ func BuildPlan(ctx context.Context, mgr *cluster.Manager, kindID, namespace, nam
 		GitPath:      toCl.Config.GitPath,
 	}
 
-	if k.ID == "ocirepositories" && ociURL != "" {
+	chartSrc, viaChartRef := store.ObjectRef{}, false
+	if k.ID == "helmreleases" && toCl.Store != nil {
+		chartSrc, viaChartRef = toCl.Store.HelmReleaseChartRef(ctx, namespace, name)
+	}
+
+	if viaChartRef {
+		plan.ProposedYAML = fmt.Sprintf(`# HelmRelease %s/%s takes its chart from spec.chartRef:
+apiVersion: source.toolkit.fluxcd.io/v1
+kind: OCIRepository
+metadata:
+  name: %s
+  namespace: %s
+spec:
+  ref:
+    tag: %q # promoted from %s (%s -> %s)
+`, namespace, name, chartSrc.Name, chartSrc.Namespace, store.OCIChartTag(fromVer), fromCluster, cmp.Or(toVer, "none"), fromVer)
+	} else if k.ID == "ocirepositories" && ociURL != "" {
 		plan.ProposedYAML = fmt.Sprintf(`apiVersion: source.toolkit.fluxcd.io/v1
 kind: OCIRepository
 metadata:

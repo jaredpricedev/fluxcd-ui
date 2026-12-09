@@ -14,21 +14,34 @@ and open http://localhost:8080
 
 {{- if .Values.actions.enabled }}
 
-Actions (suspend, resume, reconcile) are ENABLED.
+Actions (suspend, resume, reconcile, promote, freeze, rollout restart) are ENABLED.
 {{- if eq .Values.authorization.mode "rbac" }}
 Only users granted the "reconcile"/"suspend" verbs by Kubernetes RBAC may act.
 {{- if .Values.authorization.bindings }}
 {{ len .Values.authorization.bindings }} binding(s) from authorization.bindings grant them.
 {{- else }}
 Grant them with authorization.bindings, or bind {{ include "fluxcd-ui.fullname" . }}-operator,
--reconciler or -inspector yourself, to groups prefixed with "{{ .Values.authorization.subjectPrefix }}".
+-reconciler, -inspector, -release-manager or -freeze-override yourself, to groups prefixed
+with "{{ .Values.authorization.subjectPrefix }}".
 {{- end }}
 {{- end }}
-{{- if not .Values.auth.userHeader }}
-WARNING: auth.userHeader is not set, so anyone who can reach the UI can
-suspend, resume and reconcile Flux objects.
+{{- if eq .Values.authorization.mode "groups" }}
+Group roles decide who may act: admins {{ .Values.authorization.adminGroups | join ", " | default "(none set)" }},
+operators {{ .Values.authorization.operatorGroups | join ", " | default "(none set)" }}.
+{{- end }}
+{{- if and (not .Values.oidc.enabled) (not .Values.auth.userHeader) }}
+WARNING: neither oidc.enabled nor auth.userHeader is set, so anyone who can
+reach the UI can act on Flux objects.
 {{- end }}
 {{- end }}
+{{- if .Values.oidc.enabled }}
 
-Note: the UI has no built-in authentication. Expose it only behind an
-authenticating proxy (authentik outpost, oauth2-proxy, ...).
+Users sign in with OpenID Connect at {{ .Values.oidc.issuerURL }}.
+{{- with .Values.oidc.allowedGroups }}
+Only members of {{ join ", " . }} may open the UI.
+{{- end }}
+{{- else if not .Values.auth.userHeader }}
+
+Note: authentication is off. Enable oidc (e.g. Keycloak), or expose the UI
+only behind an authenticating proxy (authentik outpost, oauth2-proxy, ...).
+{{- end }}

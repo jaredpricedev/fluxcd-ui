@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	sourcev1 "github.com/fluxcd/source-controller/api/v1"
 	"net/http"
 	"strconv"
 	"strings"
@@ -46,15 +47,15 @@ type rescueActionsBackend interface {
 
 // navPage holds shared chrome data for every full-page view.
 type navPage struct {
-	ActiveNav   string // "overview", "topology", "promotions", "automation", "audit"
-	Version     string
-	User        string
-	UserRole    string
-	SignOutURL  string
-	Theme       string
-	Cluster     string
-	ClusterInfo cluster.Info
-	Clusters    []cluster.Info
+	ActiveNav    string // "overview", "topology", "promotions", "automation", "audit"
+	Version      string
+	User         string
+	UserRole     string
+	SignOutURL   string
+	Theme        string
+	Cluster      string
+	ClusterInfo  cluster.Info
+	Clusters     []cluster.Info
 	MultiCluster bool
 }
 
@@ -214,9 +215,13 @@ func (s *Server) handlePromotions(w http.ResponseWriter, r *http.Request) {
 }
 
 type promotePreviewData struct {
-	Plan       *promote.Plan
-	CanPromote bool
-	Err        error
+	Plan              *promote.Plan
+	CanPromote        bool
+	CanOverrideFreeze bool
+	// GitOpsOwner is the Kustomization ("namespace/name") that applies the
+	// target object from Git: it reverts a direct patch.
+	GitOpsOwner string
+	Err         error
 }
 
 func (s *Server) handlePromotePreview(w http.ResponseWriter, r *http.Request) {
@@ -235,6 +240,12 @@ func (s *Server) handlePromotePreview(w http.ResponseWriter, r *http.Request) {
 		ctx := authz.WithClusterTier(r.Context(), plan.ToTier)
 		ref := store.ObjectRef{Kind: plan.Kind, Namespace: plan.Namespace, Name: plan.Name}
 		data.CanPromote = s.opts.Actions && s.allowedCtx(ctx, r, authz.VerbPromote, ref)
+		data.CanOverrideFreeze = data.CanPromote && plan.ToFrozen && s.allowedCtx(ctx, r, authz.VerbOverrideFreeze, ref)
+		if toCl, ok := s.opts.Clusters.Get(plan.ToCluster); ok && toCl.Store != nil {
+			if k, ok := flux.KindByID(plan.KindID); ok {
+				data.GitOpsOwner, _ = toCl.Store.GitOpsOwner(r.Context(), k, plan.Namespace, plan.Name)
+			}
+		}
 	}
 	s.render(w, http.StatusOK, "promote-modal", data)
 }
@@ -280,9 +291,18 @@ func (s *Server) handlePromoteExecute(w http.ResponseWriter, r *http.Request) {
 		s.render(w, http.StatusForbidden, "toast", toast{Error: true, Message: err.Error()})
 		return
 	}
-	if plan.ToFrozen && !forceFrozen {
-		s.render(w, http.StatusConflict, "toast", toast{Error: true, Message: fmt.Sprintf("Cluster %s is frozen! Unfreeze it before promoting.", toCluster)})
-		return
+	if plan.ToFrozen {
+		if !forceFrozen {
+			s.render(w, http.StatusConflict, "toast", toast{Error: true, Message: fmt.Sprintf("Cluster %s is frozen! Unfreeze it before promoting.", toCluster)})
+			return
+		}
+		// Bypassing a freeze is a separate, stronger permission than
+		// promoting: with group roles, only admins hold it.
+		if err := s.authorize(authCtx, id, authz.VerbOverrideFreeze, ref); err != nil {
+			s.recordAudit(r, toCluster, "promote", ref.String(), "freeze override refused", audit.StatusDenied, err)
+			s.render(w, http.StatusForbidden, "toast", toast{Error: true, Message: "Only admins may promote into a frozen cluster: " + err.Error()})
+			return
+		}
 	}
 
 	var detail string
@@ -319,8 +339,13 @@ func (s *Server) handlePromoteExecute(w http.ResponseWriter, r *http.Request) {
 			err = toCl.Store.PatchOCIRef(r.Context(), ns, name, plan.FromVersion, "", "")
 			detail = fmt.Sprintf("Patched %s in %s to tag %s (from %s)", ref.String(), toCluster, plan.FromVersion, fromCluster)
 		} else if plan.KindID == "helmreleases" {
-			err = toCl.Store.PatchHelmReleaseChartVersion(r.Context(), ns, name, plan.FromVersion)
-			detail = fmt.Sprintf("Patched %s in %s to chart version %s (from %s)", ref.String(), toCluster, plan.FromVersion, fromCluster)
+			var patched store.ObjectRef
+			patched, err = toCl.Store.PromoteHelmReleaseChart(r.Context(), ns, name, plan.FromVersion)
+			if patched.Kind == sourcev1.OCIRepositoryKind {
+				detail = fmt.Sprintf("Patched chart source %s of %s in %s to tag %s (from %s)", patched, ref.String(), toCluster, store.OCIChartTag(plan.FromVersion), fromCluster)
+			} else {
+				detail = fmt.Sprintf("Patched %s in %s to chart version %s (from %s)", ref.String(), toCluster, plan.FromVersion, fromCluster)
+			}
 		} else {
 			err = fmt.Errorf("direct patch unsupported for %s", plan.Kind)
 		}
@@ -332,6 +357,22 @@ func (s *Server) handlePromoteExecute(w http.ResponseWriter, r *http.Request) {
 		s.recordAudit(r, toCluster, "promote", ref.String(), mode, audit.StatusError, err)
 		s.render(w, http.StatusInternalServerError, "toast", toast{Error: true, Message: "Promotion failed: " + err.Error()})
 		return
+	}
+	if plan.ToFrozen {
+		// A suspended release would not roll the promotion out, so the
+		// override takes this release, and only it, out of the freeze.
+		if mode == "cluster-patch" && plan.KindID == "helmreleases" {
+			if toCl, ok := s.opts.Clusters.Get(toCluster); ok && toCl.Store != nil {
+				if k, ok := flux.KindByID("helmreleases"); ok {
+					if err := toCl.Store.SetSuspended(r.Context(), k, ns, name, false); err == nil {
+						detail += "; resumed it, leaving the rest of the cluster frozen"
+					}
+				}
+			}
+		} else {
+			detail += "; objects suspended by the freeze roll it out when resumed"
+		}
+		detail = "FREEZE OVERRIDE: " + detail
 	}
 	s.recordAudit(r, toCluster, "promote", ref.String(), detail, audit.StatusOK, nil)
 	w.Header().Set("HX-Refresh", "true")
@@ -361,9 +402,18 @@ func (s *Server) handleClusterFreeze(w http.ResponseWriter, r *http.Request) {
 	reason := r.FormValue("reason")
 	dur, _ := time.ParseDuration(r.FormValue("duration"))
 	fs, err := s.opts.Clusters.Freeze(r.Context(), name, reason, id.User, dur)
+	if errors.Is(err, cluster.ErrAlreadyFrozen) {
+		s.render(w, http.StatusConflict, "toast", toast{Error: true, Message: fmt.Sprintf("Cluster %s is already frozen.", name)})
+		return
+	}
 	if err != nil {
 		s.recordAudit(r, name, "freeze", "cluster/"+name, reason, audit.StatusError, err)
-		s.render(w, http.StatusInternalServerError, "toast", toast{Error: true, Message: "Freeze failed: " + err.Error()})
+		msg := "Freeze failed: " + err.Error()
+		if len(fs.Targets) > 0 {
+			msg += fmt.Sprintf(" (%d resources were suspended and stay frozen until you unfreeze.)", len(fs.Targets))
+			w.Header().Set("HX-Refresh", "true")
+		}
+		s.render(w, http.StatusInternalServerError, "toast", toast{Error: true, Message: msg})
 		return
 	}
 	detail := fmt.Sprintf("Frozen %s (%d resources suspended): %s", name, len(fs.Targets), fs.Reason)

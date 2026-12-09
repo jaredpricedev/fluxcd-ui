@@ -3,7 +3,12 @@
 package demo
 
 import (
+	"cmp"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"log/slog"
+	"strings"
 	"time"
 
 	helmv2 "github.com/fluxcd/helm-controller/api/v2"
@@ -61,6 +66,19 @@ func BuildManager(broker *store.Broker, auditLog *audit.Log, log *slog.Logger) (
 		installed = append(installed, k.ID)
 	}
 
+	// The fleet shares one registry: a tag has the same digest everywhere,
+	// so a promoted tag must store the digest the other clusters show.
+	digests := map[string]string{}
+	for _, sp := range specs {
+		for _, o := range sp.objects {
+			if oci, ok := o.(*sourcev1.OCIRepository); ok && oci.Status.Artifact != nil {
+				if ver, dig, ok := strings.Cut(oci.Status.Artifact.Revision, "@"); ok {
+					digests[oci.Spec.URL+":"+ver] = dig
+				}
+			}
+		}
+	}
+
 	for _, sp := range specs {
 		scheme, err := flux.NewScheme()
 		if err != nil {
@@ -71,6 +89,10 @@ func BuildManager(broker *store.Broker, auditLog *audit.Log, log *slog.Logger) (
 		}
 		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(sp.objects...).Build()
 		st := store.New(c, broker, installed...)
+		st.OnPatch(func(ctx context.Context, c client.Client, ref store.ObjectRef) {
+			simulateControllers(ctx, c, ref, digests)
+			broker.Notify(store.TopicChanged, "ocirepositories", "helmreleases")
+		})
 		mgr.Add(sp.cfg, st, nil)
 	}
 
@@ -136,8 +158,8 @@ func helmRel(ns, name, chart, ociName, ver, appVer string, conds []metav1.Condit
 	return &helmv2.HelmRelease{
 		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name, Generation: 4},
 		Spec: helmv2.HelmReleaseSpec{
-			Interval: metav1.Duration{Duration: 10 * time.Minute},
-			ChartRef: &helmv2.CrossNamespaceSourceReference{Kind: "OCIRepository", Namespace: "flux-system", Name: ociName},
+			Interval:  metav1.Duration{Duration: 10 * time.Minute},
+			ChartRef:  &helmv2.CrossNamespaceSourceReference{Kind: "OCIRepository", Namespace: "flux-system", Name: ociName},
 			DependsOn: deps,
 		},
 		Status: helmv2.HelmReleaseStatus{
@@ -281,8 +303,8 @@ func stagingFixtures() []client.Object {
 			ObjectMeta:     metav1.ObjectMeta{Namespace: "flux-system", Name: "billing-oci-err"},
 			InvolvedObject: corev1.ObjectReference{Kind: "OCIRepository", Namespace: "flux-system", Name: "billing-oci"},
 			Type:           corev1.EventTypeWarning, Reason: "OCIArtifactFetchFailed",
-			Message:        "GET https://ghcr.io/v2/jaredpricedev/manifests/billing/tags/list: UNAUTHORIZED (401)",
-			Count:          4, LastTimestamp: metav1.NewTime(time.Now().Add(-45 * time.Second)),
+			Message: "GET https://ghcr.io/v2/jaredpricedev/manifests/billing/tags/list: UNAUTHORIZED (401)",
+			Count:   4, LastTimestamp: metav1.NewTime(time.Now().Add(-45 * time.Second)),
 		},
 	}
 	return append(objs, sharedEcosystem("staging")...)
@@ -303,4 +325,58 @@ func prodFixtures() []client.Object {
 		}),
 	}
 	return append(objs, sharedEcosystem("prod")...)
+}
+
+// simulateControllers plays source-controller and helm-controller for the
+// demo fleet: an OCIRepository moved to a new tag stores that tag's artifact,
+// and the HelmReleases charting from it upgrade to it. Without it, demo
+// promotions would never show up in the matrix.
+func simulateControllers(ctx context.Context, c client.Client, ref store.ObjectRef, digests map[string]string) {
+	if ref.Kind != sourcev1.OCIRepositoryKind {
+		return
+	}
+	oci := &sourcev1.OCIRepository{}
+	if c.Get(ctx, client.ObjectKey{Namespace: ref.Namespace, Name: ref.Name}, oci) != nil ||
+		oci.Spec.Reference == nil || oci.Spec.Reference.Tag == "" || oci.Status.Artifact == nil {
+		return
+	}
+	tag := oci.Spec.Reference.Tag
+	digest, known := digests[oci.Spec.URL+":"+tag]
+	if !known {
+		sum := sha256.Sum256([]byte(oci.Spec.URL + ":" + tag))
+		digest = "sha256:" + hex.EncodeToString(sum[:])
+	}
+	now := metav1.Now()
+	oci.Status.Artifact.Revision = tag + "@" + digest
+	oci.Status.Artifact.Digest = digest
+	oci.Status.Artifact.LastUpdateTime = now
+	oci.Status.Conditions = readyCond("stored artifact for digest '"+tag+"@"+digest[:min(15, len(digest))]+"'", 0)
+	if c.Update(ctx, oci) != nil {
+		return
+	}
+
+	chartVersion := strings.ReplaceAll(tag, "_", "+")
+	var hrs helmv2.HelmReleaseList
+	if c.List(ctx, &hrs) != nil {
+		return
+	}
+	for i := range hrs.Items {
+		hr := &hrs.Items[i]
+		r := hr.Spec.ChartRef
+		if r == nil || r.Kind != sourcev1.OCIRepositoryKind || r.Name != oci.Name || cmp.Or(r.Namespace, hr.Namespace) != oci.Namespace || hr.Spec.Suspend {
+			continue
+		}
+		next := int(1)
+		for j := range hr.Status.History {
+			hr.Status.History[j].Status = "superseded"
+			next = max(next, hr.Status.History[j].Version+1)
+		}
+		hr.Status.History = append(helmv2.Snapshots{{
+			Version: next, Name: hr.Name, Namespace: hr.Namespace, ChartName: hr.Name, ChartVersion: chartVersion,
+			AppVersion: chartVersion, Status: "deployed", Action: "upgrade", LastDeployed: now,
+		}}, hr.Status.History...)
+		hr.Status.LastAttemptedRevision = chartVersion
+		hr.Status.Conditions = readyCond("Helm upgrade succeeded for release "+hr.Namespace+"/"+hr.Name+" with chart "+chartVersion, 0)
+		_ = c.Update(ctx, hr)
+	}
 }

@@ -83,6 +83,18 @@ helm upgrade --install fluxcd-ui charts/fluxcd-ui -n fluxcd-ui --create-namespac
 
 > **Keycloak note:** `fluxcd-ui` automatically reads both flat `groups` claims (stripping leading `/` from Keycloak's "Full group path" mapper so `/k8s-engineers` matches `k8s-engineers`) as well as `realm_access.roles` and `resource_access.<clientId>.roles`, and falls back to the OIDC UserInfo endpoint when groups aren't mapped into the ID token.
 
+Clusters from `multiCluster.clusters` and from secret discovery are merged: a discovered secret whose cluster name is already configured is skipped. Without any multi-cluster config the UI still registers its own cluster, so freeze windows and promotions also work in a single-cluster install.
+
+### Freeze windows
+
+Freezing a cluster suspends every Kustomization and HelmRelease that is not already suspended and marks each one with the `fluxcd-ui.jaredpricedev.io/freeze` annotation (reason, user, start, expiry). The freeze lives on those objects rather than in the UI process, so it survives pod restarts and is shared by every replica. Unfreezing resumes only the objects carrying the annotation; anything suspended before the freeze stays suspended. Suspending or resuming an object by hand takes it out of the freeze.
+
+Promotions into a frozen cluster are refused. A user allowed the `override-freeze` verb (admins under `authorization.mode: groups`, or the `<release>-freeze-override` ClusterRole under RBAC mode) can tick **Override freeze**; the override is written to the audit log.
+
+### Promoting HelmReleases that use `chartRef`
+
+When a HelmRelease takes its chart from `spec.chartRef` → `OCIRepository`, a cluster-patch promotion re-points that OCIRepository's tag (SemVer `+` becomes `_`, as in OCI tags) instead of setting `spec.chart.spec.version`. If the target object carries `kustomize.toolkit.fluxcd.io/*` labels, the preview warns that Flux will revert a direct patch, and recommends the GitOps PR mode.
+
 ## Building & Testing
 
 ```sh

@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	"k8s.io/client-go/rest"
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/config"
@@ -209,6 +210,10 @@ func run(cfg appConfig, log *slog.Logger) error {
 			clusterCfgs = cluster.ParseContextsFlag(cfg.contexts, "", cfg.fluxNamespace)
 		}
 
+		// hubCfg is the cluster fluxcd-ui runs in (or the kubeconfig's current
+		// context): the single cluster in single-cluster mode, and where
+		// kubeconfig Secrets of remote clusters are discovered.
+		var hubCfg *rest.Config
 		if len(clusterCfgs) > 0 {
 			for _, cc := range clusterCfgs {
 				if cc.FluxNamespace == "" {
@@ -218,12 +223,11 @@ func run(cfg appConfig, log *slog.Logger) error {
 					log.Warn("failed to connect cluster", "cluster", cc.Name, "err", err)
 				}
 			}
-			cfg.webOpts.Clusters = mgr
 		} else {
-			restCfg, err := config.GetConfig()
-			if err != nil {
+			if hubCfg, err = config.GetConfig(); err != nil {
 				return fmt.Errorf("loading kubeconfig: %w", err)
 			}
+			restCfg := rest.CopyConfig(hubCfg)
 			restCfg.UserAgent = "fluxcd-ui/" + version
 			st, err := store.NewForCluster(restCfg, broker, cfg.fluxNamespace, log)
 			if err != nil {
@@ -236,23 +240,20 @@ func run(cfg appConfig, log *slog.Logger) error {
 				Tier:          cfg.clusterTier,
 				FluxNamespace: cfg.fluxNamespace,
 			}, st, nil)
+		}
 
-			if cfg.secretNS != "" {
-				sCfgs, sRests, err := cluster.DiscoverFromSecrets(ctx, restCfg, cfg.secretNS, cfg.secretSelector, cfg.fluxNamespace)
-				if err != nil {
-					log.Warn("cluster secret discovery failed", "err", err)
-				} else {
-					for i, sc := range sCfgs {
-						sRests[i].UserAgent = "fluxcd-ui/" + version
-						rst, err := store.NewForCluster(sRests[i], broker, sc.FluxNamespace, log.With("cluster", sc.Name))
-						mgr.Add(sc, rst, err)
-					}
-					if len(sCfgs) > 0 {
-						cfg.webOpts.Clusters = mgr
-					}
+		// Secret discovery adds remote clusters in every mode, including
+		// alongside a static --clusters-config.
+		if cfg.secretNS != "" {
+			if hubCfg == nil {
+				if hubCfg, err = config.GetConfig(); err != nil {
+					return fmt.Errorf("loading kubeconfig for cluster secret discovery: %w", err)
 				}
 			}
+			discoverClusters(ctx, mgr, hubCfg, broker, &cfg, log)
 		}
+		// Freeze windows and promotions need the manager, even with one cluster.
+		cfg.webOpts.Clusters = mgr
 
 		if primary == nil {
 			if cl, ok := mgr.Get(mgr.DefaultName()); ok {
@@ -308,7 +309,9 @@ func run(cfg appConfig, log *slog.Logger) error {
 	}
 
 	errs := make(chan error, 2)
-	if !cfg.demoMode {
+	if cfg.demoMode {
+		go mgr.WatchFreezes(ctx)
+	} else {
 		go func() {
 			if err := mgr.Start(ctx); err != nil {
 				errs <- fmt.Errorf("running cluster caches: %w", err)
@@ -374,4 +377,30 @@ func newLogger(level, format string) (*slog.Logger, error) {
 	ctrllog.SetLogger(logr.FromSlogHandler(h))
 	klog.SetLogger(logr.FromSlogHandler(h))
 	return slog.New(h), nil
+}
+
+// discoverClusters adds the remote clusters whose kubeconfig Secrets match the
+// configured selector. A Secret naming a cluster that is already configured is
+// skipped, so that a static entry always wins.
+func discoverClusters(ctx context.Context, mgr *cluster.Manager, hubCfg *rest.Config, broker *store.Broker, cfg *appConfig, log *slog.Logger) {
+	cfgs, rests, err := cluster.DiscoverFromSecrets(ctx, hubCfg, cfg.secretNS, cfg.secretSelector, cfg.fluxNamespace)
+	if err != nil {
+		log.Warn("cluster secret discovery failed", "namespace", cfg.secretNS, "err", err)
+		return
+	}
+	added := 0
+	for i, sc := range cfgs {
+		if _, exists := mgr.Get(sc.Name); exists {
+			log.Warn("discovered cluster has the name of a configured cluster, skipping", "cluster", sc.Name)
+			continue
+		}
+		rests[i].UserAgent = "fluxcd-ui/" + version
+		st, err := store.NewForCluster(rests[i], broker, sc.FluxNamespace, log.With("cluster", sc.Name))
+		if err != nil {
+			log.Warn("failed to connect discovered cluster", "cluster", sc.Name, "err", err)
+		}
+		mgr.Add(sc, st, err)
+		added++
+	}
+	log.Info("discovered clusters from secrets", "namespace", cfg.secretNS, "selector", cfg.secretSelector, "clusters", added)
 }

@@ -40,4 +40,10 @@ func TestGroupRoles(t *testing.T) {
 	if ok, _ := gr.Allowed(devCtx, viewer, VerbReconcile, ref, false); ok {
 		t.Error("viewer should be read-only")
 	}
+	if ok, _ := gr.Allowed(devCtx, eng, VerbOverrideFreeze, ref, false); ok {
+		t.Error("engineer should NOT bypass a freeze, even in dev")
+	}
+	if ok, _ := gr.Allowed(prodCtx, admin, VerbOverrideFreeze, ref, false); !ok {
+		t.Error("admin should be able to bypass a freeze")
+	}
 }

@@ -64,6 +64,16 @@ type Store struct {
 
 	mu     sync.RWMutex
 	states map[string]*KindState
+
+	// afterPatch, when set, runs after each successful write: demo mode
+	// uses it to play the Flux controllers' part.
+	afterPatch func(ctx context.Context, c client.Client, ref ObjectRef)
+}
+
+// OnPatch registers fn to run after every successful patch of a Flux object.
+// It is meant for demo mode, which has no controllers to react to changes.
+func (s *Store) OnPatch(fn func(ctx context.Context, c client.Client, ref ObjectRef)) {
+	s.afterPatch = fn
 }
 
 // New returns a Store reading from and writing to c, with the given kinds

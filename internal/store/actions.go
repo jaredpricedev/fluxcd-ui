@@ -61,9 +61,10 @@ var sourceKinds = map[string]bool{
 
 // SetSuspended suspends or resumes an object, like `flux suspend` and
 // `flux resume`. Resuming changes the spec, which makes the controller
-// reconcile right away.
+// reconcile right away. An explicit suspend or resume takes the object out of
+// any cluster freeze, so that unfreezing leaves the operator's choice alone.
 func (s *Store) SetSuspended(ctx context.Context, k flux.Kind, namespace, name string, suspend bool) error {
-	patch := fmt.Appendf(nil, `{"spec":{"suspend":%t}}`, suspend)
+	patch := fmt.Appendf(nil, `{"metadata":{"annotations":{%q:null}},"spec":{"suspend":%t}}`, FreezeAnnotation, suspend)
 	return s.patch(ctx, ObjectRef{Kind: k.GVK.Kind, Namespace: namespace, Name: name}, patch)
 }
 
@@ -281,7 +282,13 @@ func (s *Store) patch(ctx context.Context, ref ObjectRef, patch []byte) error {
 	obj.SetGroupVersionKind(gvk)
 	obj.SetNamespace(ref.Namespace)
 	obj.SetName(ref.Name)
-	return s.writer.Patch(ctx, obj, client.RawPatch(types.MergePatchType, patch))
+	if err := s.writer.Patch(ctx, obj, client.RawPatch(types.MergePatchType, patch)); err != nil {
+		return err
+	}
+	if s.afterPatch != nil {
+		s.afterPatch(ctx, s.writer, ref)
+	}
+	return nil
 }
 
 var kindGVKs = func() map[string]schema.GroupVersionKind {
@@ -299,3 +306,51 @@ var kindResources = func() map[string]schema.GroupResource {
 	}
 	return m
 }()
+
+// HelmReleaseChartRef returns the OCIRepository a HelmRelease installs its
+// chart from through spec.chartRef, if it does.
+func (s *Store) HelmReleaseChartRef(ctx context.Context, namespace, name string) (ObjectRef, bool) {
+	hr := &helmv2.HelmRelease{}
+	if err := s.reader.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, hr); err != nil {
+		return ObjectRef{}, false
+	}
+	if r := hr.Spec.ChartRef; r != nil && r.Kind == sourcev1.OCIRepositoryKind {
+		return ObjectRef{Kind: r.Kind, Namespace: cmp.Or(r.Namespace, hr.Namespace), Name: r.Name}, true
+	}
+	return ObjectRef{}, false
+}
+
+// PromoteHelmReleaseChart moves a HelmRelease to chart version: through the
+// OCIRepository its spec.chartRef names, whose tag it sets, or else through
+// spec.chart.spec.version. It returns the object it patched.
+func (s *Store) PromoteHelmReleaseChart(ctx context.Context, namespace, name, version string) (ObjectRef, error) {
+	hr := &helmv2.HelmRelease{}
+	if err := s.reader.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, hr); err != nil {
+		return ObjectRef{}, err
+	}
+	self := ObjectRef{Kind: helmv2.HelmReleaseKind, Namespace: namespace, Name: name}
+	switch {
+	case hr.Spec.ChartRef != nil:
+		src, ok := s.HelmReleaseChartRef(ctx, namespace, name)
+		if !ok {
+			return ObjectRef{}, fmt.Errorf("HelmRelease %s/%s takes its chart from a %s: promote that source instead", namespace, name, hr.Spec.ChartRef.Kind)
+		}
+		if err := s.PatchOCIRef(ctx, src.Namespace, src.Name, OCIChartTag(version), "", ""); err != nil {
+			return ObjectRef{}, err
+		}
+		// The release picks the new chart up once the source has it; asking
+		// now saves waiting for its interval.
+		_ = s.RequestReconcile(ctx, []ObjectRef{self})
+		return src, nil
+	case hr.Spec.Chart != nil:
+		return self, s.PatchHelmReleaseChartVersion(ctx, namespace, name, version)
+	default:
+		return ObjectRef{}, fmt.Errorf("HelmRelease %s/%s names no chart", namespace, name)
+	}
+}
+
+// OCIChartTag returns the OCI tag Helm pushes a chart version under: OCI tags
+// cannot hold "+", so Helm writes SemVer build metadata with "_".
+func OCIChartTag(version string) string {
+	return strings.ReplaceAll(version, "+", "_")
+}

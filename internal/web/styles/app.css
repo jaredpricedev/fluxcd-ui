@@ -3,6 +3,8 @@
 /* Class names live in the templates and in Go (status → color mappings). */
 @source "../templates";
 @source "../*.go";
+/* ...and in app.js, which builds the command palette and watchlist. */
+@source "../static/js/app.js";
 
 /*
  * Dark mode follows the OS until the user picks a theme with the header

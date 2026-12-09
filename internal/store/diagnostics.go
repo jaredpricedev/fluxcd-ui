@@ -77,7 +77,7 @@ func (s *Store) Diagnose(ctx context.Context, k flux.Kind, namespace, name strin
 	}
 
 	// 1. Check generation lag.
-	if detail.ObservedGeneration < detail.Generation && detail.Status.State != flux.StateStatic {
+	if specChangePending(detail) {
 		diag.Checks = append(diag.Checks, DiagnosticCheck{
 			Severity: "warn",
 			Title:    "Pending spec change",
@@ -131,13 +131,22 @@ func (s *Store) Diagnose(ctx context.Context, k flux.Kind, namespace, name strin
 	// 4. Kind-specific deep checks (Helm retries, secretRef, substituteFrom).
 	switch o := obj.(type) {
 	case *helmv2.HelmRelease:
-		if o.Status.Failures > 0 || strings.Contains(strings.ToLower(detail.Status.Message), "retries exhausted") ||
-			strings.Contains(strings.ToLower(detail.Status.Message), "another operation") {
+		msg := strings.ToLower(detail.Status.Message)
+		switch {
+		case strings.Contains(msg, "another operation"):
 			diag.Checks = append(diag.Checks, DiagnosticCheck{
 				Severity: "error",
-				Title:    "Helm release remediation or lock issue",
+				Title:    "Helm release is locked by another operation",
+				Detail:   detail.Status.Message,
+				Hint:     "A previous install or upgrade was interrupted and left the release pending. Reset the HelmRelease to let Flux recover it.",
+				Action:   "reset",
+			})
+		case o.Status.Failures > 0 || strings.Contains(msg, "retries") || strings.Contains(msg, "failed to install") || strings.Contains(msg, "failed to upgrade"):
+			diag.Checks = append(diag.Checks, DiagnosticCheck{
+				Severity: "error",
+				Title:    "Helm install/upgrade failed",
 				Detail:   cmp.Or(detail.Status.Message, fmt.Sprintf("HelmRelease has %d recorded failure(s).", o.Status.Failures)),
-				Hint:     "Use Reset to clear exhausted retries or Force Reconcile to re-run the Helm upgrade.",
+				Hint:     "Fix the cause (see the workload findings and events), then Reset to clear exhausted retries or Force Reconcile to retry.",
 				Action:   "reset",
 			})
 		}
@@ -165,7 +174,17 @@ func (s *Store) Diagnose(ctx context.Context, k flux.Kind, namespace, name strin
 		}
 	}
 
-	// 5. Analyze object's own error message if failing/progressing.
+	// 5. Look at the workloads it manages: a pod that cannot pull its image
+	// or keeps crashing is usually the real reason a release or
+	// Kustomization fails its health checks.
+	if detail.Status.State == flux.StateFailed || detail.Status.State == flux.StateProgressing {
+		if wl := s.workloadProblems(ctx, obj, detail); len(wl) > 0 {
+			diag.Severity = "error"
+			diag.Checks = append(wl, diag.Checks...)
+		}
+	}
+
+	// 6. Analyze object's own error message if failing/progressing.
 	if detail.Status.State == flux.StateFailed {
 		diag.Severity = "error"
 		if hint := hintForMessage(detail.Status.Message); hint != "" {
@@ -342,4 +361,106 @@ func buildCLICommands(k flux.Kind, namespace, name string) []CLICommand {
 		)
 	}
 	return cmds
+}
+
+// specChangePending reports whether the controller has yet to act on the
+// latest spec. Flux leaves status.observedGeneration at -1 when the first
+// reconciliation fails, and a Ready condition observing the current
+// generation shows the change was handled either way, so neither is pending.
+func specChangePending(d flux.Detail) bool {
+	if d.Status.State == flux.StateStatic || d.ObservedGeneration < 0 || d.ObservedGeneration >= d.Generation {
+		return false
+	}
+	for _, c := range d.Conditions {
+		if c.Type == "Ready" && c.ObservedGeneration >= d.Generation {
+			return false
+		}
+	}
+	return true
+}
+
+// maxDiagnosedWorkloads bounds the API calls a diagnosis makes.
+const maxDiagnosedWorkloads = 10
+
+// workloadProblems inspects the pods of the Deployments, StatefulSets and
+// DaemonSets an object manages: those in its inventory and, for a
+// HelmRelease whose install failed before recording one, those labelled as
+// belonging to it.
+func (s *Store) workloadProblems(ctx context.Context, obj client.Object, detail flux.Detail) []DiagnosticCheck {
+	if s.clientset == nil {
+		return nil
+	}
+	type ref struct{ kind, ns, name string }
+	seen := map[ref]bool{}
+	var refs []ref
+	add := func(r ref) {
+		if !seen[r] && len(refs) < maxDiagnosedWorkloads {
+			seen[r] = true
+			refs = append(refs, r)
+		}
+	}
+	for _, g := range detail.Inventory {
+		for _, e := range g.Entries {
+			if e.Group == "apps" && (e.Kind == "Deployment" || e.Kind == "StatefulSet" || e.Kind == "DaemonSet") {
+				add(ref{e.Kind, e.Namespace, e.Name})
+			}
+		}
+	}
+	if hr, ok := obj.(*helmv2.HelmRelease); ok {
+		ns := cmp.Or(hr.Spec.TargetNamespace, hr.Namespace)
+		sel := metav1.ListOptions{LabelSelector: "helm.toolkit.fluxcd.io/name=" + hr.Name + ",helm.toolkit.fluxcd.io/namespace=" + hr.Namespace}
+		if l, err := s.clientset.AppsV1().Deployments(ns).List(ctx, sel); err == nil {
+			for _, d := range l.Items {
+				add(ref{"Deployment", d.Namespace, d.Name})
+			}
+		}
+		if l, err := s.clientset.AppsV1().StatefulSets(ns).List(ctx, sel); err == nil {
+			for _, d := range l.Items {
+				add(ref{"StatefulSet", d.Namespace, d.Name})
+			}
+		}
+		if l, err := s.clientset.AppsV1().DaemonSets(ns).List(ctx, sel); err == nil {
+			for _, d := range l.Items {
+				add(ref{"DaemonSet", d.Namespace, d.Name})
+			}
+		}
+	}
+
+	var checks []DiagnosticCheck
+	reported := map[string]bool{} // one finding per workload and reason
+	for _, r := range refs {
+		wd, err := s.WorkloadPods(ctx, r.kind, r.ns, r.name)
+		if err != nil {
+			continue
+		}
+		for _, p := range wd.Pods {
+			for _, c := range p.Containers {
+				hint, bad := podProblemHints[c.Reason]
+				key := r.kind + "/" + r.ns + "/" + r.name + "/" + c.Reason
+				if !bad || reported[key] {
+					continue
+				}
+				reported[key] = true
+				checks = append(checks, DiagnosticCheck{
+					Severity: "error",
+					Title:    fmt.Sprintf("%s %s/%s: pod %s is %s", r.kind, r.ns, r.name, p.Name, c.Reason),
+					Detail:   cmp.Or(c.Message, fmt.Sprintf("Container %s (%s).", c.Name, c.Image)),
+					Hint:     hint,
+				})
+			}
+		}
+	}
+	return checks
+}
+
+// podProblemHints are the container states that explain a failing rollout.
+var podProblemHints = map[string]string{
+	"ImagePullBackOff":           "The image cannot be pulled: check the image name and tag, and imagePullSecrets for private registries.",
+	"ErrImagePull":               "The image cannot be pulled: check the image name and tag, and imagePullSecrets for private registries.",
+	"InvalidImageName":           "The image reference is malformed: check the image name and tag in the values or manifests.",
+	"CrashLoopBackOff":           "The container keeps exiting: open the workload's previous pod logs to see why.",
+	"OOMKilled":                  "The container ran out of memory: raise its memory limit or reduce its usage.",
+	"CreateContainerConfigError": "A ConfigMap, Secret or key the container references is missing.",
+	"CreateContainerError":       "The container could not be created: check its command, volumes and security context.",
+	"RunContainerError":          "The container failed to start: check its command and entrypoint.",
 }

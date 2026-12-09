@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -56,5 +57,106 @@ func TestManagerOrderAndFreeze(t *testing.T) {
 	_ = c.Get(context.Background(), client.ObjectKey{Namespace: "flux-system", Name: "apps"}, ks)
 	if ks.Spec.Suspend {
 		t.Fatal("expected Kustomization to be resumed after unfreeze")
+	}
+}
+
+func newFreezeFixture(t *testing.T, objs ...client.Object) (client.Client, *store.Store, *store.Broker) {
+	t.Helper()
+	scheme, err := flux.NewScheme()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).Build()
+	broker := store.NewBroker(time.Millisecond)
+	return c, store.New(c, broker, "kustomizations", "helmreleases"), broker
+}
+
+func suspended(t *testing.T, c client.Client, name string) bool {
+	t.Helper()
+	ks := &kustomizev1.Kustomization{}
+	if err := c.Get(context.Background(), client.ObjectKey{Namespace: "flux-system", Name: name}, ks); err != nil {
+		t.Fatal(err)
+	}
+	return ks.Spec.Suspend
+}
+
+// A freeze must survive a restart of fluxcd-ui: a new Manager reading the same
+// cluster sees the freeze, its expiry, and can unfreeze it.
+func TestFreezeSurvivesRestart(t *testing.T) {
+	ks := func(name string, suspend bool) *kustomizev1.Kustomization {
+		return &kustomizev1.Kustomization{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "flux-system", Name: name},
+			Spec:       kustomizev1.KustomizationSpec{Suspend: suspend},
+		}
+	}
+	c, st, broker := newFreezeFixture(t, ks("apps", false), ks("infra", false), ks("parked", true))
+	ctx := context.Background()
+
+	first := NewManager(broker, nil)
+	first.Add(ClusterConfig{Name: "staging"}, st, nil)
+	if _, err := first.Freeze(ctx, "staging", "release week", "ada", 2*time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := first.Freeze(ctx, "staging", "again", "ada", 0); !errors.Is(err, ErrAlreadyFrozen) {
+		t.Fatalf("second freeze err = %v, want ErrAlreadyFrozen", err)
+	}
+
+	// "Restart": a fresh manager over the same cluster state.
+	second := NewManager(broker, nil)
+	second.Add(ClusterConfig{Name: "staging"}, st, nil)
+	fs := second.FreezeOf("staging")
+	if !fs.Active || fs.Reason != "release week" || fs.By != "ada" || fs.ExpiresAt.IsZero() || len(fs.Targets) != 2 {
+		t.Fatalf("restored freeze = %+v", fs)
+	}
+	if !second.Clusters()[0].Freeze.Active {
+		t.Fatal("Clusters() does not report the restored freeze")
+	}
+
+	n, err := second.Unfreeze(ctx, "staging")
+	if err != nil || n != 2 {
+		t.Fatalf("unfreeze = %d, %v", n, err)
+	}
+	if suspended(t, c, "apps") || suspended(t, c, "infra") {
+		t.Fatal("frozen objects not resumed")
+	}
+	if !suspended(t, c, "parked") {
+		t.Fatal("object suspended before the freeze was resumed")
+	}
+	if second.FreezeOf("staging").Active {
+		t.Fatal("still frozen after unfreeze")
+	}
+	if objs, _, _ := st.FrozenObjects(ctx); len(objs) != 0 {
+		t.Fatalf("freeze annotations left behind: %+v", objs)
+	}
+}
+
+// An object an operator explicitly resumes or suspends during a freeze leaves
+// the freeze: unfreezing must not override that choice.
+func TestExplicitSuspendLeavesFreeze(t *testing.T) {
+	c, st, broker := newFreezeFixture(t, &kustomizev1.Kustomization{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "flux-system", Name: "apps"},
+	})
+	ctx := context.Background()
+	m := NewManager(broker, nil)
+	m.Add(ClusterConfig{Name: "dev"}, st, nil)
+	if _, err := m.Freeze(ctx, "dev", "", "ada", 0); err != nil {
+		t.Fatal(err)
+	}
+	k, _ := flux.KindByID("kustomizations")
+	if err := st.SetSuspended(ctx, k, "flux-system", "apps", true); err != nil {
+		t.Fatal(err)
+	}
+	fresh := NewManager(broker, nil)
+	fresh.Add(ClusterConfig{Name: "dev"}, st, nil)
+	if fresh.FreezeOf("dev").Active {
+		t.Fatal("explicitly suspended object still counted as frozen")
+	}
+	if _, err := m.Unfreeze(ctx, "dev"); err != nil {
+		t.Fatal(err)
+	}
+	// The original manager still lists the object as a target; resuming it
+	// would undo the operator's explicit suspend.
+	if !suspended(t, c, "apps") {
+		t.Fatal("unfreeze resumed an object the operator suspended explicitly")
 	}
 }

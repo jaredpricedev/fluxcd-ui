@@ -12,14 +12,14 @@
       </div>
       <form method="get" action="/topology" class="flex flex-wrap items-center gap-2 text-xs">
         {{- if .MultiCluster}}<input type="hidden" name="cluster" value="{{.Cluster}}">{{end}}
-        <select name="ns" onchange="this.form.submit()" class="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-900">
+        <select name="ns" data-autosubmit class="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-900">
           <option value="">All namespaces</option>
           {{- range .Namespaces}}
           <option value="{{.}}"{{if eq . $.Namespace}} selected{{end}}>{{.}}</option>
           {{- end}}
         </select>
         <label class="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-900">
-          <input type="checkbox" name="failing" value="1" onchange="this.form.submit()"{{if .OnlyFailing}} checked{{end}}>
+          <input type="checkbox" name="failing" value="1" data-autosubmit{{if .OnlyFailing}} checked{{end}}>
           <span>Blast radius only{{with .Graph}}{{if gt .Blasted 0}} ({{.Blasted}}){{end}}{{end}}</span>
         </label>
         <div class="flex items-center rounded-lg border border-slate-300 bg-white dark:border-slate-700 dark:bg-slate-900">
@@ -239,6 +239,15 @@
         <pre class="max-h-52 overflow-auto rounded-lg border border-slate-200 bg-slate-50 p-3 font-mono text-xs dark:border-slate-800 dark:bg-slate-950">{{.ProposedYAML}}</pre>
       </div>
 
+      {{- with $.GitOpsOwner}}
+      {{- if has $.Plan.AvailableModes "cluster-patch"}}
+      <div class="rounded-lg border border-sky-300 bg-sky-50 p-3 text-xs text-sky-900 dark:border-sky-500/30 dark:bg-sky-500/10 dark:text-sky-200">
+        <strong>Managed from Git:</strong> Kustomization <span class="font-mono">{{.}}</span> applies this object in {{$.Plan.ToCluster}}, so a direct patch is reverted at its next reconciliation.
+        {{- if has $.Plan.AvailableModes "git-pr"}} Prefer opening a GitOps PR.{{else}} Change the version in Git (or configure <code class="font-mono">--git-provider</code> for promotion PRs) to make it stick.{{end}}
+      </div>
+      {{- end}}
+      {{- end}}
+
       {{- if $.CanPromote}}
       <form hx-post="/promotions/execute" hx-swap="none" class="space-y-3 border-t border-slate-200 pt-4 dark:border-slate-800">
         <input type="hidden" name="kind" value="{{.KindID}}">
@@ -247,10 +256,14 @@
         <input type="hidden" name="from" value="{{.FromCluster}}">
         <input type="hidden" name="to" value="{{.ToCluster}}">
         {{- if .ToFrozen}}
+        {{- if $.CanOverrideFreeze}}
         <label class="flex items-center gap-2 text-xs text-amber-700 dark:text-amber-300">
           <input type="checkbox" name="override_freeze" value="1">
-          <span>Emergency override: promote even though {{.ToCluster}} is frozen</span>
+          <span>Emergency override: promote even though {{.ToCluster}} is frozen{{if eq .KindID "helmreleases"}} (a direct patch also resumes this release){{end}}</span>
         </label>
+        {{- else}}
+        <p class="text-xs text-amber-700 dark:text-amber-300">Only an admin can promote into a frozen cluster.</p>
+        {{- end}}
         {{- end}}
         <div class="flex flex-wrap items-center justify-end gap-2">
           <button type="button" data-close-modal class="rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300">Cancel</button>

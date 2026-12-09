@@ -6,14 +6,18 @@ package cluster
 import (
 	"cmp"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"os"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
@@ -33,17 +37,17 @@ type ConfigFile struct {
 type ClusterConfig struct {
 	Name          string `json:"name" yaml:"name"`
 	DisplayName   string `json:"displayName,omitempty" yaml:"displayName,omitempty"`
-	Tier          string `json:"tier,omitempty" yaml:"tier,omitempty"`           // dev, staging, prod
-	Order         int    `json:"order,omitempty" yaml:"order,omitempty"`         // promotion column order
+	Tier          string `json:"tier,omitempty" yaml:"tier,omitempty"`   // dev, staging, prod
+	Order         int    `json:"order,omitempty" yaml:"order,omitempty"` // promotion column order
 	Kubeconfig    string `json:"kubeconfig,omitempty" yaml:"kubeconfig,omitempty"`
 	Context       string `json:"context,omitempty" yaml:"context,omitempty"`
 	InCluster     bool   `json:"inCluster,omitempty" yaml:"inCluster,omitempty"`
 	FluxNamespace string `json:"fluxNamespace,omitempty" yaml:"fluxNamespace,omitempty"`
 	// Promotion metadata for OCI + SemVer and GitOps PR workflows.
-	OCITag     string `json:"ociTag,omitempty" yaml:"ociTag,omitempty"`         // e.g. dev, staging, prod
-	GitRepo    string `json:"gitRepo,omitempty" yaml:"gitRepo,omitempty"`       // e.g. org/fleet-infra
-	GitBranch  string `json:"gitBranch,omitempty" yaml:"gitBranch,omitempty"`   // e.g. main
-	GitPath    string `json:"gitPath,omitempty" yaml:"gitPath,omitempty"`       // e.g. clusters/prod
+	OCITag    string `json:"ociTag,omitempty" yaml:"ociTag,omitempty"`       // e.g. dev, staging, prod
+	GitRepo   string `json:"gitRepo,omitempty" yaml:"gitRepo,omitempty"`     // e.g. org/fleet-infra
+	GitBranch string `json:"gitBranch,omitempty" yaml:"gitBranch,omitempty"` // e.g. main
+	GitPath   string `json:"gitPath,omitempty" yaml:"gitPath,omitempty"`     // e.g. clusters/prod
 }
 
 // FreezeState tracks an active deployment freeze on a cluster/environment.
@@ -86,6 +90,7 @@ type Manager struct {
 	order    []string
 	clusters map[string]*Cluster
 	freezes  map[string]FreezeState
+	restored map[string]bool // freeze state read back from the cluster
 	broker   *store.Broker
 	log      *slog.Logger
 }
@@ -98,6 +103,7 @@ func NewManager(broker *store.Broker, log *slog.Logger) *Manager {
 	return &Manager{
 		clusters: map[string]*Cluster{},
 		freezes:  map[string]FreezeState{},
+		restored: map[string]bool{},
 		broker:   broker,
 		log:      log,
 	}
@@ -273,6 +279,7 @@ func (m *Manager) Close() {
 
 // Clusters returns metadata for all clusters in promotion order.
 func (m *Manager) Clusters() []Info {
+	m.restore(context.Background())
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	out := make([]Info, 0, len(m.order))
@@ -331,65 +338,111 @@ func (m *Manager) Ready() bool {
 	return true
 }
 
+// FreezeMeta is the metadata of a freeze, stored as JSON in the
+// store.FreezeAnnotation of every object the freeze suspended.
+type FreezeMeta struct {
+	Reason    string    `json:"reason"`
+	By        string    `json:"by"`
+	Since     time.Time `json:"since"`
+	ExpiresAt time.Time `json:"expiresAt,omitzero"`
+}
+
+// ErrAlreadyFrozen is returned when freezing a cluster that is frozen.
+var ErrAlreadyFrozen = errors.New("cluster is already frozen: unfreeze it first")
+
 // Freeze suspends all active Kustomizations and HelmReleases in clusterName and
-// records the freeze metadata + optional auto-expiry timer.
+// records the freeze, with its optional auto-expiry, in an annotation on each
+// object it suspends, so that the freeze outlives this process.
 func (m *Manager) Freeze(ctx context.Context, clusterName, reason, user string, duration time.Duration) (FreezeState, error) {
 	cl, ok := m.Get(clusterName)
 	if !ok || cl.Store == nil {
 		return FreezeState{}, fmt.Errorf("cluster %q not available", clusterName)
 	}
-	var targets []string
-	for _, id := range []string{"kustomizations", "helmreleases"} {
+	if m.FreezeOf(cl.Config.Name).Active {
+		return FreezeState{}, ErrAlreadyFrozen
+	}
+	fs := FreezeState{
+		Active: true,
+		Reason: cmp.Or(strings.TrimSpace(reason), "Maintenance freeze"),
+		By:     cmp.Or(user, "operator"),
+		Since:  time.Now().UTC().Truncate(time.Second),
+	}
+	if duration > 0 {
+		fs.ExpiresAt = fs.Since.Add(duration)
+	}
+	raw, err := json.Marshal(FreezeMeta{Reason: fs.Reason, By: fs.By, Since: fs.Since, ExpiresAt: fs.ExpiresAt})
+	if err != nil {
+		return FreezeState{}, err
+	}
+
+	var freezeErr error
+kinds:
+	for _, id := range store.FreezeKinds {
 		k, ok := flux.KindByID(id)
 		if !ok || !cl.Store.State(id).Synced {
 			continue
 		}
 		rows, err := cl.Store.List(ctx, k)
 		if err != nil {
-			return FreezeState{}, err
+			freezeErr = err
+			break
 		}
 		for _, r := range rows {
 			if r.Status.State == flux.StateSuspended {
 				continue
 			}
-			if err := cl.Store.SetSuspended(ctx, k, r.Namespace, r.Name, true); err != nil {
-				return FreezeState{}, fmt.Errorf("suspending %s %s/%s: %w", k.GVK.Kind, r.Namespace, r.Name, err)
+			if err := cl.Store.SetFrozen(ctx, k, r.Namespace, r.Name, string(raw)); err != nil {
+				freezeErr = fmt.Errorf("suspending %s %s/%s: %w", k.GVK.Kind, r.Namespace, r.Name, err)
+				break kinds
 			}
-			targets = append(targets, id+"/"+r.Namespace+"/"+r.Name)
+			fs.Targets = append(fs.Targets, id+"/"+r.Namespace+"/"+r.Name)
 		}
 	}
-	fs := FreezeState{
-		Active:  true,
-		Reason:  cmp.Or(strings.TrimSpace(reason), "Maintenance freeze"),
-		By:      cmp.Or(user, "operator"),
-		Since:   time.Now().UTC(),
-		Targets: targets,
+	// Record the freeze even when it failed part way: the objects it did
+	// suspend must still be resumed by Unfreeze.
+	if freezeErr == nil || len(fs.Targets) > 0 {
+		m.mu.Lock()
+		m.freezes[cl.Config.Name] = fs
+		m.restored[cl.Config.Name] = true
+		m.mu.Unlock()
 	}
-	if duration > 0 {
-		fs.ExpiresAt = fs.Since.Add(duration)
-	}
-	m.mu.Lock()
-	m.freezes[cl.Config.Name] = fs
-	m.mu.Unlock()
 	if m.broker != nil {
 		m.broker.Notify(store.TopicChanged, "kustomizations", "helmreleases")
 	}
-	return fs, nil
+	return fs, freezeErr
 }
 
-// Unfreeze resumes all objects suspended by the active freeze on clusterName.
+// Unfreeze resumes all objects still suspended by the freeze on clusterName:
+// every object carrying the freeze annotation, which covers freezes made
+// before this process started.
 func (m *Manager) Unfreeze(ctx context.Context, clusterName string) (int, error) {
 	cl, ok := m.Get(clusterName)
 	if !ok || cl.Store == nil {
 		return 0, fmt.Errorf("cluster %q not available", clusterName)
 	}
-	m.mu.Lock()
-	fs := m.freezes[cl.Config.Name]
-	delete(m.freezes, cl.Config.Name)
-	m.mu.Unlock()
+	name := cl.Config.Name
+	m.restore(ctx)
+	fs := m.FreezeOf(name)
+
+	// The annotations are the source of truth: an object an operator resumed
+	// or suspended explicitly during the freeze has lost its annotation and
+	// is left alone. Only while the cache is not synced, fall back to the
+	// objects this process recorded.
+	targets := map[string]bool{}
+	if objs, synced, err := cl.Store.FrozenObjects(ctx); err == nil && synced {
+		for _, o := range objs {
+			targets[o.KindID+"/"+o.Namespace+"/"+o.Name] = true
+		}
+	} else {
+		for _, t := range fs.Targets {
+			targets[t] = true
+		}
+	}
 
 	resumed := 0
-	for _, t := range fs.Targets {
+	var errs []error
+	var remaining []string
+	for _, t := range slices.Sorted(maps.Keys(targets)) {
 		parts := strings.SplitN(t, "/", 3)
 		if len(parts) != 3 {
 			continue
@@ -398,32 +451,107 @@ func (m *Manager) Unfreeze(ctx context.Context, clusterName string) (int, error)
 		if !ok {
 			continue
 		}
-		if err := cl.Store.SetSuspended(ctx, k, parts[1], parts[2], false); err != nil {
-			return resumed, err
+		err := cl.Store.SetFrozen(ctx, k, parts[1], parts[2], "")
+		switch {
+		case err == nil:
+			resumed++
+		case apierrors.IsNotFound(err): // deleted while frozen
+		default:
+			errs = append(errs, fmt.Errorf("resuming %s: %w", t, err))
+			remaining = append(remaining, t)
 		}
-		resumed++
 	}
+
+	m.mu.Lock()
+	if len(remaining) == 0 {
+		delete(m.freezes, name)
+	} else {
+		fs.Targets = remaining
+		m.freezes[name] = fs
+	}
+	m.mu.Unlock()
 	if m.broker != nil {
 		m.broker.Notify(store.TopicChanged, "kustomizations", "helmreleases")
 	}
-	return resumed, nil
+	return resumed, errors.Join(errs...)
 }
 
 // FreezeOf returns the current freeze state for clusterName.
 func (m *Manager) FreezeOf(clusterName string) FreezeState {
+	m.restore(context.Background())
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return m.freezes[clusterName]
 }
 
+// restore rebuilds the freeze state of each cluster from the freeze
+// annotations on its objects, once its caches have synced. It reads only the
+// informer cache, so it is cheap, and does nothing once every cluster is
+// restored.
+func (m *Manager) restore(ctx context.Context) {
+	m.mu.RLock()
+	var pending []*Cluster
+	for _, name := range m.order {
+		if cl := m.clusters[name]; cl.Store != nil && !m.restored[name] {
+			pending = append(pending, cl)
+		}
+	}
+	m.mu.RUnlock()
+
+	for _, cl := range pending {
+		objs, synced, err := cl.Store.FrozenObjects(ctx)
+		if err != nil || !synced {
+			continue
+		}
+		fs := freezeFromObjects(objs)
+		m.mu.Lock()
+		if !m.restored[cl.Config.Name] {
+			m.restored[cl.Config.Name] = true
+			if fs.Active && !m.freezes[cl.Config.Name].Active {
+				m.freezes[cl.Config.Name] = fs
+				m.log.Info("restored freeze from cluster", "cluster", cl.Config.Name, "objects", len(fs.Targets), "reason", fs.Reason)
+			}
+		}
+		m.mu.Unlock()
+	}
+}
+
+// freezeFromObjects rebuilds a FreezeState from the annotated objects.
+func freezeFromObjects(objs []store.FrozenObject) FreezeState {
+	if len(objs) == 0 {
+		return FreezeState{}
+	}
+	fs := FreezeState{Active: true}
+	for _, o := range objs {
+		fs.Targets = append(fs.Targets, o.KindID+"/"+o.Namespace+"/"+o.Name)
+		var fm FreezeMeta
+		if json.Unmarshal([]byte(o.Meta), &fm) != nil {
+			continue
+		}
+		if fs.Since.IsZero() || (!fm.Since.IsZero() && fm.Since.Before(fs.Since)) {
+			fs.Reason, fs.By, fs.Since, fs.ExpiresAt = fm.Reason, fm.By, fm.Since, fm.ExpiresAt
+		}
+	}
+	fs.Reason = cmp.Or(fs.Reason, "Maintenance freeze")
+	fs.By = cmp.Or(fs.By, "unknown")
+	slices.Sort(fs.Targets)
+	return fs
+}
+
+// WatchFreezes restores freezes from the clusters and expires timed freeze
+// windows until ctx is cancelled. Start runs it; call it directly only for a
+// Manager whose stores are not started by Start, as in demo mode.
+func (m *Manager) WatchFreezes(ctx context.Context) { m.freezeLoop(ctx) }
+
 func (m *Manager) freezeLoop(ctx context.Context) {
-	ticker := time.NewTicker(15 * time.Second)
+	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case now := <-ticker.C:
+			m.restore(ctx)
 			var expired []string
 			m.mu.RLock()
 			for name, fs := range m.freezes {

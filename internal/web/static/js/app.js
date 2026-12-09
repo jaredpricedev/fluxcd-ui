@@ -130,15 +130,27 @@
     el.classList.add('hidden');
     el.classList.remove('flex');
   };
+  // Keyboard navigation: ArrowUp/ArrowDown move the highlight, Enter opens it.
+  let cmdkActive = 0;
+  const setCmdkActive = (i) => {
+    const items = cmdkResults()?.querySelectorAll('[data-cmdk-item]') || [];
+    if (!items.length) return;
+    cmdkActive = (i + items.length) % items.length;
+    items.forEach((el, j) => el.setAttribute('aria-selected', j === cmdkActive ? 'true' : 'false'));
+    items[cmdkActive].scrollIntoView({ block: 'nearest' });
+  };
+  let cmdkSeq = 0;
   const loadCmdk = (q) => {
     const res = cmdkResults();
     if (!res) return;
     const c = document.body.dataset.cluster || '';
     const qs = new URLSearchParams({ q });
     if (c) qs.set('cluster', c);
+    const seq = ++cmdkSeq;
     fetch(`/api/search?${qs.toString()}`)
       .then((r) => r.json())
       .then((items) => {
+        if (seq !== cmdkSeq) return; // a newer query is in flight
         res.replaceChildren();
         if (!items || items.length === 0) {
           const p = document.createElement('p');
@@ -150,7 +162,7 @@
         items.forEach((it) => {
           const btn = document.createElement('button');
           btn.type = 'button';
-          btn.className = 'flex w-full items-center justify-between gap-3 px-4 py-2.5 text-left hover:bg-indigo-50 focus:bg-indigo-50 focus:outline-none dark:hover:bg-indigo-500/15 dark:focus:bg-indigo-500/15';
+          btn.className = 'flex w-full items-center justify-between gap-3 px-4 py-2.5 text-left focus:outline-none aria-selected:bg-indigo-50 dark:aria-selected:bg-indigo-500/15';
           const left = document.createElement('div');
           left.className = 'flex min-w-0 items-center gap-2';
           const badge = document.createElement('span');
@@ -164,12 +176,16 @@
           right.className = 'shrink-0 font-mono text-xs text-slate-400';
           right.textContent = `${it.state}${it.revision ? ' · ' + it.revision : ''}`;
           btn.append(left, right);
+          btn.dataset.cmdkItem = '';
+          btn.setAttribute('role', 'option');
+          btn.addEventListener('mouseenter', () => setCmdkActive(Array.from(res.querySelectorAll('[data-cmdk-item]')).indexOf(btn)));
           btn.addEventListener('click', () => {
             closeCmdk();
             htmx.ajax('GET', it.url, { target: '#drawer', swap: 'innerHTML' });
           });
           res.appendChild(btn);
         });
+        setCmdkActive(0);
       })
       .catch(() => {});
   };
@@ -205,9 +221,6 @@
 
   // --- Global Click Delegation ---
   document.addEventListener('click', (e) => {
-    if (e.target.closest('[data-no-row-open]')) {
-      e.stopPropagation();
-    }
     const starBtn = e.target.closest('[data-star]');
     if (starBtn) {
       toggleStar(starBtn.dataset.star, starBtn.dataset.starLabel);
@@ -256,8 +269,20 @@
     e.target.closest('[data-toast]')?.remove();
   });
 
+  // htmx listens for clicks on the <tr> itself, before they bubble to the
+  // document, so controls inside a row (checkboxes, the watchlist star) cancel
+  // the row's drawer request here instead.
+  document.addEventListener('htmx:confirm', (e) => {
+    const trig = e.detail.triggeringEvent;
+    if (trig?.target instanceof Element && trig.target.closest('[data-no-row-open]') && e.detail.elt.matches('tr[data-inspect]')) {
+      e.preventDefault();
+    }
+  });
+
   document.addEventListener('change', (e) => {
     if (e.target.matches('[data-bulk-item]')) syncBulkBar();
+    // Auto-submitting filters (inline onchange handlers are blocked by the CSP).
+    if (e.target.matches('[data-autosubmit]')) e.target.form?.requestSubmit();
   });
 
   document.addEventListener('input', (e) => {
@@ -269,6 +294,15 @@
 
   document.addEventListener('keydown', (e) => {
     if (!(e.target instanceof Element)) return;
+    if (e.target.id === 'cmdk-input' && ['ArrowDown', 'ArrowUp', 'Enter'].includes(e.key)) {
+      e.preventDefault();
+      if (e.key === 'Enter') {
+        cmdkResults()?.querySelectorAll('[data-cmdk-item]')[cmdkActive]?.click();
+      } else {
+        setCmdkActive(cmdkActive + (e.key === 'ArrowDown' ? 1 : -1));
+      }
+      return;
+    }
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
       e.preventDefault();
       if (cmdk()?.classList.contains('hidden')) openCmdk();
