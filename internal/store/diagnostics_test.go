@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -10,6 +11,7 @@ import (
 	"github.com/fluxcd/pkg/apis/meta"
 	sourcev1 "github.com/fluxcd/source-controller/api/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	"github.com/jaredpricedev/fluxcd-ui/internal/flux"
@@ -81,5 +83,50 @@ func TestUnifiedLineDiff(t *testing.T) {
 	d := DiffReleaseContents(from, to)
 	if !d.ValuesChanged || d.ManifestCount != 2 {
 		t.Fatalf("diff = %+v", d)
+	}
+}
+
+func TestTopologyLargeFleetAutoFocusAndSearch(t *testing.T) {
+	scheme, err := flux.NewScheme()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Build 50 independent stacks (100 objects total) to exercise large-cluster UX.
+	var objs []client.Object
+	for i := range 50 {
+		name := fmt.Sprintf("app-%02d", i)
+		objs = append(objs,
+			&sourcev1.OCIRepository{ObjectMeta: metav1.ObjectMeta{Namespace: "flux-system", Name: name}},
+			&kustomizev1.Kustomization{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "flux-system", Name: name},
+				Spec:       kustomizev1.KustomizationSpec{SourceRef: kustomizev1.CrossNamespaceSourceReference{Kind: "OCIRepository", Name: name}},
+			},
+		)
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).Build()
+	st := New(c, NewBroker(time.Millisecond), "ocirepositories", "kustomizations")
+
+	// Default on 100 objects auto-focuses on a single stack instead of an unreadable tower.
+	g := st.TopologyFiltered(context.Background(), TopologyFilter{})
+	if !g.AutoFocused || g.TotalNodes != 100 || len(g.Groups) != 50 || len(g.Nodes) != 2 {
+		t.Fatalf("auto-focus = auto:%v total:%d groups:%d nodes:%d", g.AutoFocused, g.TotalNodes, len(g.Groups), len(g.Nodes))
+	}
+
+	// Search pulls in the matched node AND its upstream source.
+	gs := st.TopologyFiltered(context.Background(), TopologyFilter{Query: "app-42"})
+	if len(gs.Nodes) != 2 || len(gs.Edges) != 1 {
+		t.Fatalf("search app-42 = nodes:%d edges:%d, want 2, 1", len(gs.Nodes), len(gs.Edges))
+	}
+
+	// Focus isolates the requested stack and marks it selected.
+	gf := st.TopologyFiltered(context.Background(), TopologyFilter{Focus: "kustomizations/flux-system/app-17"})
+	if len(gf.Nodes) != 2 || len(gf.Edges) != 1 {
+		t.Fatalf("focus app-17 = nodes:%d edges:%d, want 2, 1", len(gf.Nodes), len(gf.Edges))
+	}
+
+	// ShowAll packs all 50 stacks onto 2D shelves (wider and far shorter than 1 vertical column).
+	ga := st.TopologyFiltered(context.Background(), TopologyFilter{ShowAll: true})
+	if len(ga.Nodes) != 100 || len(ga.RenderedGroups) != 50 || ga.Width < 1000 {
+		t.Fatalf("show-all = nodes:%d renderedGroups:%d width:%d height:%d", len(ga.Nodes), len(ga.RenderedGroups), ga.Width, ga.Height)
 	}
 }

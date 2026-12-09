@@ -190,18 +190,60 @@
       .catch(() => {});
   };
 
-  // --- SVG Topology Pan & Zoom ---
+  // --- SVG Topology Pan & Zoom (1:1 readable coordinates) ---
   let zoom = 1, panX = 0, panY = 0, dragging = false, dragStartX = 0, dragStartY = 0;
   const applyTransform = () => {
     const stage = document.getElementById('topology-stage');
-    if (stage) stage.setAttribute('transform', `translate(${panX},${panY}) scale(${zoom})`);
+    if (stage) stage.setAttribute('transform', `translate(${panX.toFixed(1)},${panY.toFixed(1)}) scale(${zoom.toFixed(3)})`);
+    const lbl = document.getElementById('topology-zoom-label');
+    if (lbl) lbl.textContent = `${Math.round(zoom * 100)}%`;
+  };
+  const fitTopology = (minReadable) => {
+    const vp = document.getElementById('topology-viewport');
+    if (!vp) return;
+    const gw = Number(vp.dataset.graphW) || 600;
+    const gh = Number(vp.dataset.graphH) || 400;
+    const vw = vp.clientWidth || 800;
+    const vh = vp.clientHeight || 500;
+    const pad = 20;
+    const rawFit = Math.min((vw - pad * 2) / gw, (vh - pad * 2) / gh, 1);
+    zoom = minReadable ? Math.max(0.75, rawFit) : Math.max(0.1, rawFit);
+    if (gw * zoom < vw) {
+      panX = (vw - gw * zoom) / 2;
+    } else {
+      panX = pad;
+    }
+    if (gh * zoom < vh) {
+      panY = (vh - gh * zoom) / 2;
+    } else {
+      panY = pad;
+    }
+    applyTransform();
   };
   const initTopology = () => {
     const vp = document.getElementById('topology-viewport');
+    const stackFilter = document.querySelector('[data-topology-stack-filter]');
+    if (stackFilter) {
+      stackFilter.addEventListener('input', () => {
+        const q = stackFilter.value.trim().toLowerCase();
+        document.querySelectorAll('[data-stack-item]').forEach((li) => {
+          const hay = (li.dataset.stackItem || '').toLowerCase();
+          li.classList.toggle('hidden', q !== '' && !hay.includes(q));
+        });
+      });
+    }
     if (!vp) return;
+    fitTopology(true);
     vp.addEventListener('wheel', (e) => {
       e.preventDefault();
-      zoom = Math.min(2.5, Math.max(0.35, zoom * (e.deltaY < 0 ? 1.12 : 0.9)));
+      const rect = vp.getBoundingClientRect();
+      const mx = e.clientX - rect.left;
+      const my = e.clientY - rect.top;
+      const prev = zoom;
+      zoom = Math.min(2.5, Math.max(0.1, zoom * (e.deltaY < 0 ? 1.15 : 0.87)));
+      // Zoom toward mouse cursor.
+      panX = mx - ((mx - panX) / prev) * zoom;
+      panY = my - ((my - panY) / prev) * zoom;
       applyTransform();
     }, { passive: false });
     vp.addEventListener('mousedown', (e) => {
@@ -255,10 +297,18 @@
     const zoomBtn = e.target.closest('[data-zoom]');
     if (zoomBtn) {
       const mode = zoomBtn.dataset.zoom;
-      if (mode === 'in') zoom = Math.min(2.5, zoom * 1.2);
-      else if (mode === 'out') zoom = Math.max(0.35, zoom / 1.2);
-      else { zoom = 1; panX = 0; panY = 0; }
-      applyTransform();
+      if (mode === 'in') {
+        zoom = Math.min(2.5, zoom * 1.25);
+        applyTransform();
+      } else if (mode === 'out') {
+        zoom = Math.max(0.1, zoom / 1.25);
+        applyTransform();
+      } else if (mode === 'actual') {
+        zoom = 1; panX = 20; panY = 20;
+        applyTransform();
+      } else {
+        fitTopology(false);
+      }
     }
     const row = e.target.closest('tr[data-inspect]');
     if (row && !e.target.closest('[data-no-row-open]')) {

@@ -1,5 +1,8 @@
 {{define "topology-page" -}}
 {{- template "page-head" .}}
+{{- $cqs := ""}}{{if .MultiCluster}}{{$cqs = printf "?cluster=%s" .Cluster}}{{end}}
+{{- $camp := ""}}{{if .MultiCluster}}{{$camp = printf "&cluster=%s" .Cluster}}{{end}}
+{{- $nsamp := ""}}{{if .Namespace}}{{$nsamp = printf "&ns=%s" .Namespace}}{{end}}
 <body class="min-h-full bg-slate-50 text-slate-900 antialiased dark:bg-slate-950 dark:text-slate-100" hx-ext="sse" sse-connect="/events" data-cluster="{{.Cluster}}">
   <header class="sticky top-0 z-20 border-b border-slate-200 bg-white/90 backdrop-blur dark:border-slate-800 dark:bg-slate-950/90">
     {{- template "topbar" .}}
@@ -8,10 +11,17 @@
     <div class="flex flex-wrap items-center justify-between gap-3">
       <div>
         <h1 class="text-lg font-semibold">GitOps Lineage &amp; Blast-Radius Topology</h1>
-        <p class="text-xs text-slate-500">Sources → Charts → Delivery &amp; <code class="font-mono">dependsOn</code> chains. Click any node to inspect or diagnose.</p>
+        <p class="text-xs text-slate-500">
+          {{- with .Graph}}
+          Showing <span class="font-medium text-slate-700 dark:text-slate-300">{{len .Nodes}}</span> of {{.TotalNodes}} objects across {{len .Groups}} stacks{{with .FocusedLabel}} · <span class="font-mono text-indigo-600 dark:text-indigo-400">{{.}}</span>{{end}}.
+          {{- else}}
+          Sources → Charts → Delivery &amp; <code class="font-mono">dependsOn</code> chains. Click any node to inspect or diagnose.
+          {{- end}}
+        </p>
       </div>
       <form method="get" action="/topology" class="flex flex-wrap items-center gap-2 text-xs">
         {{- if .MultiCluster}}<input type="hidden" name="cluster" value="{{.Cluster}}">{{end}}
+        <input type="search" name="q" value="{{.Query}}" placeholder="Search lineage…" class="w-44 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs placeholder:text-slate-400 focus:border-indigo-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900">
         <select name="ns" data-autosubmit class="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-900">
           <option value="">All namespaces</option>
           {{- range .Namespaces}}
@@ -24,48 +34,110 @@
         </label>
         <div class="flex items-center rounded-lg border border-slate-300 bg-white dark:border-slate-700 dark:bg-slate-900">
           <button type="button" data-zoom="out" class="px-2 py-1.5 hover:bg-slate-100 dark:hover:bg-slate-800" title="Zoom out">−</button>
-          <button type="button" data-zoom="reset" class="border-x border-slate-200 px-2 py-1.5 dark:border-slate-700" title="Reset view">Fit</button>
+          <button type="button" data-zoom="actual" class="border-l border-slate-200 px-2 py-1.5 hover:bg-slate-100 dark:border-slate-700 dark:hover:bg-slate-800" title="100% readable scale">100%</button>
+          <button type="button" data-zoom="reset" class="border-x border-slate-200 px-2 py-1.5 hover:bg-slate-100 dark:border-slate-700 dark:hover:bg-slate-800" title="Fit graph to screen">Fit</button>
           <button type="button" data-zoom="in" class="px-2 py-1.5 hover:bg-slate-100 dark:hover:bg-slate-800" title="Zoom in">+</button>
         </div>
       </form>
     </div>
 
-    {{- if and .Graph (gt (len .Graph.Nodes) 0)}}
-    {{- $cqs := ""}}{{if .MultiCluster}}{{$cqs = printf "?cluster=%s" .Cluster}}{{end}}
-    <div id="topology-viewport" class="relative h-[70vh] w-full cursor-grab overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-xs active:cursor-grabbing dark:border-slate-800 dark:bg-slate-900">
-      <svg id="topology-svg" viewBox="0 0 {{.Graph.Width}} {{.Graph.Height}}" class="h-full w-full select-none">
-        <defs>
-          <marker id="arrow-ok" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-            <path d="M 0 1 L 10 5 L 0 9 z" fill="#94a3b8"/>
-          </marker>
-          <marker id="arrow-blast" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-            <path d="M 0 1 L 10 5 L 0 9 z" fill="#ef4444"/>
-          </marker>
-        </defs>
-        <g id="topology-stage">
-          {{- range .Graph.Edges}}
-          <path d="{{.Path}}" fill="none"
-                stroke="{{if .Blasted}}#ef4444{{else}}#64748b{{end}}"
-                stroke-width="{{if .Blasted}}2.25{{else}}1.5{{end}}"
-                stroke-opacity="{{if .Blasted}}0.9{{else}}0.45{{end}}"
-                {{if eq .Kind "dependsOn"}}stroke-dasharray="5 4"{{end}}
-                marker-end="url(#{{if .Blasted}}arrow-blast{{else}}arrow-ok{{end}})"/>
+    {{- if and .Graph .Graph.AutoFocused}}
+    <div class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-indigo-200 bg-indigo-50/70 px-4 py-2 text-xs text-indigo-900 dark:border-indigo-500/30 dark:bg-indigo-500/10 dark:text-indigo-200">
+      <span>Large cluster ({{.Graph.TotalNodes}} objects): focused on <strong>{{.Graph.FocusedLabel}}</strong> so the graph stays readable. Pick any stack on the left or search above.</span>
+      <a href="/topology?all=1{{$camp}}{{$nsamp}}" class="font-semibold underline hover:no-underline">Show all {{.Graph.TotalNodes}} objects</a>
+    </div>
+    {{- end}}
+
+    {{- if and .Graph (gt .Graph.TotalNodes 0)}}
+    <div class="flex flex-col gap-4 lg:flex-row">
+      {{- if gt (len .Graph.Groups) 1}}
+      <aside class="flex w-full shrink-0 flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-xs lg:h-[74vh] lg:w-72 dark:border-slate-800 dark:bg-slate-900">
+        <div class="border-b border-slate-200 p-3 dark:border-slate-800">
+          <div class="mb-2 flex items-center justify-between text-xs">
+            <span class="font-semibold text-slate-700 dark:text-slate-200">Stacks ({{len .Graph.Groups}})</span>
+            <div class="flex items-center gap-2">
+              {{- if gt .Graph.Blasted 0}}
+              <a href="/topology?failing=1{{$camp}}{{$nsamp}}" class="font-medium text-red-600 hover:underline dark:text-red-400">Blast ({{.Graph.Blasted}})</a>
+              {{- end}}
+              <a href="/topology?all=1{{$camp}}{{$nsamp}}" class="font-medium text-indigo-600 hover:underline dark:text-indigo-400">All</a>
+            </div>
+          </div>
+          <input type="search" data-topology-stack-filter placeholder="Filter stacks…" class="w-full rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs placeholder:text-slate-400 focus:border-indigo-500 focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:focus:bg-slate-900">
+        </div>
+        <ul class="max-h-60 divide-y divide-slate-100 overflow-y-auto text-xs lg:max-h-none lg:flex-1 dark:divide-slate-800/80" data-topology-stack-list>
+          {{- range .Graph.Groups}}
+          <li data-stack-item="{{.Label}} {{.Namespace}}">
+            <a href="/topology?focus={{.ID}}{{$camp}}{{$nsamp}}"
+               class="flex items-center justify-between gap-2 px-3 py-2 transition-colors {{if .Selected}}bg-indigo-50 font-semibold text-indigo-800 dark:bg-indigo-500/15 dark:text-indigo-200{{else}}hover:bg-slate-50 dark:hover:bg-slate-800/50{{end}}">
+              <span class="flex min-w-0 items-center gap-2">
+                <span class="size-2 shrink-0 rounded-full {{if gt .Failing 0}}bg-red-500{{else if gt .Blasted 0}}bg-amber-500{{else}}bg-emerald-500{{end}}"></span>
+                <span class="truncate" title="{{.Label}}">{{.Label}}</span>
+              </span>
+              <span class="flex shrink-0 items-center gap-1 font-mono text-[10px]">
+                {{- if gt .Failing 0}}<span class="rounded bg-red-100 px-1 py-0.5 text-red-700 dark:bg-red-500/20 dark:text-red-300">{{.Failing}} err</span>{{end}}
+                <span class="rounded bg-slate-100 px-1.5 py-0.5 text-slate-500 dark:bg-slate-800 dark:text-slate-400">{{.Nodes}}</span>
+              </span>
+            </a>
+          </li>
           {{- end}}
-          {{- range .Graph.Nodes}}
-          <g transform="translate({{.X}},{{.Y}})" class="cursor-pointer"
-             hx-get="/objects/{{.KindID}}/{{.Namespace}}/{{.Name}}{{$cqs}}" hx-target="#drawer" hx-swap="innerHTML">
-            <rect width="{{.W}}" height="{{.H}}" rx="12"
-                  class="fill-white dark:fill-slate-950"
-                  stroke="{{nodeStroke .State .Blasted}}" stroke-width="{{if .Blasted}}2{{else}}1.25{{end}}"/>
-            <circle cx="16" cy="21" r="4" fill="{{nodeStroke .State .Blasted}}"/>
-            <text x="27" y="24" class="fill-slate-500 text-[10px] font-semibold uppercase">{{.Kind}}</text>
-            <text x="{{add .W -12}}" y="24" text-anchor="end" class="fill-slate-400 font-mono text-[10px]">{{.Revision}}</text>
-            <text x="14" y="45" class="fill-slate-900 text-[12px] font-semibold dark:fill-slate-100">{{.Namespace}}/{{.Name}}</text>
-            <text x="14" y="58" class="fill-slate-500 text-[10px]">{{.State}}{{if and .Blasted (ne .State "Failed")}} · blocked by upstream{{end}}</text>
-          </g>
-          {{- end}}
-        </g>
-      </svg>
+        </ul>
+      </aside>
+      {{- end}}
+
+      <div class="min-w-0 flex-1">
+        {{- if gt (len .Graph.Nodes) 0}}
+        <div id="topology-viewport" data-graph-w="{{.Graph.Width}}" data-graph-h="{{.Graph.Height}}"
+             class="relative h-[74vh] w-full cursor-grab overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-xs active:cursor-grabbing dark:border-slate-800 dark:bg-slate-900">
+          <svg id="topology-svg" class="h-full w-full select-none">
+            <defs>
+              <marker id="arrow-ok" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#94a3b8"/>
+              </marker>
+              <marker id="arrow-blast" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#ef4444"/>
+              </marker>
+            </defs>
+            <g id="topology-stage">
+              {{- range .Graph.RenderedGroups}}
+              <g>
+                <rect x="{{.X}}" y="{{.Y}}" width="{{.W}}" height="{{.H}}" rx="14"
+                      class="fill-slate-50/70 stroke-slate-200 dark:fill-slate-950/50 dark:stroke-slate-800" stroke-width="1"/>
+                <text x="{{add .X 14}}" y="{{add .Y 21}}" class="fill-slate-500 text-[11px] font-semibold">{{.Label}} ({{.Nodes}})</text>
+              </g>
+              {{- end}}
+              {{- range .Graph.Edges}}
+              <path d="{{.Path}}" fill="none"
+                    stroke="{{if .Blasted}}#ef4444{{else}}#64748b{{end}}"
+                    stroke-width="{{if .Blasted}}2.25{{else}}1.5{{end}}"
+                    stroke-opacity="{{if .Blasted}}0.9{{else}}0.5{{end}}"
+                    {{if eq .Kind "dependsOn"}}stroke-dasharray="5 4"{{end}}
+                    marker-end="url(#{{if .Blasted}}arrow-blast{{else}}arrow-ok{{end}})"/>
+              {{- end}}
+              {{- range .Graph.Nodes}}
+              <g transform="translate({{.X}},{{.Y}})" class="cursor-pointer"
+                 hx-get="/objects/{{.KindID}}/{{.Namespace}}/{{.Name}}{{$cqs}}" hx-target="#drawer" hx-swap="innerHTML">
+                <title>{{.Kind}} {{.Namespace}}/{{.Name}} ({{.State}}){{with .Revision}} · {{.}}{{end}}{{with .Message}} — {{.}}{{end}}</title>
+                <rect width="{{.W}}" height="{{.H}}" rx="12"
+                      class="fill-white dark:fill-slate-950"
+                      stroke="{{if .Focused}}#6366f1{{else}}{{nodeStroke .State .Blasted}}{{end}}"
+                      stroke-width="{{if or .Blasted .Focused}}2.25{{else}}1.25{{end}}"/>
+                <circle cx="15" cy="20" r="4" fill="{{nodeStroke .State .Blasted}}"/>
+                <text x="26" y="23" class="fill-slate-500 text-[10px] font-semibold uppercase">{{.Kind}}</text>
+                <text x="{{add .W -12}}" y="23" text-anchor="end" class="fill-slate-400 font-mono text-[10px]">{{.Revision}}</text>
+                <text x="14" y="42" class="fill-slate-900 text-[12px] font-semibold dark:fill-slate-100">{{.Label}}</text>
+                <text x="14" y="55" class="fill-slate-500 text-[10px]">{{.State}}{{if and .Blasted (ne .State "Failed")}} · blocked by upstream{{end}}</text>
+              </g>
+              {{- end}}
+            </g>
+          </svg>
+          <div class="pointer-events-none absolute right-3 bottom-3 rounded-lg bg-white/90 px-2.5 py-1 font-mono text-[11px] text-slate-500 ring-1 ring-slate-200 dark:bg-slate-900/90 dark:ring-slate-700" id="topology-zoom-label">100%</div>
+        </div>
+        {{- else}}
+        <div class="rounded-xl border border-slate-200 bg-white p-10 text-center text-sm text-slate-500 dark:border-slate-800 dark:bg-slate-900">
+          No matching Flux objects to graph. <a href="/topology{{$cqs}}" class="font-medium text-indigo-600 hover:underline dark:text-indigo-400">Reset filters</a>
+        </div>
+        {{- end}}
+      </div>
     </div>
     {{- else}}
     <div class="rounded-xl border border-slate-200 bg-white p-10 text-center text-sm text-slate-500 dark:border-slate-800 dark:bg-slate-900">

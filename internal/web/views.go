@@ -30,6 +30,10 @@ type topologyBackend interface {
 	Topology(ctx context.Context, namespace string, onlyFailing bool) *store.TopologyGraph
 }
 
+type topologyFilteredBackend interface {
+	TopologyFiltered(ctx context.Context, f store.TopologyFilter) *store.TopologyGraph
+}
+
 type workloadBackend interface {
 	ControllerHealth(ctx context.Context) ([]store.ControllerStatus, error)
 	WorkloadPods(ctx context.Context, kind, namespace, name string) (*store.WorkloadDetail, error)
@@ -162,21 +166,38 @@ type topologyPage struct {
 	Graph       *store.TopologyGraph
 	Namespace   string
 	Namespaces  []string
+	Query       string
+	Focus       string
 	OnlyFailing bool
+	ShowAll     bool
 }
 
 func (s *Server) handleTopology(w http.ResponseWriter, r *http.Request) {
-	be, info := s.backendFor(r)
-	ns := r.URL.Query().Get("ns")
-	onlyFailing := r.URL.Query().Get("failing") == "1"
+	be, _ := s.backendFor(r)
+	q := r.URL.Query()
+	ns := strings.TrimSpace(q.Get("ns"))
+	query := strings.TrimSpace(q.Get("q"))
+	focus := strings.TrimSpace(q.Get("focus"))
+	onlyFailing := q.Get("failing") == "1"
+	showAll := q.Get("all") == "1"
 
 	tp := topologyPage{
 		navPage:     s.buildNav(r, "topology"),
 		Namespace:   ns,
+		Query:       query,
+		Focus:       focus,
 		OnlyFailing: onlyFailing,
+		ShowAll:     showAll,
 	}
-	_ = info
-	if tb, ok := be.(topologyBackend); ok {
+	if tb, ok := be.(topologyFilteredBackend); ok {
+		tp.Graph = tb.TopologyFiltered(r.Context(), store.TopologyFilter{
+			Namespace:   ns,
+			Query:       query,
+			Focus:       focus,
+			OnlyFailing: onlyFailing,
+			ShowAll:     showAll,
+		})
+	} else if tb, ok := be.(topologyBackend); ok {
 		tp.Graph = tb.Topology(r.Context(), ns, onlyFailing)
 	}
 	tp.Namespaces = s.collectNamespaces(r.Context(), be)
