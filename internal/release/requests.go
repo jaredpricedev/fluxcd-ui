@@ -1,6 +1,7 @@
 package release
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -61,8 +62,12 @@ type Request struct {
 	Digest    string `json:"digest,omitempty"`
 	// PreviousVersion is what the target ran when the request was made.
 	PreviousVersion string `json:"previousVersion,omitempty"`
-	Mode            string `json:"mode"`
-	Pipeline        string `json:"pipeline,omitempty"`
+	// Label and PreviousLabel are what people read for the versions when
+	// they differ from them (see promote.DisplayVersion).
+	Label         string `json:"label,omitempty"`
+	PreviousLabel string `json:"previousLabel,omitempty"`
+	Mode          string `json:"mode"`
+	Pipeline      string `json:"pipeline,omitempty"`
 
 	MinApprovals int       `json:"minApprovals"`
 	Groups       []string  `json:"groups,omitempty"`
@@ -342,3 +347,9 @@ func (rs *Requests) Prune(ctx context.Context, keep time.Duration) error {
 	}
 	return nil
 }
+
+// Shown is what people read for the version (see promote.DisplayVersion).
+func (r Request) Shown() string { return cmp.Or(r.Label, r.Version) }
+
+// PreviousShown is what people read for the version it replaces.
+func (r Request) PreviousShown() string { return cmp.Or(r.PreviousLabel, r.PreviousVersion) }

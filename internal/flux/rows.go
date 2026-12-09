@@ -39,6 +39,7 @@ func describeOCIRepository(o *sourcev1.OCIRepository) Detail {
 	ref := ociRef(o.Spec.Reference)
 	d.Cells = []Cell{{Text: o.Spec.URL}, {Text: ref}}
 	d.Revision = OCIRevision(o)
+	d.Label = OCILabel(o)
 	d.HasArtifact = o.Status.Artifact != nil
 
 	var f fields
@@ -409,4 +410,27 @@ func formatDuration(d time.Duration) string {
 		s = strings.TrimSuffix(s, "0m")
 	}
 	return s
+}
+
+// OCILabel is a readable name of an OCIRepository's artifact, from the OCI
+// annotations it was pushed with: org.opencontainers.image.version (set by
+// helm push), else org.opencontainers.image.revision (set by flux push
+// artifact --revision, such as "1.4.0@sha1:3ea6de0f..." or
+// "main@sha1:3ea6de0f..."), its hash shortened. It names what an
+// environment tag such as "staging" holds; "" when the artifact has neither.
+func OCILabel(o *sourcev1.OCIRepository) string {
+	if o.Status.Artifact == nil {
+		return ""
+	}
+	md := o.Status.Artifact.Metadata
+	if v := strings.TrimSpace(md["org.opencontainers.image.version"]); v != "" {
+		return v
+	}
+	rev := strings.TrimSpace(md["org.opencontainers.image.revision"])
+	if at := strings.LastIndex(rev, "@"); at >= 0 {
+		if colon := strings.Index(rev[at:], ":"); colon >= 0 && len(rev) > at+colon+1+7 {
+			rev = rev[:at+colon+1+7]
+		}
+	}
+	return rev
 }

@@ -131,7 +131,7 @@
             <div class="flex flex-wrap items-center gap-2">
               <span class="rounded-full px-2 py-0.5 text-[11px] font-medium ring-1 ring-inset {{requestStatusClass .Status}}">{{.Status}}</span>
               <span class="font-medium">{{.Target}}</span>
-              <span class="font-mono text-xs">{{or .PreviousVersion "none"}} → <span class="font-semibold text-indigo-600 dark:text-indigo-400">{{.Version}}</span></span>
+              <span class="font-mono text-xs">{{or .PreviousShown "none"}} → <span class="font-semibold text-indigo-600 dark:text-indigo-400">{{.Shown}}</span></span>
               <span class="text-xs text-slate-500">{{.From}} → {{.To}} · {{.Mode}}{{with .Pipeline}} · pipeline {{.}}{{end}}</span>
             </div>
             <p class="text-xs text-slate-500">Requested by <span class="font-medium text-slate-700 dark:text-slate-300">{{.RequestedBy}}</span> <span title="{{timestamp .Created}}">{{ago .Created}} ago</span>
@@ -241,7 +241,7 @@
                   <div class="flex flex-wrap items-center gap-1.5">
                     <span class="size-2 rounded-full {{dotClass $cell.State}}"></span>
                     <button type="button" hx-get="/objects/{{$row.KindID}}/{{$row.Namespace}}/{{$row.Name}}?cluster={{$cell.Cluster}}" hx-target="#drawer" hx-swap="innerHTML"
-                            class="font-mono text-xs font-semibold text-slate-800 hover:text-indigo-600 hover:underline dark:text-slate-100 dark:hover:text-indigo-400">{{or $cell.Version "—"}}</button>
+                            class="font-mono text-xs font-semibold text-slate-800 hover:text-indigo-600 hover:underline dark:text-slate-100 dark:hover:text-indigo-400"{{if ne $cell.Label $cell.Version}} title="tag {{$cell.Version}}"{{end}}>{{or $cell.Label "—"}}</button>
                     {{- if $cell.BumpType}}
                     <span class="rounded-full px-1.5 py-0.5 text-[10px] font-medium ring-1 ring-inset {{bumpClass $cell.BumpType}}">{{$cell.BumpType}} behind</span>
                     {{- end}}
@@ -259,7 +259,7 @@
                           hx-get="/promotions/preview?kind={{$row.KindID}}&ns={{$row.Namespace}}&name={{$row.Name}}&from={{$cell.PromoteFrom}}&to={{$cell.Cluster}}"
                           hx-target="#modal" hx-swap="innerHTML"
                           class="inline-flex items-center gap-1 rounded-lg border border-indigo-300 bg-indigo-50 px-2.5 py-1 text-xs font-medium text-indigo-700 hover:bg-indigo-100 dark:border-indigo-500/30 dark:bg-indigo-500/15 dark:text-indigo-300 dark:hover:bg-indigo-500/25">
-                    Promote {{$cell.PromoteVer}} from {{$cell.PromoteFrom}} →
+                    Promote {{$cell.PromoteLabel}} from {{$cell.PromoteFrom}} →
                   </button>
                   {{- end}}
                   {{- with $cell.Request}}<a href="#promotion-requests" class="block max-w-56 text-[11px] font-medium text-violet-700 hover:underline dark:text-violet-300" data-cell-request>⏳ {{.}}</a>{{end}}
@@ -296,12 +296,12 @@
       <div class="grid grid-cols-2 gap-3 rounded-xl border border-slate-200 bg-slate-50 p-4 dark:border-slate-800 dark:bg-slate-950">
         <div>
           <p class="text-xs text-slate-500">Source ({{.FromCluster}})</p>
-          <p class="mt-0.5 font-mono text-base font-semibold text-emerald-600 dark:text-emerald-400">{{.FromVersion}}</p>
+          <p class="mt-0.5 font-mono text-base font-semibold text-emerald-600 dark:text-emerald-400"{{if ne .FromLabel .FromVersion}} title="tag {{.FromVersion}}"{{end}}>{{.FromLabel}}</p>
           {{- with .FromDigest}}<p class="font-mono text-xs text-slate-400">{{shortRev .}}</p>{{end}}
         </div>
         <div>
           <p class="text-xs text-slate-500">Target ({{.ToCluster}} · {{.ToTier}})</p>
-          <p class="mt-0.5 font-mono text-base font-semibold text-slate-700 dark:text-slate-200">{{or .ToVersion "none"}} → <span class="text-indigo-600 dark:text-indigo-400">{{.FromVersion}}</span></p>
+          <p class="mt-0.5 font-mono text-base font-semibold text-slate-700 dark:text-slate-200">{{or .ToLabel "none"}} → <span class="text-indigo-600 dark:text-indigo-400">{{.FromLabel}}</span></p>
           {{- with .BumpType}}<span class="mt-1 inline-block rounded-full px-2 py-0.5 text-[11px] font-medium ring-1 ring-inset {{bumpClass .}}">{{.}} bump</span>{{end}}
         </div>
       </div>
@@ -318,26 +318,36 @@
         <p><strong>Pipeline {{$.Gate.Stage.Pipeline.Name}}</strong> · stage {{add $.Gate.Stage.Index 1}} of {{len $.Gate.Stage.Pipeline.Stages}}:
           {{range $i, $s := $.Gate.Stage.Pipeline.Stages}}{{if $i}} → {{end}}<span class="font-mono {{if eq $i $.Gate.Stage.Index}}font-bold underline{{end}}">{{$s.Cluster}}</span>{{end}}</p>
         {{- if gt $.Gate.Soak 0}}
-        <p>{{if $.Gate.SoakMet}}✓{{else}}⏳{{end}} Soak: {{$.Gate.SoakStatus .FromVersion .FromCluster}}.</p>
+        <p>{{if $.Gate.SoakMet}}✓{{else}}⏳{{end}} Soak: {{$.Gate.SoakStatusLabel .FromVersion .FromLabel .FromCluster}}.</p>
         {{- end}}
         {{- if $.Gate.NeedsApproval}}
         <p>✋ Needs {{$st.Approval.MinApprovals}} approval{{if gt $st.Approval.MinApprovals 1}}s{{end}}{{with $st.Approval.Groups}} from {{join . ", "}}{{end}}{{if not $st.Approval.AllowSelfApproval}}, by someone other than you{{end}}: promoting opens a request, made once approved{{if gt $.Gate.Soak 0}} and soaked{{end}}.</p>
         {{- end}}
         {{- if not $st.Verify.Disabled}}
-        <p>🩺 After promotion, {{.ToCluster}} must be healthy within {{dur $st.Verify.Timeout.Duration}}{{if $st.Verify.RollbackEnabled}}, or it is rolled back to {{or .ToVersion "the previous version"}}{{end}}.</p>
+        <p>🩺 After promotion, {{.ToCluster}} must be healthy within {{dur $st.Verify.Timeout.Duration}}{{if $st.Verify.RollbackEnabled}}, or it is rolled back to {{or .ToLabel "the previous version"}}{{end}}.</p>
         {{- end}}
       </div>
       {{- end}}
 
+      {{- if and (.Offers "oci-retag") .FromDigest}}
+      <div data-retag-preview>
+        <p class="mb-1.5 text-xs font-semibold tracking-wide text-slate-500 uppercase">Registry change (oci-retag)</p>
+        <p class="rounded-lg border border-slate-200 bg-slate-50 p-3 font-mono text-xs dark:border-slate-800 dark:bg-slate-950">{{.OCIURL}}:<strong>{{.TargetOCITag}}</strong> → {{shortRev .FromDigest}}{{if ne .FromLabel .FromVersion}} ({{.FromLabel}}){{end}}</p>
+        <p class="mt-1 text-xs text-slate-500">The tag {{.ToCluster}} follows is moved to the digest {{.FromCluster}} runs; the OCIRepository in {{.ToCluster}} is not changed, only reconciled.</p>
+      </div>
+      {{- end}}
+      {{- if or (not $.DirectPatch) (.Offers "git-pr")}}
       <div>
-        <p class="mb-1.5 text-xs font-semibold tracking-wide text-slate-500 uppercase">Proposed Target Manifest</p>
+        <p class="mb-1.5 text-xs font-semibold tracking-wide text-slate-500 uppercase">Proposed Target Manifest{{if .Offers "oci-retag"}} (cluster-patch, git-pr){{end}}</p>
         <pre class="max-h-52 overflow-auto rounded-lg border border-slate-200 bg-slate-50 p-3 font-mono text-xs dark:border-slate-800 dark:bg-slate-950">{{.ProposedYAML}}</pre>
       </div>
+      {{- end}}
 
       {{- with $.DirectPatch}}
       <div class="rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200" data-direct-patch-blocked>
         <strong>Applied by Flux:</strong> Kustomization <span class="font-mono">{{.Owner}}</span> applies {{.Target}} in {{.Cluster}}, so a direct patch would be undone at its next reconciliation and is not offered.
-        {{- if $.Plan.AvailableModes}} Promote with one of the modes below.{{else}} Change the version where the Kustomization takes it from (its Git repository or OCI artifact), configure the <code class="font-mono">oci-retag</code> or <code class="font-mono">git-pr</code> promotion mode, or annotate the object <code class="font-mono">kustomize.toolkit.fluxcd.io/reconcile: disabled</code> to change it in the cluster.{{end}}
+        {{- if ne $.Plan.Kind .Target.Kind}} Promote the chart instead: the {{.Target.Kind}} row <span class="font-mono">{{.Target.Namespace}}/{{.Target.Name}}</span> (with <code class="font-mono">oci-retag</code>, each cluster following its own tag), and this {{$.Plan.Kind}} follows it.
+        {{- else if $.Plan.AvailableModes}} Promote with one of the modes below.{{else}} Change the version where the Kustomization takes it from (its Git repository or OCI artifact), configure the <code class="font-mono">oci-retag</code> or <code class="font-mono">git-pr</code> promotion mode, or annotate the object <code class="font-mono">kustomize.toolkit.fluxcd.io/reconcile: disabled</code> to change it in the cluster.{{end}}
       </div>
       {{- end}}
 

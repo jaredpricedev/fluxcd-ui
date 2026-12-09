@@ -64,7 +64,11 @@ func (e *Executor) Execute(ctx context.Context, plan *promote.Plan, mode, user s
 			return "", err
 		}
 		_ = toCl.Store.RequestReconcile(ctx, []store.ObjectRef{ref})
-		detail = fmt.Sprintf("Re-tagged %s:%s -> :%s (%s) and reconciled %s", plan.OCIURL, plan.FromVersion, plan.TargetOCITag, flux.ShortRevision(dig), plan.ToCluster)
+		what := plan.OCIURL + "@" + flux.ShortRevision(dig)
+		if label := cmp.Or(plan.FromLabel, plan.FromVersion); label != "" {
+			what += " (" + label + ")"
+		}
+		detail = fmt.Sprintf("Re-tagged %s as :%s and reconciled %s", what, plan.TargetOCITag, plan.ToCluster)
 	case ModeGitPR:
 		if !e.GitReady() {
 			return "", errors.New("Git PR promotion not configured (--git-provider / --git-token)")

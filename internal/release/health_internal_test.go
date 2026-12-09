@@ -45,3 +45,23 @@ func TestObservedHealthRestartsTheSoakAfterAFailure(t *testing.T) {
 		t.Fatalf("next artifact = %s, want %s", got, next)
 	}
 }
+
+// An environment tag pushed again holds another artifact under the same
+// name: its health must not count for the artifact that was requested.
+func TestGateJudgesTheRequestedDigest(t *testing.T) {
+	g := Gate{Digest: "sha256:a", Source: store.ReleaseStatus{Version: "dev2", Digest: "sha256:a"}}
+	if g.sourceMoved("dev2") {
+		t.Fatal("the source still runs the requested artifact")
+	}
+	g.Source.Digest = "sha256:b"
+	if !g.sourceMoved("dev2") {
+		t.Fatal("dev2 now holds another digest: the source moved on")
+	}
+	g.Source = store.ReleaseStatus{Version: "1.2.0"}
+	if !g.sourceMoved("1.1.0") {
+		t.Fatal("another version: the source moved on")
+	}
+	if (Gate{Source: store.ReleaseStatus{Version: "1.1.0", Digest: "sha256:b"}}).sourceMoved("1.1.0") {
+		t.Fatal("without a requested digest, the version decides")
+	}
+}

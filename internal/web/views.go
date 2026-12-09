@@ -330,12 +330,12 @@ func (s *Server) handlePromoteExecute(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.notifyRequest(r, req, created)
-		msg := fmt.Sprintf("Promotion of %s %s into %s requested: it needs %d approval(s)", req.Target(), req.Version, req.To, req.MinApprovals)
+		msg := fmt.Sprintf("Promotion of %s %s into %s requested: it needs %d approval(s)", req.Target(), req.Shown(), req.To, req.MinApprovals)
 		if len(req.Groups) > 0 {
 			msg += " from " + strings.Join(req.Groups, ", ")
 		}
 		if !created {
-			msg = fmt.Sprintf("A request to promote %s %s into %s is already open (%s).", req.Target(), req.Version, req.To, req.Status)
+			msg = fmt.Sprintf("A request to promote %s %s into %s is already open (%s).", req.Target(), req.Shown(), req.To, req.Status)
 		}
 		w.Header().Set("HX-Refresh", "true")
 		s.render(w, http.StatusAccepted, "toast", toast{Message: msg + "."})
@@ -343,7 +343,7 @@ func (s *Server) handlePromoteExecute(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := s.authorize(authCtx, id, authz.VerbPromote, ref); err != nil {
-		s.recordAudit(r, toCluster, "promote", ref.String(), fmt.Sprintf("%s -> %s (%s)", plan.ToVersion, plan.FromVersion, mode), audit.StatusDenied, err)
+		s.recordAudit(r, toCluster, "promote", ref.String(), fmt.Sprintf("%s -> %s (%s)", plan.ToLabel, plan.FromLabel, mode), audit.StatusDenied, err)
 		s.render(w, http.StatusForbidden, "toast", toast{Error: true, Message: err.Error()})
 		return
 	}
@@ -362,7 +362,7 @@ func (s *Server) handlePromoteExecute(w http.ResponseWriter, r *http.Request) {
 	}
 	gateNote := ""
 	if !gate.SoakMet() {
-		soak := gate.SoakStatus(plan.FromVersion, plan.FromCluster)
+		soak := gate.SoakStatusLabel(plan.FromVersion, plan.FromLabel, plan.FromCluster)
 		if !forceGates {
 			s.render(w, http.StatusConflict, "toast", toast{Error: true, Message: fmt.Sprintf("Pipeline %s: %s.", gate.Stage.Pipeline.Name, soak)})
 			return
@@ -464,7 +464,7 @@ func (s *Server) handleRequestAction(w http.ResponseWriter, r *http.Request) {
 			_, msg, err = rel.Approve(r.Context(), reqID, id, comment)
 		} else {
 			_, err = rel.Reject(r.Context(), reqID, id, comment)
-			msg = "Rejected the promotion of " + req.Target() + " " + req.Version + " into " + req.To + "."
+			msg = "Rejected the promotion of " + req.Target() + " " + req.Shown() + " into " + req.To + "."
 		}
 	case "cancel":
 		_, err = rel.Cancel(r.Context(), reqID, id)

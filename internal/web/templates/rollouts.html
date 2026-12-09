@@ -38,10 +38,10 @@
           <td class="px-4 py-2 whitespace-nowrap">{{template "rollout-phase" .Phase}}</td>
           <td class="px-4 py-2"><span class="text-slate-400">{{.Namespace}}/</span><span class="font-medium">{{.Name}}</span> <span class="text-[10px] text-slate-400">{{.Kind}}</span></td>
           <td class="px-4 py-2 font-mono">{{.Cluster}}</td>
-          <td class="px-4 py-2 font-mono whitespace-nowrap">{{or .PreviousVersion "none"}} → <span class="font-semibold">{{.Version}}</span></td>
+          <td class="px-4 py-2 font-mono whitespace-nowrap">{{or .PreviousShown "none"}} → <span class="font-semibold">{{.Shown}}</span></td>
           <td class="px-4 py-2 whitespace-nowrap">{{.Trigger}}{{if .Pipeline}} <span class="text-slate-400">· {{.Pipeline}}</span>{{end}}<br><span class="text-slate-400">{{.By}}</span></td>
           <td class="px-4 py-2 whitespace-nowrap" title="{{timestamp .Started}}">{{ago .Started}} ago</td>
-          <td class="max-w-xl px-4 py-2 text-slate-600 dark:text-slate-400">{{.Message}}{{if and .Active .Rollback}} <span class="text-slate-400">(rolls back to {{.PreviousVersion}} on failure)</span>{{end}}</td>
+          <td class="max-w-xl px-4 py-2 text-slate-600 dark:text-slate-400">{{.Message}}{{if and .Active .Rollback}} <span class="text-slate-400">(rolls back to {{.PreviousShown}} on failure)</span>{{end}}</td>
         </tr>
         {{- end}}
       </tbody>

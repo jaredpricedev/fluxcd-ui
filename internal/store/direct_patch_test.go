@@ -92,3 +92,35 @@ func TestChartSourceDigestIsTheManifestDigest(t *testing.T) {
 		t.Fatalf("ChartSourceDigest = %s, want the manifest digest %s", got, manifest)
 	}
 }
+
+// A HelmRelease's chart source may follow an environment tag ("dev1"):
+// helm-controller then reports the chart's own version, with the start of
+// the artifact's digest appended. Values from the lab.
+func TestAppliedChartJudgesEnvironmentTagsByDigest(t *testing.T) {
+	oci := func(tag, digest string) *sourcev1.OCIRepository {
+		return &sourcev1.OCIRepository{
+			Spec:   sourcev1.OCIRepositorySpec{Reference: &sourcev1.OCIRepositoryRef{Tag: tag}},
+			Status: sourcev1.OCIRepositoryStatus{Artifact: &fluxmeta.Artifact{Revision: tag + "@" + digest}},
+		}
+	}
+	const d680 = "sha256:d0ab3dd8da70464bb7b81a882d7ff94ac91a1fd6a35c88473f489200ec3afd08"
+	const d671 = "sha256:3f68101cada19cff8ded9b5bd8a3e1e2f9c1e6f1cbd0a1d2c3b4a5968778695a"
+	tests := []struct {
+		hrRev string
+		src   *sourcev1.OCIRepository
+		want  bool
+	}{
+		{"6.8.0+d0ab3dd8da70", oci("dev1", d680), true},
+		{"6.7.1+3f68101cada1", oci("dev1", d680), false}, // still on the previous chart
+		{"6.8.0+d0ab3dd8da70", oci("6.8.0", d680), true},
+		{"6.8.0", oci("6.8.0", d680), true}, // no digest reported: the version decides
+		{"6.7.1", oci("6.8.0", d680), false},
+		{"1.0.0+build.1", oci("1.0.0_build.1", d671), true},
+		{"", oci("dev1", d680), false},
+	}
+	for _, tt := range tests {
+		if got := appliedChart(tt.hrRev, tt.src); got != tt.want {
+			t.Errorf("appliedChart(%q, %s) = %v, want %v", tt.hrRev, tt.src.Status.Artifact.Revision, got, tt.want)
+		}
+	}
+}

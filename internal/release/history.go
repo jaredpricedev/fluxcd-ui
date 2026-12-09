@@ -1,6 +1,7 @@
 package release
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -34,9 +35,13 @@ type Deployment struct {
 	Version         string `json:"version"`
 	Digest          string `json:"digest,omitempty"`
 	PreviousVersion string `json:"previousVersion,omitempty"`
-	Mode            string `json:"mode"`
-	Trigger         string `json:"trigger"` // manual, approval, auto, rollback
-	By              string `json:"by"`
+	// Label and PreviousLabel are what people read for the versions when
+	// they differ from them (see promote.DisplayVersion).
+	Label         string `json:"label,omitempty"`
+	PreviousLabel string `json:"previousLabel,omitempty"`
+	Mode          string `json:"mode"`
+	Trigger       string `json:"trigger"` // manual, approval, auto, rollback
+	By            string `json:"by"`
 
 	// LeadStart is when the version was first seen anywhere in the fleet,
 	// the start of its lead time for changes.
@@ -184,3 +189,17 @@ func (h *History) FirstSeen(ctx context.Context, obj, version string) time.Time 
 	}
 	return doc[obj][version]
 }
+
+// labelOf is the label to record for a version: "" when it is the version.
+func labelOf(version, label string) string {
+	if label == version {
+		return ""
+	}
+	return label
+}
+
+// Shown is what people read for the deployed version.
+func (d Deployment) Shown() string { return cmp.Or(d.Label, d.Version) }
+
+// PreviousShown is what people read for the version it replaced.
+func (d Deployment) PreviousShown() string { return cmp.Or(d.PreviousLabel, d.PreviousVersion) }

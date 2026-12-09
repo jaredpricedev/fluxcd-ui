@@ -164,9 +164,7 @@ func (s *Store) consumerStatus(ctx context.Context, oci *sourcev1.OCIRepository,
 				if r == nil || r.Kind != sourcev1.OCIRepositoryKind || r.Name != oci.Name || cmp.Or(r.Namespace, hr.Namespace) != oci.Namespace {
 					continue
 				}
-				ver, _ := SplitVersion(flux.OCIRevision(oci))
-				applied := sameVersion(hr.Status.LastAttemptedRevision, ver)
-				check("HelmRelease", hr.Namespace, hr.Name, hr, hk, applied)
+				check("HelmRelease", hr.Namespace, hr.Name, hr, hk, appliedChart(hr.Status.LastAttemptedRevision, oci))
 			}
 		}
 	}
@@ -184,6 +182,32 @@ func (s *Store) consumerStatus(ctx context.Context, oci *sourcev1.OCIRepository,
 		}
 	}
 	slices.Sort(rs.Pending)
+}
+
+// appliedChart reports whether a HelmRelease taking its chart from oci
+// (spec.chartRef) has applied oci's artifact. helm-controller reports the
+// chart's own version with the start of the artifact's digest appended
+// (6.8.0+d0ab3dd8da70); when it does, the digest decides, so a source that
+// follows an environment tag ("staging", not the chart's version) is judged
+// too. Otherwise the chart version must be the tag.
+func appliedChart(hrRevision string, oci *sourcev1.OCIRepository) bool {
+	ver, digest := SplitVersion(flux.OCIRevision(oci))
+	if v, _ := SplitVersion(hrRevision); v != "" && digest != "" {
+		if short := chartDigestSuffix(v); short != "" {
+			_, hex, _ := strings.Cut(digest, ":")
+			return strings.HasPrefix(hex, short)
+		}
+	}
+	return sameVersion(hrRevision, ver)
+}
+
+// chartDigestSuffix returns the digest helm-controller appends to a chart
+// version (see StripChartDigest), or "".
+func chartDigestSuffix(version string) string {
+	if base := StripChartDigest(version); base != version {
+		return version[len(base)+1:]
+	}
+	return ""
 }
 
 // sameVersion compares a chart version Helm reports with an OCI tag, which

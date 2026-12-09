@@ -27,3 +27,27 @@ func TestOCIRevisionNamesThePinnedTag(t *testing.T) {
 		}
 	}
 }
+
+func TestOCILabelNamesWhatAnEnvironmentTagHolds(t *testing.T) {
+	art := func(md map[string]string) *sourcev1.OCIRepository {
+		return &sourcev1.OCIRepository{Status: sourcev1.OCIRepositoryStatus{Artifact: &meta.Artifact{Metadata: md}}}
+	}
+	tests := []struct {
+		o    *sourcev1.OCIRepository
+		want string
+	}{
+		{&sourcev1.OCIRepository{}, ""},
+		{art(nil), ""},
+		// helm push records the chart version
+		{art(map[string]string{"org.opencontainers.image.version": "6.8.0", "org.opencontainers.image.revision": "main@sha1:3ea6de0f398c"}), "6.8.0"},
+		// flux push artifact --revision, the commit shortened
+		{art(map[string]string{"org.opencontainers.image.revision": "1.1.0@sha1:3ea6de0f398c8396e221362c32a342cb28384c9f"}), "1.1.0@sha1:3ea6de0"},
+		{art(map[string]string{"org.opencontainers.image.revision": "main@sha1:3ea6de0f398c8396e221362c32a342cb28384c9f"}), "main@sha1:3ea6de0"},
+		{art(map[string]string{"org.opencontainers.image.revision": "v2"}), "v2"},
+	}
+	for _, tt := range tests {
+		if got := OCILabel(tt.o); got != tt.want {
+			t.Errorf("OCILabel(%v) = %q, want %q", tt.o.Status.Artifact, got, tt.want)
+		}
+	}
+}

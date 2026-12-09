@@ -22,21 +22,23 @@ import (
 
 // Cell represents one workload's deployed version in a single cluster.
 type Cell struct {
-	Cluster     string
-	Tier        string
-	Present     bool
-	Version     string // SemVer / tag e.g. "6.15.0"
-	Digest      string // sha256:... when available
-	Revision    string // full Flux revision
-	RefSpec     string // configured ref e.g. "semver 6.x" or "tag staging"
-	OCIURL      string // oci://ghcr.io/org/app
-	State       flux.State
-	Frozen      bool
-	Behind      bool
-	BumpType    string // "", "patch", "minor", "major", "digest"
-	PromoteFrom string // upstream cluster name that can promote into this cell
-	PromoteVer  string // version available from PromoteFrom
-	PromoteDig  string // digest available from PromoteFrom
+	Cluster      string
+	Tier         string
+	Present      bool
+	Version      string // SemVer / tag e.g. "6.15.0"
+	Label        string // what to show for the version (see DisplayVersion)
+	Digest       string // sha256:... when available
+	Revision     string // full Flux revision
+	RefSpec      string // configured ref e.g. "semver 6.x" or "tag staging"
+	OCIURL       string // oci://ghcr.io/org/app
+	State        flux.State
+	Frozen       bool
+	Behind       bool
+	BumpType     string // "", "patch", "minor", "major", "digest"
+	PromoteFrom  string // upstream cluster name that can promote into this cell
+	PromoteVer   string // version available from PromoteFrom
+	PromoteLabel string // its label (see DisplayVersion)
+	PromoteDig   string // digest available from PromoteFrom
 
 	// Release pipeline annotations (set by the release service).
 	Pipeline     string // pipeline the object follows into this cluster
@@ -72,19 +74,23 @@ type Matrix struct {
 
 // Plan previews a single promotion from one cluster to another.
 type Plan struct {
-	KindID         string
-	Kind           string
-	Namespace      string
-	Name           string
-	FromCluster    string
-	ToCluster      string
-	ToTier         string
-	ToFrozen       bool
-	OCIURL         string
-	FromVersion    string
-	FromDigest     string
-	ToVersion      string
-	ToDigest       string
+	KindID      string
+	Kind        string
+	Namespace   string
+	Name        string
+	FromCluster string
+	ToCluster   string
+	ToTier      string
+	ToFrozen    bool
+	OCIURL      string
+	FromVersion string
+	FromDigest  string
+	ToVersion   string
+	ToDigest    string
+	// FromLabel and ToLabel are what to show for the versions: the version,
+	// or what an environment tag holds (see DisplayVersion).
+	FromLabel      string
+	ToLabel        string
 	TargetOCITag   string
 	BumpType       string // patch, minor, major, digest
 	GitRepo        string
@@ -108,6 +114,7 @@ func BuildMatrix(ctx context.Context, mgr *cluster.Manager, ociReady, gitReady b
 		kindID, kind, ns, name string
 		ociURL, refSpec        string
 		version, digest, rev   string
+		label                  string
 		state                  flux.State
 	}
 
@@ -135,7 +142,7 @@ func BuildMatrix(ctx context.Context, mgr *cluster.Manager, ociReady, gitReady b
 					}
 					it := rawItem{
 						kindID: k.ID, kind: k.GVK.Kind, ns: r.Namespace, name: r.Name,
-						ociURL: ociURL, refSpec: refSpec, version: ver, digest: dig, rev: r.Revision, state: r.Status.State,
+						ociURL: ociURL, refSpec: refSpec, version: ver, digest: dig, rev: r.Revision, label: r.Label, state: r.Status.State,
 					}
 					items[key] = it
 					if _, exists := allKeys[key]; !exists {
@@ -189,6 +196,7 @@ func BuildMatrix(ctx context.Context, mgr *cluster.Manager, ociReady, gitReady b
 			if it, ok := perCluster[info.Name][key]; ok {
 				cell.Present = true
 				cell.Version = it.version
+				cell.Label = DisplayVersion(it.version, it.label)
 				cell.Digest = it.digest
 				cell.Revision = it.rev
 				cell.RefSpec = it.refSpec
@@ -220,6 +228,7 @@ func BuildMatrix(ctx context.Context, mgr *cluster.Manager, ociReady, gitReady b
 				cur.BumpType = bump
 				cur.PromoteFrom = prev.Cluster
 				cur.PromoteVer = prev.Version
+				cur.PromoteLabel = prev.Label
 				cur.PromoteDig = prev.Digest
 				m.PendingPromotes++
 			}
@@ -279,6 +288,15 @@ func PlanVersion(ctx context.Context, mgr *cluster.Manager, kindID, namespace, n
 		return nil, fmt.Errorf("reading target %s %s/%s in %s: %w", k.GVK.Kind, namespace, name, toCluster, err)
 	}
 	toVer, toDig := splitOCIVersionDigest(toDet.Revision)
+	fromLabel := fromVer
+	if fromCl, ok := mgr.Get(fromCluster); ok && fromCl.Store != nil {
+		// The source's label holds while it still runs the artifact.
+		if fromDet, err := fromCl.Store.Get(ctx, k, namespace, name); err == nil {
+			if v, d := splitOCIVersionDigest(fromDet.Revision); v == fromVer && d == fromDig {
+				fromLabel = DisplayVersion(fromVer, fromDet.Label)
+			}
+		}
+	}
 	if ociURL == "" && len(toDet.Cells) > 0 && strings.HasPrefix(toDet.Cells[0].Text, "oci://") {
 		ociURL = toDet.Cells[0].Text
 	}
@@ -297,6 +315,8 @@ func PlanVersion(ctx context.Context, mgr *cluster.Manager, kindID, namespace, n
 		FromDigest:   fromDig,
 		ToVersion:    toVer,
 		ToDigest:     toDig,
+		FromLabel:    fromLabel,
+		ToLabel:      DisplayVersion(toVer, toDet.Label),
 		TargetOCITag: cmp.Or(toCl.Config.OCITag, toCl.Config.Tier),
 		BumpType:     ClassifyBump(toVer, fromVer, toDig, fromDig),
 		GitRepo:      toCl.Config.GitRepo,
@@ -357,6 +377,9 @@ spec:
 	return plan, nil
 }
 
+// Offers reports whether the plan can be carried out in mode.
+func (p *Plan) Offers(mode string) bool { return slices.Contains(p.AvailableModes, mode) }
+
 // freezeExempt reports whether an object is annotated to be exempt from
 // freezes.
 func freezeExempt(ctx context.Context, st *store.Store, k flux.Kind, namespace, name string) bool {
@@ -407,6 +430,21 @@ func ClassifyBump(curVer, candVer, curDig, candDig string) string {
 		return "digest"
 	}
 	return ""
+}
+
+// DisplayVersion is what to show for an artifact's version: the version
+// itself, unless it is a tag naming an environment (such as "staging",
+// which each promotion moves) rather than a version, and the artifact
+// carries a readable label (flux.OCILabel), such as "1.4.0" or
+// "main@sha1:3ea6de0". The version and digest stay the artifact's identity.
+func DisplayVersion(version, label string) string {
+	if label == "" || version == "" {
+		return version
+	}
+	if _, err := parseLooseSemVer(version); err == nil {
+		return version
+	}
+	return label
 }
 
 // CompareVersions orders two versions by SemVer when both parse, and as

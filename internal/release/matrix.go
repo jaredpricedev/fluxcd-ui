@@ -109,5 +109,5 @@ func requestNote(r Request) string {
 	if r.Status == RequestApproved {
 		return r.Version + " approved: waiting for its soak or the freeze to end"
 	}
-	return fmt.Sprintf("%s awaiting approval %d/%d", r.Version, len(r.ApprovedBy()), r.MinApprovals)
+	return fmt.Sprintf("%s awaiting approval %d/%d", r.Shown(), len(r.ApprovedBy()), r.MinApprovals)
 }

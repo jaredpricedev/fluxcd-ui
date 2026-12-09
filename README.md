@@ -181,7 +181,7 @@ With `POD_NAMESPACE` set (the chart does), the audit trail, promotion requests, 
 
 ### Promoting HelmReleases that use `chartRef`
 
-When a HelmRelease takes its chart from `spec.chartRef` → `OCIRepository`, a cluster-patch promotion re-points that OCIRepository's tag (SemVer `+` becomes `_`, as in OCI tags) instead of setting `spec.chart.spec.version`. If the target object carries `kustomize.toolkit.fluxcd.io/*` labels, the preview warns that Flux will revert a direct patch, and recommends the GitOps PR mode.
+When a HelmRelease takes its chart from `spec.chartRef` → `OCIRepository`, a cluster-patch promotion re-points that OCIRepository's tag (SemVer `+` becomes `_`, as in OCI tags) instead of setting `spec.chart.spec.version`. If that OCIRepository is applied by a Kustomization, the direct patch is refused (see [Objects that a Kustomization applies](#objects-that-a-kustomization-applies)): promote the OCIRepository's row with `oci-retag` instead, and the HelmReleases consuming it follow.
 
 ## Notifications
 

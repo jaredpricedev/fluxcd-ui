@@ -119,3 +119,19 @@ func TestPinDigestInYAML(t *testing.T) {
 		t.Errorf("a tag pushed again must change the manifest: %s", got)
 	}
 }
+
+func TestDisplayVersionShowsWhatAnEnvironmentTagHolds(t *testing.T) {
+	tests := []struct{ version, label, want string }{
+		{"1.4.0", "", "1.4.0"},
+		{"1.4.0", "main@sha1:3ea6de0", "1.4.0"}, // a version tag is the version
+		{"v1.4.0", "1.4.0@sha1:3ea6de0", "v1.4.0"},
+		{"staging", "1.4.0@sha1:3ea6de0", "1.4.0@sha1:3ea6de0"},
+		{"staging", "", "staging"},
+		{"", "1.4.0", ""},
+	}
+	for _, tt := range tests {
+		if got := DisplayVersion(tt.version, tt.label); got != tt.want {
+			t.Errorf("DisplayVersion(%q, %q) = %q, want %q", tt.version, tt.label, got, tt.want)
+		}
+	}
+}

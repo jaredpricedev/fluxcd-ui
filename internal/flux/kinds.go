@@ -40,8 +40,11 @@ type Row struct {
 	Name      string
 	Cells     []Cell // one per Kind.Columns
 	Revision  string // full revision; shortened at render time
-	Status    Status
-	Updated   time.Time
+	// Label is a readable name of a source's artifact, from the annotations
+	// it was pushed with (OCIRepositories only; see OCILabel).
+	Label   string
+	Status  Status
+	Updated time.Time
 	// Pending reports a reconciliation that was requested but not yet
 	// handled by the controller.
 	Pending bool

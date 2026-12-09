@@ -59,18 +59,18 @@ func (s *Server) notifyUnfreeze(r *http.Request, name string, resumed int) {
 func (s *Server) notifyPromotion(r *http.Request, plan *promote.Plan, mode, detail string, err error) {
 	ev := notify.Event{
 		Type:    notify.TypePromotion,
-		Title:   fmt.Sprintf("Promoted %s %s/%s %s to %s", plan.Kind, plan.Namespace, plan.Name, plan.FromVersion, plan.ToCluster),
+		Title:   fmt.Sprintf("Promoted %s %s/%s %s to %s", plan.Kind, plan.Namespace, plan.Name, plan.FromLabel, plan.ToCluster),
 		Text:    detail,
 		Cluster: plan.ToCluster, Tier: plan.ToTier,
 		Kind: plan.Kind, Namespace: plan.Namespace, Name: plan.Name,
-		Version: plan.FromVersion,
+		Version: plan.FromLabel,
 		By:      cmp.Or(s.identity(r).User, "anonymous"),
 		Link:    notify.ObjectLink(plan.ToCluster, plan.KindID, plan.Namespace, plan.Name),
-		Fields:  map[string]string{"From": plan.FromCluster, "Previous version": plan.ToVersion, "Mode": mode},
+		Fields:  map[string]string{"From": plan.FromCluster, "Previous version": plan.ToLabel, "Mode": mode},
 	}
 	if err != nil {
 		ev.Type = notify.TypePromotionFailed
-		ev.Title = fmt.Sprintf("Promotion of %s %s/%s %s to %s failed", plan.Kind, plan.Namespace, plan.Name, plan.FromVersion, plan.ToCluster)
+		ev.Title = fmt.Sprintf("Promotion of %s %s/%s %s to %s failed", plan.Kind, plan.Namespace, plan.Name, plan.FromLabel, plan.ToCluster)
 		ev.Text = err.Error()
 	}
 	s.notify(ev)
@@ -82,7 +82,7 @@ func (s *Server) notifyRequest(r *http.Request, req release.Request, created boo
 		return
 	}
 	ev := requestEvent(req, notify.TypeRequest, cmp.Or(s.identity(r).User, req.RequestedBy))
-	ev.Title = fmt.Sprintf("Promotion of %s %s into %s requested", req.Target(), req.Version, req.To)
+	ev.Title = fmt.Sprintf("Promotion of %s %s into %s requested", req.Target(), req.Shown(), req.To)
 	ev.Text = fmt.Sprintf("Needs %d approval(s).", req.MinApprovals)
 	s.notify(ev)
 }
@@ -94,10 +94,10 @@ func (s *Server) notifyRequestAction(r *http.Request, req release.Request, actio
 	switch action {
 	case "approve":
 		ev.Type = notify.TypeApproval
-		ev.Title = fmt.Sprintf("%s approved the promotion of %s %s into %s", cmp.Or(ev.By, "Someone"), req.Target(), req.Version, req.To)
+		ev.Title = fmt.Sprintf("%s approved the promotion of %s %s into %s", cmp.Or(ev.By, "Someone"), req.Target(), req.Shown(), req.To)
 	case "reject":
 		ev.Type = notify.TypeRejection
-		ev.Title = fmt.Sprintf("%s rejected the promotion of %s %s into %s", cmp.Or(ev.By, "Someone"), req.Target(), req.Version, req.To)
+		ev.Title = fmt.Sprintf("%s rejected the promotion of %s %s into %s", cmp.Or(ev.By, "Someone"), req.Target(), req.Shown(), req.To)
 	default:
 		return
 	}

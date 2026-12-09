@@ -105,6 +105,15 @@ type Gate struct {
 	// HealthyFor is how long the version has been healthy in the source.
 	HealthyFor time.Duration
 	Frozen     bool
+	// Digest is the digest promoted, when known: the source must still run
+	// it for its health to count.
+	Digest string
+}
+
+// sourceMoved reports whether the source no longer runs the promoted
+// artifact: another version, or the same tag holding another digest.
+func (g Gate) sourceMoved(version string) bool {
+	return g.Source.Version != version || g.Digest != "" && g.Source.Digest != "" && g.Source.Digest != g.Digest
 }
 
 // InPipeline reports whether the target is a pipeline stage.
@@ -129,19 +138,25 @@ func (g Gate) SoakRemaining() time.Duration { return max(0, g.Soak()-g.HealthyFo
 
 // SoakStatus describes the soak in one sentence.
 func (g Gate) SoakStatus(version, from string) string {
+	return g.SoakStatusLabel(version, version, from)
+}
+
+// SoakStatusLabel is SoakStatus naming the version by its label (see
+// promote.DisplayVersion).
+func (g Gate) SoakStatusLabel(version, label, from string) string {
 	switch {
 	case g.Soak() <= 0:
 		return ""
 	case g.SourceErr != nil:
-		return fmt.Sprintf("cannot judge %s in %s: %v", version, from, g.SourceErr)
-	case g.Source.Version != version:
-		return fmt.Sprintf("%s no longer runs %s (it runs %s)", from, version, cmp.Or(g.Source.Version, "nothing"))
+		return fmt.Sprintf("cannot judge %s in %s: %v", label, from, g.SourceErr)
+	case g.sourceMoved(version):
+		return fmt.Sprintf("%s no longer runs %s (it runs %s)", from, label, cmp.Or(artifactLabel(g.Source.Version, g.Source.Digest), "nothing"))
 	case !g.Source.Healthy():
-		return fmt.Sprintf("%s is not healthy in %s: %s", version, from, g.Source.Summary())
+		return fmt.Sprintf("%s is not healthy in %s: %s", label, from, g.Source.Summary())
 	case g.SoakMet():
-		return fmt.Sprintf("%s has been healthy in %s for %s (soak %s)", version, from, roundDur(g.HealthyFor), roundDur(g.Soak()))
+		return fmt.Sprintf("%s has been healthy in %s for %s (soak %s)", label, from, roundDur(g.HealthyFor), roundDur(g.Soak()))
 	default:
-		return fmt.Sprintf("%s has been healthy in %s for %s of the required %s", version, from, roundDur(g.HealthyFor), roundDur(g.Soak()))
+		return fmt.Sprintf("%s has been healthy in %s for %s of the required %s", label, from, roundDur(g.HealthyFor), roundDur(g.Soak()))
 	}
 }
 
@@ -170,7 +185,7 @@ func roundDur(d time.Duration) string {
 }
 
 // sourceHealth reports how long version has been healthy in cluster.
-func (s *Service) sourceHealth(ctx context.Context, kindID, ns, name, clusterName, version string) (store.ReleaseStatus, time.Duration, error) {
+func (s *Service) sourceHealth(ctx context.Context, kindID, ns, name, clusterName, version, digest string) (store.ReleaseStatus, time.Duration, error) {
 	cl, ok := s.Clusters.Get(clusterName)
 	if !ok || cl.Store == nil {
 		return store.ReleaseStatus{}, 0, fmt.Errorf("cluster %q unavailable", clusterName)
@@ -180,7 +195,7 @@ func (s *Service) sourceHealth(ctx context.Context, kindID, ns, name, clusterNam
 		return rs, 0, err
 	}
 	since := s.observeHealth(kindID+"/"+ns+"/"+name, clusterName, rs)
-	if rs.Version != version || since.IsZero() {
+	if rs.Version != version || digest != "" && rs.Digest != "" && rs.Digest != digest || since.IsZero() {
 		return rs, 0, nil
 	}
 	return rs, max(0, s.now().Sub(since)), nil
@@ -224,14 +239,14 @@ func (s *Service) observeHealth(obj, clusterName string, rs store.ReleaseStatus)
 
 // Gate evaluates the gates of a promotion.
 func (s *Service) Gate(ctx context.Context, plan *promote.Plan) Gate {
-	g := Gate{Frozen: plan.ToFrozen}
+	g := Gate{Frozen: plan.ToFrozen, Digest: plan.FromDigest}
 	ref, ok := s.StageOf(ctx, plan.KindID, plan.Kind, plan.Namespace, plan.Name, plan.ToCluster)
 	if !ok {
 		return g
 	}
 	g.Stage = ref
 	if ref.Stage().Soak.Duration > 0 {
-		g.Source, g.HealthyFor, g.SourceErr = s.sourceHealth(ctx, plan.KindID, plan.Namespace, plan.Name, plan.FromCluster, plan.FromVersion)
+		g.Source, g.HealthyFor, g.SourceErr = s.sourceHealth(ctx, plan.KindID, plan.Namespace, plan.Name, plan.FromCluster, plan.FromVersion, plan.FromDigest)
 	}
 	return g
 }
@@ -257,6 +272,8 @@ func (s *Service) Request(ctx context.Context, plan *promote.Plan, mode string, 
 		Version:         plan.FromVersion,
 		Digest:          plan.FromDigest,
 		PreviousVersion: plan.ToVersion,
+		Label:           labelOf(plan.FromVersion, plan.FromLabel),
+		PreviousLabel:   labelOf(plan.ToVersion, plan.ToLabel),
 		Mode:            cmp.Or(mode, st.Mode),
 		Pipeline:        g.Stage.Pipeline.Name,
 		MinApprovals:    st.Approval.MinApprovals,
@@ -270,7 +287,7 @@ func (s *Service) Request(ctx context.Context, plan *promote.Plan, mode string, 
 	}
 	if created {
 		s.audit(req.RequestedBy, requester.Groups, req.To, "request-promotion", req.Target(),
-			fmt.Sprintf("Requested %s -> %s from %s (%s); needs %d approval(s)%s", cmp.Or(req.PreviousVersion, "none"), req.Version, req.From, req.Mode, req.MinApprovals, groupsNote(req.Groups)),
+			fmt.Sprintf("Requested %s -> %s from %s (%s); needs %d approval(s)%s", cmp.Or(req.PreviousShown(), "none"), req.Shown(), req.From, req.Mode, req.MinApprovals, groupsNote(req.Groups)),
 			audit.StatusOK, nil)
 	}
 	return req, created, nil
@@ -292,7 +309,7 @@ func (s *Service) Approve(ctx context.Context, reqID string, id authz.Identity, 
 		return req, "", err
 	}
 	s.audit(id.User, id.Groups, req.To, "approve", req.Target(),
-		fmt.Sprintf("Approved request %s (%s -> %s, %d/%d)", req.ID, req.From, req.Version, len(req.Approvals), req.MinApprovals), audit.StatusOK, nil)
+		fmt.Sprintf("Approved request %s (%s -> %s, %d/%d)", req.ID, req.From, req.Shown(), len(req.Approvals), req.MinApprovals), audit.StatusOK, nil)
 	if req.Status != RequestApproved {
 		return req, fmt.Sprintf("Approved (%d of %d approvals).", len(req.Approvals), req.MinApprovals), nil
 	}
@@ -304,7 +321,7 @@ func (s *Service) Approve(ctx context.Context, reqID string, id authz.Identity, 
 func (s *Service) Reject(ctx context.Context, reqID string, id authz.Identity, comment string) (Request, error) {
 	req, err := s.Requests.Reject(ctx, reqID, id, comment)
 	if err == nil {
-		s.audit(id.User, id.Groups, req.To, "reject", req.Target(), fmt.Sprintf("Rejected request %s (%s -> %s): %s", req.ID, req.From, req.Version, cmp.Or(comment, "no reason given")), audit.StatusOK, nil)
+		s.audit(id.User, id.Groups, req.To, "reject", req.Target(), fmt.Sprintf("Rejected request %s (%s -> %s): %s", req.ID, req.From, req.Shown(), cmp.Or(comment, "no reason given")), audit.StatusOK, nil)
 	}
 	return req, err
 }
@@ -313,7 +330,7 @@ func (s *Service) Reject(ctx context.Context, reqID string, id authz.Identity, c
 func (s *Service) Cancel(ctx context.Context, reqID string, id authz.Identity) (Request, error) {
 	req, err := s.Requests.Cancel(ctx, reqID, id)
 	if err == nil {
-		s.audit(id.User, id.Groups, req.To, "cancel-request", req.Target(), fmt.Sprintf("Cancelled request %s (%s)", req.ID, req.Version), audit.StatusOK, nil)
+		s.audit(id.User, id.Groups, req.To, "cancel-request", req.Target(), fmt.Sprintf("Cancelled request %s (%s)", req.ID, req.Shown()), audit.StatusOK, nil)
 	}
 	return req, err
 }
@@ -329,9 +346,13 @@ func (s *Service) TryExecute(ctx context.Context, req Request) (Request, string,
 		_ = s.Requests.SetWaiting(ctx, req.ID, err.Error())
 		return req, "Approved; waiting: " + err.Error(), nil
 	}
-	if plan.ToVersion == req.Version && (req.Digest == "" || plan.ToDigest == "" || plan.ToDigest == req.Digest) {
-		req, err = s.Requests.Finish(ctx, req.ID, req.To+" already runs "+req.Version, false)
-		return req, "Approved; " + req.To + " already runs " + req.Version + ".", err
+	plan.FromLabel = req.Shown()
+	// Already there: the same version, or the same digest under another tag
+	// (an environment tag moved by oci-retag).
+	if plan.ToVersion == req.Version && (req.Digest == "" || plan.ToDigest == "" || plan.ToDigest == req.Digest) ||
+		req.Digest != "" && plan.ToDigest == req.Digest {
+		req, err = s.Requests.Finish(ctx, req.ID, req.To+" already runs "+req.Shown(), false)
+		return req, "Approved; " + req.To + " already runs " + req.Shown() + ".", err
 	}
 	if plan.ToFrozen {
 		why := "waiting for the freeze on " + req.To + " to end"
@@ -339,10 +360,11 @@ func (s *Service) TryExecute(ctx context.Context, req Request) (Request, string,
 		return req, "Approved; " + why + ".", nil
 	}
 	g := s.Gate(ctx, plan)
-	// Soak is judged while the source still runs the version: once it moved
-	// on, the version is the one the approvers approved, and is made.
-	if g.Soak() > 0 && g.SourceErr == nil && g.Source.Version == req.Version && !g.SoakMet() {
-		why := g.SoakStatus(req.Version, req.From)
+	// Soak is judged while the source still runs the artifact: once it moved
+	// on (another version, or the same tag holding another digest), the
+	// artifact is the one the approvers approved, and is made.
+	if g.Soak() > 0 && g.SourceErr == nil && !g.sourceMoved(req.Version) && !g.SoakMet() {
+		why := g.SoakStatusLabel(req.Version, req.Shown(), req.From)
 		_ = s.Requests.SetWaiting(ctx, req.ID, why)
 		return req, "Approved; " + why + ".", nil
 	}
@@ -354,7 +376,7 @@ func (s *Service) TryExecute(ctx context.Context, req Request) (Request, string,
 		s.audit(by, nil, req.To, "promote", req.Target(), "Approved request "+req.ID, audit.StatusError, execErr)
 		s.emit(Event{
 			Type: EventPromotionFailed, Severity: "error",
-			Title: fmt.Sprintf("Approved promotion of %s %s to %s failed", req.Name, req.Version, req.To), Text: execErr.Error(),
+			Title: fmt.Sprintf("Approved promotion of %s %s to %s failed", req.Name, req.Shown(), req.To), Text: execErr.Error(),
 			Cluster: req.To, Tier: req.ToTier, Kind: req.Kind, Namespace: req.Namespace, Name: req.Name, Version: req.Version, By: by,
 		})
 		return req, "", errors.Join(fmt.Errorf("promotion failed: %w", execErr), err)
@@ -363,7 +385,7 @@ func (s *Service) TryExecute(ctx context.Context, req Request) (Request, string,
 	s.audit(by, nil, req.To, "promote", req.Target(), "Approved request "+req.ID+": "+detail, audit.StatusOK, nil)
 	s.emit(Event{
 		Type: EventPromotion, Severity: "info",
-		Title: fmt.Sprintf("Promoted %s %s to %s", req.Name, req.Version, req.To), Text: "Approved request " + req.ID + ": " + detail,
+		Title: fmt.Sprintf("Promoted %s %s to %s", req.Name, req.Shown(), req.To), Text: "Approved request " + req.ID + ": " + detail,
 		Cluster: req.To, Tier: req.ToTier, Kind: req.Kind, Namespace: req.Namespace, Name: req.Name, Version: req.Version, By: by,
 	})
 	s.Promoted(ctx, plan, req.Mode, TriggerApproval, by)
@@ -392,6 +414,7 @@ func (s *Service) record(ctx context.Context, plan *promote.Plan, mode, trigger,
 		KindID: plan.KindID, Kind: plan.Kind, Namespace: plan.Namespace, Name: plan.Name,
 		Cluster: plan.ToCluster, Tier: plan.ToTier,
 		Version: plan.FromVersion, Digest: plan.FromDigest, PreviousVersion: plan.ToVersion,
+		Label: labelOf(plan.FromVersion, plan.FromLabel), PreviousLabel: labelOf(plan.ToVersion, plan.ToLabel),
 		Mode: cmp.Or(mode, ModeClusterPatch), Trigger: trigger, By: by,
 	}
 	if ref, ok := s.StageOf(ctx, plan.KindID, plan.Kind, plan.Namespace, plan.Name, plan.ToCluster); ok {

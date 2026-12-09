@@ -1,6 +1,7 @@
 package release
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"slices"
@@ -35,9 +36,13 @@ type Rollout struct {
 	Digest          string `json:"digest,omitempty"`
 	PreviousVersion string `json:"previousVersion,omitempty"`
 	PreviousDigest  string `json:"previousDigest,omitempty"`
-	Mode            string `json:"mode"`
-	Trigger         string `json:"trigger"`
-	By              string `json:"by"`
+	// Label and PreviousLabel are what people read for the versions when
+	// they differ from them (see promote.DisplayVersion).
+	Label         string `json:"label,omitempty"`
+	PreviousLabel string `json:"previousLabel,omitempty"`
+	Mode          string `json:"mode"`
+	Trigger       string `json:"trigger"`
+	By            string `json:"by"`
 
 	// Verification rules, copied from the stage when the rollout started.
 	Timeout      time.Duration `json:"timeout"`
@@ -121,7 +126,7 @@ func (rs *Rollouts) Add(ctx context.Context, r Rollout) error {
 			o := &(*all)[i]
 			if o.Active() && o.Object() == r.Object() && o.Cluster == r.Cluster {
 				o.Phase, o.Finished = PhaseSuperseded, now
-				o.Message = "superseded by " + r.Version + " before verification ended"
+				o.Message = "superseded by " + r.Shown() + " before verification ended"
 			}
 		}
 		*all = append(*all, r)
@@ -231,3 +236,9 @@ func (rs *Rollouts) Unblock(ctx context.Context, obj, version, digest string) (b
 	})
 	return found, err
 }
+
+// Shown is what people read for the version (see promote.DisplayVersion).
+func (r Rollout) Shown() string { return cmp.Or(r.Label, r.Version) }
+
+// PreviousShown is what people read for the version it replaces.
+func (r Rollout) PreviousShown() string { return cmp.Or(r.PreviousLabel, r.PreviousVersion) }
