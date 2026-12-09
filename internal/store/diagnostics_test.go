@@ -241,3 +241,34 @@ func TestTopologyEnrichmentAndOwnership(t *testing.T) {
 		t.Fatalf("LineageJSON missing root-oci: %s", gOwn.LineageJSON)
 	}
 }
+
+func TestTopologyFocusKeepsMultiSourceDependsOnStack(t *testing.T) {
+	scheme, err := flux.NewScheme()
+	if err != nil {
+		t.Fatal(err)
+	}
+	objs := []client.Object{
+		&sourcev1.GitRepository{ObjectMeta: metav1.ObjectMeta{Namespace: "flux-system", Name: "fleet-infra"}},
+		&sourcev1.OCIRepository{ObjectMeta: metav1.ObjectMeta{Namespace: "flux-system", Name: "platform-manifests"}},
+		&kustomizev1.Kustomization{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "flux-system", Name: "infra-core"},
+			Spec: kustomizev1.KustomizationSpec{
+				SourceRef: kustomizev1.CrossNamespaceSourceReference{Kind: "OCIRepository", Name: "platform-manifests"},
+			},
+		},
+		&kustomizev1.Kustomization{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "flux-system", Name: "platform-apps"},
+			Spec: kustomizev1.KustomizationSpec{
+				SourceRef: kustomizev1.CrossNamespaceSourceReference{Kind: "GitRepository", Name: "fleet-infra"},
+				DependsOn: []kustomizev1.DependencyReference{{Name: "infra-core"}},
+			},
+		},
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).Build()
+	st := New(c, NewBroker(time.Millisecond), "gitrepositories", "ocirepositories", "kustomizations")
+
+	g := st.TopologyFiltered(context.Background(), TopologyFilter{Focus: "gitrepositories/flux-system/fleet-infra"})
+	if len(g.Nodes) != 4 || len(g.Edges) != 3 {
+		t.Fatalf("focus fleet-infra = nodes:%d edges:%d, want 4, 3", len(g.Nodes), len(g.Edges))
+	}
+}

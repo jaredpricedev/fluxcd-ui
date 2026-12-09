@@ -530,11 +530,15 @@ func (s *Store) TopologyFiltered(ctx context.Context, f TopologyFilter) *Topolog
 			if ci, ok := nodeToComp[f.Focus]; ok {
 				selectedGroup = ci
 				focusedLabel = comps[ci].group.Label
+				for _, id := range comps[ci].nodeIDs {
+					keep[id] = true
+				}
+				walkDirected(comps[ci].nodeIDs, outAdj, inAdj, keep)
 			} else {
 				focusedLabel = n.Label
+				keep[f.Focus] = true
+				walkDirected([]string{f.Focus}, outAdj, inAdj, keep)
 			}
-			keep[f.Focus] = true
-			walkDirected([]string{f.Focus}, outAdj, inAdj, keep)
 		}
 	case qLower != "":
 		var seeds []string
