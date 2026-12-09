@@ -74,8 +74,8 @@ type StageStatus struct {
 
 type controllerState struct {
 	mu       sync.Mutex
-	status   map[string]StageStatus // object|cluster
-	retryAt  map[string]time.Time   // object|cluster@version: failed auto-promotions back off
+	status   map[string]StageStatus    // object|cluster
+	retryAt  map[string]time.Time      // object|cluster@version: failed auto-promotions back off
 	health   map[string]observedHealth // object|cluster: health of sources as observed
 	lastTick time.Time
 }
