@@ -158,7 +158,10 @@ func pruneRollouts(all []Rollout, now time.Time) []Rollout {
 // Block is a version that must not be promoted automatically again: it
 // failed verification somewhere in its pipeline.
 type Block struct {
-	Version string    `json:"version"`
+	Version string `json:"version"`
+	// Digest is the artifact that failed. A tag pushed again with another
+	// digest is a different artifact and is not blocked by this one.
+	Digest  string    `json:"digest,omitempty"`
 	Cluster string    `json:"cluster"`
 	Reason  string    `json:"reason"`
 	Time    time.Time `json:"time"`
@@ -176,11 +179,17 @@ func (rs *Rollouts) Blocked(ctx context.Context) (map[string][]Block, error) {
 	return doc, nil
 }
 
-// BlockedVersion returns the block of an object's version, if any.
-func (rs *Rollouts) BlockedVersion(ctx context.Context, obj, version string) (Block, bool) {
+// Matches reports whether a block covers an artifact. An unknown digest on
+// either side matches on the version alone.
+func (b Block) Matches(version, digest string) bool {
+	return b.Version == version && (b.Digest == "" || digest == "" || b.Digest == digest)
+}
+
+// BlockedVersion returns the block of an object's artifact, if any.
+func (rs *Rollouts) BlockedVersion(ctx context.Context, obj, version, digest string) (Block, bool) {
 	doc, _ := rs.Blocked(ctx)
 	for _, b := range doc[obj] {
-		if b.Version == version {
+		if b.Matches(version, digest) {
 			return b, true
 		}
 	}
@@ -196,7 +205,7 @@ func (rs *Rollouts) Block(ctx context.Context, obj string, b Block) error {
 		if *doc == nil {
 			*doc = blockedDoc{}
 		}
-		if slices.ContainsFunc((*doc)[obj], func(o Block) bool { return o.Version == b.Version }) {
+		if slices.ContainsFunc((*doc)[obj], func(o Block) bool { return o.Version == b.Version && o.Digest == b.Digest }) {
 			return false, nil
 		}
 		(*doc)[obj] = append((*doc)[obj], b)
@@ -207,12 +216,13 @@ func (rs *Rollouts) Block(ctx context.Context, obj string, b Block) error {
 	})
 }
 
-// Unblock lets a version of an object be promoted automatically again.
-func (rs *Rollouts) Unblock(ctx context.Context, obj, version string) (bool, error) {
+// Unblock lets an artifact of an object be promoted automatically again.
+// An empty digest unblocks every digest of the version.
+func (rs *Rollouts) Unblock(ctx context.Context, obj, version, digest string) (bool, error) {
 	found := false
 	err := state.UpdateJSON(ctx, rs.st, blockedKey, func(doc *blockedDoc, _ bool) (bool, error) {
 		n := len((*doc)[obj])
-		(*doc)[obj] = slices.DeleteFunc((*doc)[obj], func(b Block) bool { return b.Version == version })
+		(*doc)[obj] = slices.DeleteFunc((*doc)[obj], func(b Block) bool { return b.Version == version && (digest == "" || b.Digest == digest) })
 		found = len((*doc)[obj]) != n
 		if len((*doc)[obj]) == 0 {
 			delete(*doc, obj)

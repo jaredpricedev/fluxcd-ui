@@ -63,7 +63,7 @@ func TestPipelineRolloutsOnPromotionsPage(t *testing.T) {
 	if res, body := doAsOIDC(srv, http.MethodPost, "/promotions/unblock", form, eng); res.StatusCode != http.StatusOK {
 		t.Fatalf("engineer unblock (staging) = %d: %s", res.StatusCode, body)
 	}
-	if _, blocked := rel.Rollouts.BlockedVersion(ctx, "ocirepositories/flux-system/checkout-ui", "2.1.0"); blocked {
+	if _, blocked := rel.Rollouts.BlockedVersion(ctx, "ocirepositories/flux-system/checkout-ui", "2.1.0", ""); blocked {
 		t.Fatal("still blocked")
 	}
 }

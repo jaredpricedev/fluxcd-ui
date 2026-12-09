@@ -379,6 +379,10 @@ func simulateControllers(ctx context.Context, c client.Client, clusterName strin
 	}
 	tag := oci.Spec.Reference.Tag
 	digest, known := digests[oci.Spec.URL+":"+tag]
+	if d := oci.Spec.Reference.Digest; d != "" {
+		// source-controller pulls a pinned digest whatever the tag holds.
+		digest, known = d, true
+	}
 	if !known {
 		sum := sha256.Sum256([]byte(oci.Spec.URL + ":" + tag))
 		digest = "sha256:" + hex.EncodeToString(sum[:])

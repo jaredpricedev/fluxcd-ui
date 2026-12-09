@@ -77,8 +77,8 @@ func (s *Server) handleUnblock(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = r.ParseForm()
-	obj, version := r.FormValue("object"), r.FormValue("version")
-	b, ok := rel.Rollouts.BlockedVersion(r.Context(), obj, version)
+	obj, version, digest := r.FormValue("object"), r.FormValue("version"), r.FormValue("digest")
+	b, ok := rel.Rollouts.BlockedVersion(r.Context(), obj, version, digest)
 	if !ok {
 		s.render(w, http.StatusNotFound, "toast", toast{Error: true, Message: version + " is not blocked."})
 		return
@@ -100,7 +100,7 @@ func (s *Server) handleUnblock(w http.ResponseWriter, r *http.Request) {
 		s.render(w, http.StatusForbidden, "toast", toast{Error: true, Message: err.Error()})
 		return
 	}
-	if _, err := rel.Rollouts.Unblock(r.Context(), obj, version); err != nil {
+	if _, err := rel.Rollouts.Unblock(r.Context(), obj, version, b.Digest); err != nil {
 		s.render(w, http.StatusInternalServerError, "toast", toast{Error: true, Message: err.Error()})
 		return
 	}

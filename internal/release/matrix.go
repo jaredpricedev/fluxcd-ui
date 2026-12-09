@@ -80,7 +80,7 @@ func (s *Service) AnnotateMatrix(ctx context.Context, m *promote.Matrix) {
 			}
 			if c.Behind {
 				for _, b := range blocked[row.Key] {
-					if b.Version == c.PromoteVer {
+					if b.Matches(c.PromoteVer, c.PromoteDig) {
 						c.Blocked = b.Version + " failed verification in " + b.Cluster + ": " + b.Reason
 					}
 				}

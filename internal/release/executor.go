@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	sourcev1 "github.com/fluxcd/source-controller/api/v1"
 
@@ -79,17 +80,21 @@ func (e *Executor) Execute(ctx context.Context, plan *promote.Plan, mode, user s
 	case ModeClusterPatch, "":
 		switch plan.KindID {
 		case "ocirepositories":
-			if err := toCl.Store.PatchOCIRef(ctx, plan.Namespace, plan.Name, plan.FromVersion, "", ""); err != nil {
+			// Pinning the digest promotes exactly the artifact that was
+			// tested: a tag pushed again later reaches this cluster only
+			// through a promotion of its new digest.
+			if err := toCl.Store.PatchOCIRef(ctx, plan.Namespace, plan.Name, plan.FromVersion, "", plan.FromDigest); err != nil {
 				return "", err
 			}
-			detail = fmt.Sprintf("Patched %s in %s to tag %s (from %s)", ref, plan.ToCluster, plan.FromVersion, plan.FromCluster)
+			detail = fmt.Sprintf("Patched %s in %s to %s (from %s)", ref, plan.ToCluster, artifactLabel(plan.FromVersion, plan.FromDigest), plan.FromCluster)
 		case "helmreleases":
-			patched, err := toCl.Store.PromoteHelmReleaseChart(ctx, plan.Namespace, plan.Name, plan.FromVersion)
+			digest := e.chartDigest(ctx, plan)
+			patched, err := toCl.Store.PromoteHelmReleaseChart(ctx, plan.Namespace, plan.Name, plan.FromVersion, digest)
 			if err != nil {
 				return "", err
 			}
 			if patched.Kind == sourcev1.OCIRepositoryKind {
-				detail = fmt.Sprintf("Patched chart source %s of %s in %s to tag %s (from %s)", patched, ref, plan.ToCluster, store.OCIChartTag(plan.FromVersion), plan.FromCluster)
+				detail = fmt.Sprintf("Patched chart source %s of %s in %s to %s (from %s)", patched, ref, plan.ToCluster, artifactLabel(store.OCIChartTag(plan.FromVersion), digest), plan.FromCluster)
 			} else {
 				detail = fmt.Sprintf("Patched %s in %s to chart version %s (from %s)", ref, plan.ToCluster, plan.FromVersion, plan.FromCluster)
 			}
@@ -115,4 +120,42 @@ func (e *Executor) Execute(ctx context.Context, plan *promote.Plan, mode, user s
 		detail = "FREEZE OVERRIDE: " + detail
 	}
 	return detail, nil
+}
+
+// artifactLabel names an artifact as "tag@sha256:0123456789ab", or just the
+// tag when its digest is unknown.
+func artifactLabel(tag, digest string) string {
+	if digest == "" {
+		return tag
+	}
+	short := digest
+	if i := strings.Index(short, ":"); i >= 0 && len(short) > i+13 {
+		short = short[:i+13]
+	}
+	return tag + "@" + short
+}
+
+// chartDigest is the digest of the chart a HelmRelease runs in the source
+// cluster, to pin in the target's chart source. A HelmRelease reports only
+// a short hash of it ("<version>+<12 hex>"), so the digest is read from the
+// source's OCIRepository and used only when it still matches the plan. A
+// rollback (source and target the same cluster) cannot read the earlier
+// digest there and follows the tag.
+func (e *Executor) chartDigest(ctx context.Context, plan *promote.Plan) string {
+	if plan.FromCluster == plan.ToCluster {
+		return ""
+	}
+	fromCl, ok := e.Clusters.Get(plan.FromCluster)
+	if !ok || fromCl.Store == nil {
+		return ""
+	}
+	d := fromCl.Store.ChartSourceDigest(ctx, plan.Namespace, plan.Name)
+	_, hex, _ := strings.Cut(d, ":")
+	if hex == "" {
+		return ""
+	}
+	if short := plan.FromDigest; short != "" && !strings.HasPrefix(hex, strings.TrimPrefix(short, "sha256:")) && short != d {
+		return ""
+	}
+	return d
 }

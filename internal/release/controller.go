@@ -130,7 +130,7 @@ func (s *Service) observe(ctx context.Context, m *promote.Matrix) {
 	for _, row := range m.Rows {
 		for _, c := range row.Cells {
 			if c.Present && c.Version != "" {
-				seen[row.Key] = append(seen[row.Key], c.Version)
+				seen[row.Key] = append(seen[row.Key], artifactKey(c.Version, c.Digest))
 			}
 		}
 	}
@@ -313,7 +313,7 @@ func (s *Service) finish(ctx context.Context, r Rollout, phase, result, msg stri
 // from automatic promotion and, where the stage says so, rolled back.
 func (s *Service) fail(ctx context.Context, r Rollout, why string) {
 	now := s.now().UTC()
-	if err := s.Rollouts.Block(ctx, r.Object(), Block{Version: r.Version, Cluster: r.Cluster, Reason: why}); err != nil {
+	if err := s.Rollouts.Block(ctx, r.Object(), Block{Version: r.Version, Digest: r.Digest, Cluster: r.Cluster, Reason: why}); err != nil {
 		s.Log.Warn("blocking version", "object", r.Object(), "version", r.Version, "err", err)
 	}
 	msg := fmt.Sprintf("%s failed verification in %s: %s", r.Version, r.Cluster, why)
@@ -442,10 +442,10 @@ type candidate struct {
 // autoPromoteOne promotes (or requests) one candidate when every gate
 // allows, and returns what it did or waits for.
 func (s *Service) autoPromoteOne(ctx context.Context, c candidate, rollouts []Rollout, deployments []Deployment, requests []Request) string {
-	obj, version, pipeline := c.row.Key, c.src.Version, c.ref.Pipeline.Name
+	obj, version, digest, pipeline := c.row.Key, c.src.Version, c.src.Digest, c.ref.Pipeline.Name
 	by := pipelineBy(pipeline)
 
-	if b, blocked := s.Rollouts.BlockedVersion(ctx, obj, version); blocked {
+	if b, blocked := s.Rollouts.BlockedVersion(ctx, obj, version, digest); blocked {
 		return fmt.Sprintf("%s is blocked: it failed verification in %s (%s)", version, b.Cluster, b.Reason)
 	}
 	for _, r := range rollouts {
@@ -453,10 +453,11 @@ func (s *Service) autoPromoteOne(ctx context.Context, c candidate, rollouts []Ro
 			return fmt.Sprintf("waiting for the rollout of %s in %s to be verified", r.Version, r.Cluster)
 		}
 	}
-	// A version is promoted automatically once: after a rollback or a
-	// manual change, people decide.
+	// An artifact is promoted automatically once: after a rollback or a
+	// manual change, people decide. A tag pushed again with a new digest
+	// is a new artifact and goes through the pipeline again.
 	for _, d := range deployments {
-		if d.Object() == obj && d.Cluster == c.target.Cluster && d.Version == version && d.Trigger == TriggerAuto {
+		if d.Object() == obj && d.Cluster == c.target.Cluster && sameArtifact(d.Version, d.Digest, version, digest) && d.Trigger == TriggerAuto {
 			return fmt.Sprintf("%s was already promoted automatically (%s)", version, d.Time.Format(time.RFC3339))
 		}
 	}
@@ -480,7 +481,7 @@ func (s *Service) autoPromoteOne(ctx context.Context, c candidate, rollouts []Ro
 		return fmt.Sprintf("soaking: %s healthy in %s for %s of %s", version, c.src.Cluster, FormatDuration(healthy), FormatDuration(need))
 	}
 
-	key := obj + "|" + c.target.Cluster + "@" + version
+	key := obj + "|" + c.target.Cluster + "@" + version + "@" + digest
 	s.ctl.mu.Lock()
 	retry := s.ctl.retryAt[key]
 	s.ctl.mu.Unlock()
@@ -488,17 +489,17 @@ func (s *Service) autoPromoteOne(ctx context.Context, c candidate, rollouts []Ro
 		return "retrying at " + retry.Format(time.Kitchen)
 	}
 
-	plan, err := s.Exec.PlanVersion(ctx, c.row.KindID, c.row.Namespace, c.row.Name, c.src.Cluster, c.target.Cluster, version, c.src.Digest)
+	plan, err := s.Exec.PlanVersion(ctx, c.row.KindID, c.row.Namespace, c.row.Name, c.src.Cluster, c.target.Cluster, version, digest)
 	if err != nil {
 		return s.backoff(key, "cannot plan: "+err.Error())
 	}
-	if promote.ClassifyBump(plan.ToVersion, version, plan.ToDigest, c.src.Digest) == "" {
+	if promote.ClassifyBump(plan.ToVersion, version, plan.ToDigest, digest) == "" {
 		return "up to date"
 	}
 
 	if c.stage.Approval.Required {
 		for _, r := range requests {
-			if r.KindID == c.row.KindID && r.Namespace == c.row.Namespace && r.Name == c.row.Name && r.To == c.target.Cluster && r.Version == version {
+			if r.KindID == c.row.KindID && r.Namespace == c.row.Namespace && r.Name == c.row.Name && r.To == c.target.Cluster && sameArtifact(r.Version, r.Digest, version, digest) {
 				return fmt.Sprintf("promotion of %s requested (%s)", version, r.Status)
 			}
 		}
@@ -549,3 +550,18 @@ func (s *Service) backoff(key, why string) string {
 }
 
 func durationOf(d time.Duration) metav1.Duration { return metav1.Duration{Duration: d} }
+
+// sameArtifact reports whether two version/digest pairs name the same
+// artifact. An unknown digest on either side compares the versions alone.
+func sameArtifact(v1, d1, v2, d2 string) bool {
+	return v1 == v2 && (d1 == "" || d2 == "" || d1 == d2)
+}
+
+// artifactKey identifies an artifact in the version history: a tag pushed
+// again is a new change with its own lead time.
+func artifactKey(version, digest string) string {
+	if digest == "" {
+		return version
+	}
+	return version + "@" + digest
+}

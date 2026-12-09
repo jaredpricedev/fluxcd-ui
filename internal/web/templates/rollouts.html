@@ -14,11 +14,11 @@
     {{- range .}}
     <li class="flex flex-wrap items-center justify-between gap-2 px-4 py-2 text-xs" data-blocked="{{.Object}}@{{.Version}}">
       <p class="min-w-0"><span class="font-semibold text-orange-700 dark:text-orange-300">⛔ Blocked</span>
-        <span class="font-medium">{{.Target}}</span> <span class="font-mono font-semibold">{{.Version}}</span>
+        <span class="font-medium">{{.Target}}</span> <span class="font-mono font-semibold">{{.Version}}</span>{{with .Digest}} <span class="font-mono text-[10px] text-slate-400" title="{{.}}">{{shortRev .}}</span>{{end}}
         <span class="text-slate-500">failed verification in {{.Cluster}} <span title="{{timestamp .Time}}">{{ago .Time}} ago</span>: {{.Reason}}</span></p>
       {{- if .CanUnblock}}
       <form hx-post="/promotions/unblock" hx-swap="none">
-        <input type="hidden" name="object" value="{{.Object}}"><input type="hidden" name="version" value="{{.Version}}">
+        <input type="hidden" name="object" value="{{.Object}}"><input type="hidden" name="version" value="{{.Version}}"><input type="hidden" name="digest" value="{{.Digest}}">
         <button type="submit" data-action class="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200">Unblock</button>
       </form>
       {{- end}}

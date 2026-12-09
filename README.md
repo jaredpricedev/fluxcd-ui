@@ -151,6 +151,14 @@ pipelines:
 
 Rollouts, blocked versions and requests are shown on `/promotions`, and every step is in the audit trail and the notifications.
 
+#### Tags that are pushed again
+
+A tag is not a version: `1.5.0` can be pushed again with other content. fluxcd-ui tracks artifacts (tag and digest), so:
+
+- A promotion pins the digest it tested: `spec.ref.tag` is set to the tag (a readable label) and `spec.ref.digest` to the digest, which Flux pulls whatever the tag holds later. In Git-PR mode the manifest gets the same `digest:` field. HelmReleases using `chartRef` pin their chart's OCIRepository to the digest the source cluster runs.
+- When the first stage follows a tag that is pushed again, the matrix shows the next stages behind with a **digest** bump, and the pipeline treats the new digest as a new artifact: it soaks again in the source (the soak restarts when the artifact arrives), is promoted automatically again, gets its own approval request (an open request for the old digest is superseded), and is verified and, if it fails, rolled back to the previous digest. A block covers only the digest that failed, so a fixed push of the same tag can go through.
+- A rollback of a HelmRelease using `chartRef` restores the chart tag but cannot pin the earlier chart digest (the HelmRelease records only a short hash of it).
+
 ### Comparing environments
 
 `/compare?kind=helmreleases&ns=apps&name=payments-api&a=staging&b=prod` (or **Compare environments** under a promotions row, or in the object drawer) shows the object in every cluster, then two clusters side by side: status fields, a diff of the specs (status and server-managed metadata removed), the Helm values diff (loaded on request, only for users allowed `inspect` with `helmRelease.content.enabled`, and audited), and the container images and digests of the workloads it manages.

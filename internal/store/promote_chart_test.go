@@ -43,7 +43,7 @@ func TestPromoteHelmReleaseChart(t *testing.T) {
 	st := New(c, nil, "helmreleases", "ocirepositories")
 	ctx := context.Background()
 
-	patched, err := st.PromoteHelmReleaseChart(ctx, "apps", "via-ref", "1.2.0+build.7")
+	patched, err := st.PromoteHelmReleaseChart(ctx, "apps", "via-ref", "1.2.0+build.7", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -61,7 +61,7 @@ func TestPromoteHelmReleaseChart(t *testing.T) {
 		t.Error("chartRef HelmRelease got a spec.chart, which the API server rejects")
 	}
 
-	if _, err := st.PromoteHelmReleaseChart(ctx, "apps", "via-chart", "1.1.0"); err != nil {
+	if _, err := st.PromoteHelmReleaseChart(ctx, "apps", "via-chart", "1.1.0", ""); err != nil {
 		t.Fatal(err)
 	}
 	_ = c.Get(ctx, client.ObjectKey{Namespace: "apps", Name: "via-chart"}, hr)

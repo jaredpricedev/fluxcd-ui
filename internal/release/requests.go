@@ -164,8 +164,8 @@ func (rs *Requests) Get(ctx context.Context, id string) (Request, error) {
 }
 
 // Create stores a new request. An open request for the same object and
-// target is superseded by a request for another version, and returned
-// instead of a duplicate for the same version.
+// target is superseded by a request for another artifact (another version,
+// or the same tag pushed again), and returned instead of a duplicate.
 func (rs *Requests) Create(ctx context.Context, r Request) (Request, bool, error) {
 	open, err := rs.List(ctx)
 	if err != nil {
@@ -175,12 +175,16 @@ func (rs *Requests) Create(ctx context.Context, r Request) (Request, bool, error
 		if !o.Status.Open() || o.KindID != r.KindID || o.Namespace != r.Namespace || o.Name != r.Name || o.To != r.To {
 			continue
 		}
-		if o.Version == r.Version {
+		if sameArtifact(o.Version, o.Digest, r.Version, r.Digest) {
 			return o, false, nil
+		}
+		what := r.Version
+		if o.Version == r.Version {
+			what += " (the tag now points at another digest)"
 		}
 		_, _ = rs.update(ctx, o.ID, func(x *Request) error {
 			x.Status = RequestSuperseded
-			x.Result = "superseded by a request for " + r.Version
+			x.Result = "superseded by a request for " + what
 			return nil
 		})
 	}

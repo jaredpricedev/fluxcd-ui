@@ -2,6 +2,7 @@ package promote
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -25,6 +26,10 @@ func TestClassifyBump(t *testing.T) {
 		{"1.2.3", "1.2.3", "sha256:aaa", "sha256:bbb", "digest"},
 		{"1.2.3", "1.2.3", "sha256:aaa", "sha256:aaa", ""},
 		{"2.0.0", "1.9.9", "", "", ""},
+		{"1.2.3", "1.2.3", "", "sha256:bbb", ""},
+		// helm-controller's "<chart version>+<digest>" for a chart pushed again
+		{"6.7.1+4d5bd3562f0b", "6.7.1+0123456789ab", "", "", "digest"},
+		{"1.2.3+build.1", "1.2.3+build.2", "", "", "digest"},
 	}
 	for _, tt := range tests {
 		if got := ClassifyBump(tt.cur, tt.cand, tt.curD, tt.candD); got != tt.want {
@@ -87,5 +92,25 @@ func TestRewriteVersionInYAML(t *testing.T) {
 	want := "spec:\n  ref:\n    tag: \"1.5.0\" # pinned\n"
 	if got != want {
 		t.Fatalf("got:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func TestPinDigestInYAML(t *testing.T) {
+	const d = "sha256:abc"
+	tests := []struct{ in, want string }{
+		{"spec:\n  ref:\n    tag: \"1.5.0\" # pinned\n  interval: 1m\n",
+			"spec:\n  ref:\n    tag: \"1.5.0\" # pinned\n    digest: \"sha256:abc\"\n  interval: 1m\n"},
+		{"spec:\n  ref:\n    tag: 1.5.0\n    digest: sha256:old\n",
+			"spec:\n  ref:\n    tag: 1.5.0\n    digest: \"sha256:abc\"\n"},
+		{"spec:\n  ref:\n    semver: \">=1\"\n", "spec:\n  ref:\n    semver: \">=1\"\n"},
+	}
+	for _, tt := range tests {
+		if got := PinDigestInYAML(tt.in, d); got != tt.want {
+			t.Errorf("PinDigestInYAML(%q) =\n%s\nwant\n%s", tt.in, got, tt.want)
+		}
+	}
+	plan := &Plan{KindID: "ocirepositories", ToVersion: "1.5.0", FromVersion: "1.5.0", FromDigest: d}
+	if got := rewriteManifest("spec:\n  ref:\n    tag: \"1.5.0\"\n", plan); !strings.Contains(got, `digest: "sha256:abc"`) {
+		t.Errorf("a tag pushed again must change the manifest: %s", got)
 	}
 }

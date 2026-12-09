@@ -320,10 +320,24 @@ func (s *Store) HelmReleaseChartRef(ctx context.Context, namespace, name string)
 	return ObjectRef{}, false
 }
 
+// ChartSourceDigest returns the digest of the artifact the OCIRepository
+// a HelmRelease's spec.chartRef names holds now, or "".
+func (s *Store) ChartSourceDigest(ctx context.Context, namespace, name string) string {
+	src, ok := s.HelmReleaseChartRef(ctx, namespace, name)
+	if !ok {
+		return ""
+	}
+	repo := &sourcev1.OCIRepository{}
+	if err := s.reader.Get(ctx, client.ObjectKey{Namespace: src.Namespace, Name: src.Name}, repo); err != nil || repo.Status.Artifact == nil {
+		return ""
+	}
+	return repo.Status.Artifact.Digest
+}
+
 // PromoteHelmReleaseChart moves a HelmRelease to chart version: through the
 // OCIRepository its spec.chartRef names, whose tag it sets, or else through
 // spec.chart.spec.version. It returns the object it patched.
-func (s *Store) PromoteHelmReleaseChart(ctx context.Context, namespace, name, version string) (ObjectRef, error) {
+func (s *Store) PromoteHelmReleaseChart(ctx context.Context, namespace, name, version, digest string) (ObjectRef, error) {
 	hr := &helmv2.HelmRelease{}
 	if err := s.reader.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, hr); err != nil {
 		return ObjectRef{}, err
@@ -335,7 +349,7 @@ func (s *Store) PromoteHelmReleaseChart(ctx context.Context, namespace, name, ve
 		if !ok {
 			return ObjectRef{}, fmt.Errorf("HelmRelease %s/%s takes its chart from a %s: promote that source instead", namespace, name, hr.Spec.ChartRef.Kind)
 		}
-		if err := s.PatchOCIRef(ctx, src.Namespace, src.Name, OCIChartTag(version), "", ""); err != nil {
+		if err := s.PatchOCIRef(ctx, src.Namespace, src.Name, OCIChartTag(version), "", digest); err != nil {
 			return ObjectRef{}, err
 		}
 		// The release picks the new chart up once the source has it; asking

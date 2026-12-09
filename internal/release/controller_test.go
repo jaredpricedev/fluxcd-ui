@@ -6,9 +6,31 @@ import (
 	"testing"
 	"time"
 
+	sourcev1 "github.com/fluxcd/source-controller/api/v1"
+	"sigs.k8s.io/yaml"
+
 	"github.com/jaredpricedev/fluxcd-ui/internal/audit"
+	"github.com/jaredpricedev/fluxcd-ui/internal/cluster"
+	"github.com/jaredpricedev/fluxcd-ui/internal/flux"
+	"github.com/jaredpricedev/fluxcd-ui/internal/promote"
 	"github.com/jaredpricedev/fluxcd-ui/internal/release"
 )
+
+func cellOf(t *testing.T, m *promote.Matrix, name, clusterName string) promote.Cell {
+	t.Helper()
+	for _, row := range m.Rows {
+		if row.Name != name || row.KindID != "ocirepositories" {
+			continue
+		}
+		for _, c := range row.Cells {
+			if c.Cluster == clusterName {
+				return c
+			}
+		}
+	}
+	t.Fatalf("no %s cell in %s", name, clusterName)
+	return promote.Cell{}
+}
 
 // autoPolicy promotes versions that passed dev into staging automatically.
 func autoPolicy(approval bool) *release.Policy {
@@ -110,7 +132,7 @@ func TestAutoPromoteVerifyAndRollback(t *testing.T) {
 	if got := ociTag(t, mgr, "staging", "checkout-ui"); got != "2.0.3" {
 		t.Fatalf("staging checkout-ui after rollback = %q, want 2.0.3", got)
 	}
-	if b, ok := svc.Rollouts.BlockedVersion(ctx, "ocirepositories/flux-system/checkout-ui", "2.1.0"); !ok || b.Cluster != "staging" {
+	if b, ok := svc.Rollouts.BlockedVersion(ctx, "ocirepositories/flux-system/checkout-ui", "2.1.0", ""); !ok || b.Cluster != "staging" {
 		t.Fatalf("2.1.0 must be blocked: %+v %v", b, ok)
 	}
 	chk = deploymentsOf(t, svc, "checkout-ui", "staging")
@@ -154,7 +176,7 @@ func TestAutoPromoteVerifyAndRollback(t *testing.T) {
 		}
 	}
 
-	if _, err := svc.Rollouts.Unblock(ctx, "ocirepositories/flux-system/checkout-ui", "2.1.0"); err != nil {
+	if _, err := svc.Rollouts.Unblock(ctx, "ocirepositories/flux-system/checkout-ui", "2.1.0", ""); err != nil {
 		t.Fatal(err)
 	}
 	svc.Reconcile(ctx)
@@ -273,5 +295,102 @@ func TestFreezeWindowScheduler(t *testing.T) {
 	}
 	if ws[1].Window.Name != "weekend" || len(ws[1].Clusters) != 1 || ws[1].Clusters[0] != "staging" {
 		t.Fatalf("weekend window = %+v", ws[1])
+	}
+}
+
+// ociRef returns the tag and digest an OCIRepository's spec.ref names, and
+// the digest of the artifact it holds.
+func ociRef(t *testing.T, mgr *cluster.Manager, clusterName, name string) (tag, pinned, artifact string) {
+	t.Helper()
+	cl, _ := mgr.Get(clusterName)
+	k, _ := flux.KindByID("ocirepositories")
+	y, err := cl.Store.ObjectYAML(context.Background(), k, "flux-system", name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var o sourcev1.OCIRepository
+	if err := yaml.Unmarshal([]byte(y), &o); err != nil {
+		t.Fatal(err)
+	}
+	if o.Spec.Reference != nil {
+		tag, pinned = o.Spec.Reference.Tag, o.Spec.Reference.Digest
+	}
+	if o.Status.Artifact != nil {
+		_, artifact, _ = strings.Cut(o.Status.Artifact.Revision, "@")
+	}
+	return tag, pinned, artifact
+}
+
+func TestOverwrittenTagIsPromotedAsANewArtifact(t *testing.T) {
+	ctx := context.Background()
+	svc, mgr, _ := newService(t, autoPolicy(false))
+	clk := newClock(svc)
+
+	// payments-api 1.5.0 passes dev and is promoted with its digest pinned.
+	svc.Reconcile(ctx)
+	_, _, first := ociRef(t, mgr, "dev", "payments-api")
+	if tag, pinned, _ := ociRef(t, mgr, "staging", "payments-api"); tag != "1.5.0" || pinned != first {
+		t.Fatalf("staging payments-api = %s@%s, want 1.5.0 pinned to %s", tag, pinned, first)
+	}
+	clk.advance(3 * time.Minute)
+	svc.Reconcile(ctx)
+
+	// Someone pushes 1.5.0 again: dev pulls the new digest.
+	second := "sha256:" + strings.Repeat("ab", 32)
+	dev, _ := mgr.Get("dev")
+	if err := dev.Store.PatchOCIRef(ctx, "flux-system", "payments-api", "1.5.0", "", second); err != nil {
+		t.Fatal(err)
+	}
+	clk.t = time.Now() // the simulated controllers stamp the wall clock
+	m := promote.BuildMatrix(ctx, mgr, false, false)
+	svc.AnnotateMatrix(ctx, m)
+	if c := cellOf(t, m, "payments-api", "staging"); !c.Behind || c.BumpType != "digest" || c.PromoteDig != second {
+		t.Fatalf("staging cell after the tag moved = %+v", c)
+	}
+
+	// Staging keeps the tested artifact while the new one soaks in dev...
+	svc.Reconcile(ctx)
+	if _, pinned, art := ociRef(t, mgr, "staging", "payments-api"); pinned != first || art != first {
+		t.Fatalf("staging moved to %s (artifact %s) before the new digest soaked", pinned, art)
+	}
+	if st, _ := svc.StageStatus("ocirepositories/flux-system/payments-api", "staging"); !strings.Contains(st.Message, "soaking") {
+		t.Fatalf("staging stage note = %q, want soaking", st.Message)
+	}
+
+	// ...and then gets it like any new version.
+	clk.advance(2 * time.Minute)
+	svc.Reconcile(ctx)
+	if tag, pinned, art := ociRef(t, mgr, "staging", "payments-api"); tag != "1.5.0" || pinned != second || art != second {
+		t.Fatalf("staging payments-api = %s@%s (artifact %s), want 1.5.0@%s", tag, pinned, art, second)
+	}
+	pay := deploymentsOf(t, svc, "payments-api", "staging")
+	if len(pay) != 2 || pay[0].Digest != second || pay[0].Trigger != release.TriggerAuto || pay[1].Digest != first {
+		t.Fatalf("payments-api deployments = %+v", pay)
+	}
+	if r := rolloutOf(t, svc, pay[0].ID); r.PreviousDigest != first {
+		t.Fatalf("rollout of the new digest would roll back to %q, want %q", r.PreviousDigest, first)
+	}
+}
+
+func TestBlockCoversOnlyTheFailedDigest(t *testing.T) {
+	ctx := context.Background()
+	svc, _, _ := newService(t, autoPolicy(false))
+	obj := "ocirepositories/flux-system/payments-api"
+	if err := svc.Rollouts.Block(ctx, obj, release.Block{Version: "1.5.0", Digest: "sha256:aa", Cluster: "staging", Reason: "crash"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		digest string
+		want   bool
+	}{{"sha256:aa", true}, {"", true}, {"sha256:bb", false}} {
+		if _, got := svc.Rollouts.BlockedVersion(ctx, obj, "1.5.0", tc.digest); got != tc.want {
+			t.Errorf("BlockedVersion(1.5.0, %q) = %v, want %v", tc.digest, got, tc.want)
+		}
+	}
+	if ok, err := svc.Rollouts.Unblock(ctx, obj, "1.5.0", "sha256:bb"); err != nil || ok {
+		t.Fatalf("unblocking another digest = %v, %v", ok, err)
+	}
+	if ok, _ := svc.Rollouts.Unblock(ctx, obj, "1.5.0", "sha256:aa"); !ok {
+		t.Fatal("the failed digest was not unblocked")
 	}
 }

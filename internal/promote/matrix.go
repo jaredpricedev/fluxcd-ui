@@ -330,6 +330,9 @@ spec:
   ref:
     tag: %q # promoted from %s (%s -> %s)
 `, name, namespace, ociURL, fromVer, fromCluster, cmp.Or(toVer, "none"), fromVer)
+		if fromDig != "" {
+			plan.ProposedYAML += fmt.Sprintf("    digest: %q # pinned: the artifact tested in %s\n", fromDig, fromCluster)
+		}
 	} else {
 		plan.ProposedYAML = fmt.Sprintf(`apiVersion: helm.toolkit.fluxcd.io/v2
 kind: HelmRelease
@@ -373,7 +376,10 @@ func ClassifyBump(curVer, candVer, curDig, candDig string) string {
 	svCand, err2 := parseLooseSemVer(candVer)
 	if err1 == nil && err2 == nil {
 		if svCand.LTE(svCur) {
-			if svCand.EQ(svCur) && candDig != "" && curDig != "" && candDig != curDig {
+			// Same version, different artifact: the tag was pushed again
+			// (new digest) or only the build metadata changed, as in the
+			// "<tag>+<digest>" chart versions helm-controller reports.
+			if svCand.EQ(svCur) && (candVer != curVer || candDig != "" && curDig != "" && candDig != curDig) {
 				return "digest"
 			}
 			return ""

@@ -87,6 +87,10 @@ func (g *GitPRPromoter) OpenPromotionPR(ctx context.Context, plan *Plan, user st
 		baseBranch = "main"
 	}
 	branch := fmt.Sprintf("promote/%s-%s-%s", sanitizeBranch(plan.ToCluster), sanitizeBranch(plan.Name), sanitizeBranch(plan.FromVersion))
+	if plan.FromDigest != "" && plan.FromVersion == plan.ToVersion {
+		// The tag was pushed again: name the branch after the new digest.
+		branch += "-" + sanitizeBranch(shortDigest(plan.FromDigest))
+	}
 	title := fmt.Sprintf("Promote %s %s/%s to %s in %s", plan.Kind, plan.Namespace, plan.Name, plan.FromVersion, plan.ToCluster)
 	body := fmt.Sprintf(`### FluxCD UI Promotion
 
@@ -146,7 +150,7 @@ func (g *GitPRPromoter) openGitHubPR(ctx context.Context, plan *Plan, base, bran
 	if err := g.apiJSON(ctx, http.MethodGet, fmt.Sprintf("%s/repos/%s/contents/%s?ref=%s", g.cfg.BaseURL, plan.GitRepo, filePath, url.QueryEscape(branch)), nil, &fileResp); err == nil {
 		existingSHA = fileResp.SHA
 		if decoded, err := base64.StdEncoding.DecodeString(strings.ReplaceAll(fileResp.Content, "\n", "")); err == nil {
-			content = RewriteVersionInYAML(string(decoded), plan.ToVersion, plan.FromVersion)
+			content = rewriteManifest(string(decoded), plan)
 		}
 	}
 
@@ -199,7 +203,7 @@ func (g *GitPRPromoter) openGiteaPR(ctx context.Context, plan *Plan, base, branc
 	if err := g.apiJSON(ctx, http.MethodGet, fmt.Sprintf("%s/api/v1/repos/%s/contents/%s?ref=%s", g.cfg.BaseURL, plan.GitRepo, filePath, url.QueryEscape(branch)), nil, &existing); err == nil && existing.SHA != "" {
 		method = http.MethodPut
 		if decoded, err := base64.StdEncoding.DecodeString(strings.ReplaceAll(existing.Content, "\n", "")); err == nil {
-			payload["content"] = base64.StdEncoding.EncodeToString([]byte(RewriteVersionInYAML(string(decoded), plan.ToVersion, plan.FromVersion)))
+			payload["content"] = base64.StdEncoding.EncodeToString([]byte(rewriteManifest(string(decoded), plan)))
 		}
 		payload["sha"] = existing.SHA
 	}
@@ -233,7 +237,7 @@ func (g *GitPRPromoter) openGitLabMR(ctx context.Context, plan *Plan, base, bran
 	if err := g.apiJSON(ctx, http.MethodGet, fmt.Sprintf("%s/projects/%s/repository/files/%s?ref=%s", g.cfg.BaseURL, proj, encodedPath, url.QueryEscape(branch)), nil, &existing); err == nil {
 		action = http.MethodPut
 		if decoded, err := base64.StdEncoding.DecodeString(existing.Content); err == nil {
-			content = RewriteVersionInYAML(string(decoded), plan.ToVersion, plan.FromVersion)
+			content = rewriteManifest(string(decoded), plan)
 		}
 	}
 	if err := g.apiJSON(ctx, action, fmt.Sprintf("%s/projects/%s/repository/files/%s", g.cfg.BaseURL, proj, encodedPath), map[string]string{
@@ -307,6 +311,48 @@ func RewriteVersionInYAML(content, oldVer, newVer string) string {
 		return strings.Replace(content, oldVer, newVer, 1)
 	}
 	return versionFieldRE.ReplaceAllString(content, `${1}"`+newVer+`"${3}`)
+}
+
+var digestFieldRE = regexp.MustCompile(`(?m)^(\s*digest:\s*)["']?([^"'\s#]+)["']?(.*)$`)
+var tagFieldRE = regexp.MustCompile(`(?m)^(\s*)tag:\s*["']?[^"'\s#]+["']?.*$`)
+
+// PinDigestInYAML sets the digest an OCIRepository's ref points at: it
+// replaces a digest field, or adds one next to the tag field. Flux pulls
+// the digest when both are set, so the tag stays as a readable label.
+func PinDigestInYAML(content, digest string) string {
+	if digest == "" {
+		return content
+	}
+	if digestFieldRE.MatchString(content) {
+		return digestFieldRE.ReplaceAllString(content, `${1}"`+digest+`"${3}`)
+	}
+	loc := tagFieldRE.FindStringSubmatchIndex(content)
+	if loc == nil {
+		return content
+	}
+	indent := content[loc[2]:loc[3]]
+	return content[:loc[1]] + "\n" + indent + `digest: "` + digest + `"` + content[loc[1]:]
+}
+
+// rewriteManifest moves a manifest to the plan's version and, for an
+// OCIRepository, pins the tested digest so a tag pushed again later does
+// not reach the target unpromoted.
+func rewriteManifest(content string, plan *Plan) string {
+	content = RewriteVersionInYAML(content, plan.ToVersion, plan.FromVersion)
+	if plan.KindID == "ocirepositories" {
+		content = PinDigestInYAML(content, plan.FromDigest)
+	}
+	return content
+}
+
+func shortDigest(d string) string {
+	if i := strings.Index(d, ":"); i >= 0 {
+		d = d[i+1:]
+	}
+	if len(d) > 12 {
+		d = d[:12]
+	}
+	return d
 }
 
 var unsafeBranchRE = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)

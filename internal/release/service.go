@@ -355,7 +355,10 @@ func (s *Service) record(ctx context.Context, plan *promote.Plan, mode, trigger,
 	if ref, ok := s.StageOf(ctx, plan.KindID, plan.Kind, plan.Namespace, plan.Name, plan.ToCluster); ok {
 		d.Pipeline = ref.Pipeline.Name
 	}
-	d.LeadStart = s.History.FirstSeen(ctx, d.Object(), d.Version)
+	d.LeadStart = s.History.FirstSeen(ctx, d.Object(), artifactKey(d.Version, d.Digest))
+	if d.LeadStart.IsZero() && d.Digest != "" {
+		d.LeadStart = s.History.FirstSeen(ctx, d.Object(), d.Version)
+	}
 	d, err := s.History.Add(ctx, d)
 	if err != nil {
 		s.Log.Warn("recording deployment", "object", d.Object(), "cluster", d.Cluster, "err", err)
