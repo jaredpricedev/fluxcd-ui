@@ -34,6 +34,8 @@ The demo's `apps` pipeline promotes what passed dev into staging on its own: wit
 
 ## Deploying with Keycloak OIDC + Multi-Cluster Promotions
 
+Step by step, from a read-only look at the fleet on a laptop to the in-cluster install: [docs/getting-started.md](docs/getting-started.md).
+
 ```yaml
 # values.yaml
 actions:
@@ -170,6 +172,10 @@ A tag is not a version: `1.5.0` can be pushed again with other content. fluxcd-u
 - A promotion pins the digest it tested: `spec.ref.tag` is set to the tag (a readable label) and `spec.ref.digest` to the digest, which Flux pulls whatever the tag holds later. In Git-PR mode the manifest gets the same `digest:` field. HelmReleases using `chartRef` pin their chart's OCIRepository to the digest the source cluster runs.
 - When the first stage follows a tag that is pushed again, the matrix shows the next stages behind with a **digest** bump, and the pipeline treats the new digest as a new artifact: it soaks again in the source (the soak restarts when the artifact arrives), is promoted automatically again, gets its own approval request (an open request for the old digest is superseded), and is verified and, if it fails, rolled back to the previous digest. A block covers only the digest that failed, so a fixed push of the same tag can go through.
 - A rollback of a HelmRelease using `chartRef` restores the chart tag but cannot pin the earlier chart digest (the HelmRelease records only a short hash of it).
+
+#### Environment tags
+
+With `oci-retag`, each cluster's OCIRepository follows its own tag (`ociTag`: `dev1`, `staging`, …) and a promotion moves that tag in the registry to the digest the previous stage runs; the cluster's objects do not change. The tag then says where, not what, so fluxcd-ui shows what it holds: the artifact's `org.opencontainers.image.version` annotation (set by `helm push`), else its `org.opencontainers.image.revision` (set by `flux push artifact --revision`, e.g. `1.4.0@sha1:3ea6de0`). Clusters are compared by digest; HelmReleases taking their chart from such a source are judged by the digest helm-controller appends to the chart version (`6.8.0+d0ab3dd8da70`).
 
 ### Comparing environments
 
