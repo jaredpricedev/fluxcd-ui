@@ -252,7 +252,7 @@ func (s *Store) TopologyFiltered(ctx context.Context, f TopologyFilter) *Topolog
 
 			switch o := obj.(type) {
 			case *kustomizev1.Kustomization:
-				if o.Spec.KubeConfig != nil && o.Spec.KubeConfig.SecretRef.Name != "" {
+				if o.Spec.KubeConfig != nil && o.Spec.KubeConfig.SecretRef != nil && o.Spec.KubeConfig.SecretRef.Name != "" {
 					n.RemoteTarget = o.Spec.KubeConfig.SecretRef.Name
 				}
 				if ref := o.Spec.SourceRef; ref.Name != "" {
@@ -266,7 +266,7 @@ func (s *Store) TopologyFiltered(ctx context.Context, f TopologyFilter) *Topolog
 					edges = append(edges, GraphEdge{FromID: "kustomizations/" + depNS + "/" + dep.Name, ToID: id, Kind: "dependsOn"})
 				}
 			case *helmv2.HelmRelease:
-				if o.Spec.KubeConfig != nil && o.Spec.KubeConfig.SecretRef.Name != "" {
+				if o.Spec.KubeConfig != nil && o.Spec.KubeConfig.SecretRef != nil && o.Spec.KubeConfig.SecretRef.Name != "" {
 					n.RemoteTarget = o.Spec.KubeConfig.SecretRef.Name
 				}
 				if chartRef, ok := helmReleaseChart(o); ok {

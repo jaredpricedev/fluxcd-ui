@@ -345,3 +345,27 @@ func TestHelmReleaseHistory(t *testing.T) {
 		t.Errorf("a Kustomization has no release history: %+v", h)
 	}
 }
+
+// A kubeConfig names the workload cluster through a Secret, or through a
+// ConfigMap for workload identity: only the Secret is a remote target, and a
+// ConfigMap alone must not crash the row.
+func TestRemoteTargetFromKubeConfig(t *testing.T) {
+	ks := &kustomizev1.Kustomization{ObjectMeta: objectMeta("flux-system", "apps")}
+	hr := &helmv2.HelmRelease{ObjectMeta: objectMeta("apps", "web")}
+	for _, tc := range []struct {
+		ref  *meta.KubeConfigReference
+		want string
+	}{
+		{nil, ""},
+		{&meta.KubeConfigReference{ConfigMapRef: &meta.LocalObjectReference{Name: "prod-euw1"}}, ""},
+		{&meta.KubeConfigReference{SecretRef: &meta.SecretKeyReference{Name: "prod-euw1-kubeconfig"}}, "prod-euw1-kubeconfig"},
+	} {
+		ks.Spec.KubeConfig, hr.Spec.KubeConfig = tc.ref, tc.ref
+		if got := kind(t, "kustomizations").Describe(ks).RemoteTarget; got != tc.want {
+			t.Errorf("Kustomization kubeConfig %+v: remote target %q, want %q", tc.ref, got, tc.want)
+		}
+		if got := kind(t, "helmreleases").Describe(hr).RemoteTarget; got != tc.want {
+			t.Errorf("HelmRelease kubeConfig %+v: remote target %q, want %q", tc.ref, got, tc.want)
+		}
+	}
+}

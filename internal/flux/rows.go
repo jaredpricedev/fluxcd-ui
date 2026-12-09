@@ -173,7 +173,7 @@ func describeHelmRelease(o *helmv2.HelmRelease) Detail {
 	f.add("Version constraint", version)
 	f.add("Source", source)
 	f.add("Release", o.GetReleaseNamespace()+"/"+o.GetReleaseName())
-	if o.Spec.KubeConfig != nil && o.Spec.KubeConfig.SecretRef.Name != "" {
+	if o.Spec.KubeConfig != nil && o.Spec.KubeConfig.SecretRef != nil && o.Spec.KubeConfig.SecretRef.Name != "" {
 		d.RemoteTarget = o.Spec.KubeConfig.SecretRef.Name
 		f.addMono("Target kubeconfig", d.RemoteTarget)
 	}
@@ -242,7 +242,7 @@ func describeKustomization(o *kustomizev1.Kustomization) Detail {
 	f.add("Source", source)
 	f.addMono("Path", path)
 	f.add("Target namespace", o.Spec.TargetNamespace)
-	if o.Spec.KubeConfig != nil && o.Spec.KubeConfig.SecretRef.Name != "" {
+	if o.Spec.KubeConfig != nil && o.Spec.KubeConfig.SecretRef != nil && o.Spec.KubeConfig.SecretRef.Name != "" {
 		d.RemoteTarget = o.Spec.KubeConfig.SecretRef.Name
 		f.addMono("Target kubeconfig", d.RemoteTarget)
 	}
