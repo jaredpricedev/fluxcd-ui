@@ -179,11 +179,47 @@ func (s *Service) sourceHealth(ctx context.Context, kindID, ns, name, clusterNam
 	if err != nil {
 		return rs, 0, err
 	}
-	since := rs.HealthySince()
+	since := s.observeHealth(kindID+"/"+ns+"/"+name, clusterName, rs)
 	if rs.Version != version || since.IsZero() {
 		return rs, 0, nil
 	}
 	return rs, max(0, s.now().Sub(since)), nil
+}
+
+// observedHealth is what the controller last saw of a source.
+type observedHealth struct {
+	artifact string
+	since    time.Time // zero: seen unhealthy
+}
+
+// observeHealth returns since when a source has been healthy. The status
+// tells when the artifact arrived and the object became Ready, but not when
+// its consumers recovered: a Kustomization still health-checking a broken
+// build applies the fixed one minutes after it arrived, and Flux flips Ready
+// on every reconcile, so its transition time says nothing. So once the
+// controller has seen a source unhealthy, its soak starts again when the
+// controller first sees it healthy.
+func (s *Service) observeHealth(obj, clusterName string, rs store.ReleaseStatus) time.Time {
+	key := stageKey(obj, clusterName)
+	artifact := artifactKey(rs.Version, rs.Digest)
+	s.ctl.mu.Lock()
+	defer s.ctl.mu.Unlock()
+	if s.ctl.health == nil {
+		s.ctl.health = map[string]observedHealth{}
+	}
+	if !rs.Healthy() {
+		s.ctl.health[key] = observedHealth{artifact: artifact}
+		return time.Time{}
+	}
+	since := rs.HealthySince()
+	switch prev, seen := s.ctl.health[key]; {
+	case seen && prev.since.IsZero():
+		since = s.now() // recovered: the soak starts now
+	case seen && prev.artifact == artifact && prev.since.After(since):
+		since = prev.since
+	}
+	s.ctl.health[key] = observedHealth{artifact: artifact, since: since}
+	return since
 }
 
 // Gate evaluates the gates of a promotion.
