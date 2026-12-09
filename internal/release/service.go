@@ -309,7 +309,7 @@ func (s *Service) Approve(ctx context.Context, reqID string, id authz.Identity, 
 		return req, "", err
 	}
 	s.audit(id.User, id.Groups, req.To, "approve", req.Target(),
-		fmt.Sprintf("Approved request %s (%s -> %s, %d/%d)", req.ID, req.From, req.Shown(), len(req.Approvals), req.MinApprovals), audit.StatusOK, nil)
+		fmt.Sprintf("Approved request %s (%s from %s, %d/%d)", req.ID, req.Shown(), req.From, len(req.Approvals), req.MinApprovals), audit.StatusOK, nil)
 	if req.Status != RequestApproved {
 		return req, fmt.Sprintf("Approved (%d of %d approvals).", len(req.Approvals), req.MinApprovals), nil
 	}
@@ -321,7 +321,7 @@ func (s *Service) Approve(ctx context.Context, reqID string, id authz.Identity, 
 func (s *Service) Reject(ctx context.Context, reqID string, id authz.Identity, comment string) (Request, error) {
 	req, err := s.Requests.Reject(ctx, reqID, id, comment)
 	if err == nil {
-		s.audit(id.User, id.Groups, req.To, "reject", req.Target(), fmt.Sprintf("Rejected request %s (%s -> %s): %s", req.ID, req.From, req.Shown(), cmp.Or(comment, "no reason given")), audit.StatusOK, nil)
+		s.audit(id.User, id.Groups, req.To, "reject", req.Target(), fmt.Sprintf("Rejected request %s (%s from %s): %s", req.ID, req.Shown(), req.From, cmp.Or(comment, "no reason given")), audit.StatusOK, nil)
 	}
 	return req, err
 }

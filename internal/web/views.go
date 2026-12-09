@@ -326,6 +326,11 @@ func (s *Server) handlePromoteExecute(w http.ResponseWriter, r *http.Request) {
 		}
 		req, created, err := rel.Request(r.Context(), plan, mode, gate, id, "")
 		if err != nil {
+			if dp := (*release.DirectPatchError)(nil); errors.As(err, &dp) {
+				s.recordAudit(r, toCluster, "request-promotion", ref.String(), mode, audit.StatusDenied, err)
+				s.render(w, http.StatusConflict, "toast", toast{Error: true, Message: "Not promoted: " + err.Error() + "."})
+				return
+			}
 			s.render(w, http.StatusInternalServerError, "toast", toast{Error: true, Message: "Requesting the promotion failed: " + err.Error()})
 			return
 		}
@@ -376,6 +381,12 @@ func (s *Server) handlePromoteExecute(w http.ResponseWriter, r *http.Request) {
 	}
 
 	detail, err := rel.Exec.Execute(r.Context(), plan, mode, id.User, forceFrozen)
+	if dp := (*release.DirectPatchError)(nil); errors.As(err, &dp) {
+		// Refused before anything changed: not a failed promotion.
+		s.recordAudit(r, toCluster, "promote", ref.String(), mode, audit.StatusDenied, err)
+		s.render(w, http.StatusConflict, "toast", toast{Error: true, Message: "Not promoted: " + err.Error() + "."})
+		return
+	}
 	if err != nil {
 		s.recordAudit(r, toCluster, "promote", ref.String(), mode, audit.StatusError, err)
 		s.notifyPromotion(r, plan, mode, "", err)

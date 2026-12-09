@@ -53,7 +53,7 @@ func TestPreviewDoesNotOfferDirectPatchOfKustomizationAppliedObjects(t *testing.
 	form := url.Values{"kind": {"ocirepositories"}, "ns": {"flux-system"}, "name": {"payments-api"},
 		"from": {"dev"}, "to": {"staging"}, "mode": {"cluster-patch"}}.Encode()
 	res, body := doAsOIDC(srv, http.MethodPost, "/promotions/execute", form, admin)
-	if res.StatusCode < 400 || !strings.Contains(body, "applied by Kustomization flux-system/infra-core") {
+	if res.StatusCode != http.StatusConflict || !strings.Contains(body, "applied by Kustomization flux-system/infra-core") {
 		t.Fatalf("execute = %d %s", res.StatusCode, body)
 	}
 }
