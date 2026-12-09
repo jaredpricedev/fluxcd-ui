@@ -90,6 +90,7 @@ func BuildManager(broker *store.Broker, auditLog *audit.Log, log *slog.Logger) (
 			return nil, err
 		}
 		setDemoValues(sp.cfg.Name, sp.objects)
+		markAppliedBy(sp.cfg.Name, sp.objects)
 		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(sp.objects...).Build()
 		st := store.New(c, broker, installed...)
 		clusterName := sp.cfg.Name
@@ -356,6 +357,27 @@ func prodFixtures() []client.Object {
 		}),
 	}
 	return append(objs, sharedEcosystem("prod")...)
+}
+
+// AppliedBy marks demo objects ("cluster/namespace/name") as applied by a
+// Flux Kustomization ("namespace/name"), as kustomize-controller labels
+// them: promotions cannot patch them directly.
+var AppliedBy = map[string]string{}
+
+func markAppliedBy(clusterName string, objs []client.Object) {
+	for _, o := range objs {
+		ks, ok := AppliedBy[clusterName+"/"+o.GetNamespace()+"/"+o.GetName()]
+		if !ok {
+			continue
+		}
+		ns, name, _ := strings.Cut(ks, "/")
+		l := o.GetLabels()
+		if l == nil {
+			l = map[string]string{}
+		}
+		l["kustomize.toolkit.fluxcd.io/name"], l["kustomize.toolkit.fluxcd.io/namespace"] = name, ns
+		o.SetLabels(l)
+	}
 }
 
 // BrokenVersions are the demo's bad releases: checkout-ui 2.1.0 works in

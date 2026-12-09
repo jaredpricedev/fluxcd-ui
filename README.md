@@ -153,6 +153,16 @@ pipelines:
 
 Rollouts, blocked versions and requests are shown on `/promotions`, and every step is in the audit trail and the notifications.
 
+#### Objects that a Kustomization applies
+
+A direct patch (`cluster-patch`, the default mode) changes the object in the cluster. When a Flux Kustomization applies that object — from Git or from an OCI artifact; kustomize-controller labels what it applies with `kustomize.toolkit.fluxcd.io/name` — the Kustomization puts its own version back at its next reconciliation, and would keep a digest the promotion pinned after its source moves on. So fluxcd-ui does not patch such objects (for a HelmRelease using `chartRef`, the OCIRepository it takes its chart from):
+
+- the promotion preview explains why and does not offer the direct patch, and the server refuses one posted anyway, as well as a request for one;
+- a pipeline stage whose target is applied this way does not promote it: the stage note says why, and a `promotion-failed` notification is sent once per version;
+- a rollback of such an object fails with the same reason rather than being undone silently.
+
+Promote these objects with the `oci-retag` mode (each cluster's OCIRepository follows its own tag, `ociTag`, which fluxcd-ui moves to the promoted digest) or `git-pr`, or change the version where the Kustomization takes it from. An object annotated `kustomize.toolkit.fluxcd.io/reconcile: disabled`, or `kustomize.toolkit.fluxcd.io/ssa: Ignore` or `IfNotPresent`, is left alone by kustomize-controller and is patched directly as usual; so are objects whose Kustomization no longer exists.
+
 #### Tags that are pushed again
 
 A tag is not a version: `1.5.0` can be pushed again with other content. fluxcd-ui tracks artifacts (tag and digest), so:

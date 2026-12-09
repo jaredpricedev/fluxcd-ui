@@ -78,6 +78,9 @@ func (e *Executor) Execute(ctx context.Context, plan *promote.Plan, mode, user s
 		}
 		detail = fmt.Sprintf("Opened promotion PR #%d (%s): %s", pr.Number, pr.Branch, pr.URL)
 	case ModeClusterPatch, "":
+		if err := e.CheckDirectPatch(ctx, plan); err != nil {
+			return "", err
+		}
 		switch plan.KindID {
 		case "ocirepositories":
 			// Pinning the digest promotes exactly the artifact that was
@@ -158,4 +161,32 @@ func (e *Executor) chartDigest(ctx context.Context, plan *promote.Plan) string {
 		return ""
 	}
 	return d
+}
+
+// DirectPatchError reports that a direct patch would not stick: a Flux
+// Kustomization applies the object it would patch.
+type DirectPatchError struct {
+	Cluster string
+	Target  store.ObjectRef // the object a direct patch changes
+	Owner   string          // "namespace/name" of the Kustomization applying it
+}
+
+func (e *DirectPatchError) Error() string {
+	return fmt.Sprintf("%s in %s is applied by Kustomization %s, which would undo a direct patch at its next reconciliation "+
+		"(and keep a pinned digest after its source moves on): promote it with the oci-retag or git-pr mode, "+
+		"or annotate it kustomize.toolkit.fluxcd.io/reconcile: disabled to change it in the cluster",
+		e.Target, e.Cluster, e.Owner)
+}
+
+// CheckDirectPatch returns a *DirectPatchError when a direct patch of the
+// plan's target would be undone by the Kustomization applying it.
+func (e *Executor) CheckDirectPatch(ctx context.Context, plan *promote.Plan) error {
+	toCl, ok := e.Clusters.Get(plan.ToCluster)
+	if !ok || toCl.Store == nil {
+		return nil
+	}
+	if target, owner, blocked := toCl.Store.DirectPatchOwner(ctx, plan.KindID, plan.Namespace, plan.Name); blocked {
+		return &DirectPatchError{Cluster: plan.ToCluster, Target: target, Owner: owner}
+	}
+	return nil
 }

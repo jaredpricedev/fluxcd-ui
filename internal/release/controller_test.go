@@ -2,6 +2,7 @@ package release_test
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -10,7 +11,9 @@ import (
 	"sigs.k8s.io/yaml"
 
 	"github.com/jaredpricedev/fluxcd-ui/internal/audit"
+	"github.com/jaredpricedev/fluxcd-ui/internal/authz"
 	"github.com/jaredpricedev/fluxcd-ui/internal/cluster"
+	"github.com/jaredpricedev/fluxcd-ui/internal/demo"
 	"github.com/jaredpricedev/fluxcd-ui/internal/flux"
 	"github.com/jaredpricedev/fluxcd-ui/internal/promote"
 	"github.com/jaredpricedev/fluxcd-ui/internal/release"
@@ -394,5 +397,53 @@ func TestBlockCoversOnlyTheFailedDigest(t *testing.T) {
 	}
 	if ok, _ := svc.Rollouts.Unblock(ctx, obj, "1.5.0", "sha256:aa"); !ok {
 		t.Fatal("the failed digest was not unblocked")
+	}
+}
+
+func TestKustomizationAppliedObjectsAreNotPatchedDirectly(t *testing.T) {
+	demo.AppliedBy["staging/flux-system/payments-api"] = "flux-system/infra-core"
+	t.Cleanup(func() { delete(demo.AppliedBy, "staging/flux-system/payments-api") })
+	ctx := context.Background()
+	svc, mgr, _ := newService(t, autoPolicy(false))
+	newClock(svc)
+	var warned []release.Event
+	svc.OnEvent = func(e release.Event) {
+		if e.Type == release.EventPromotionFailed {
+			warned = append(warned, e)
+		}
+	}
+
+	// The pipeline promotes checkout-ui but leaves payments-api, which
+	// infra-core applies in staging, and says why, once.
+	svc.Reconcile(ctx)
+	svc.Reconcile(ctx)
+	if got := ociTag(t, mgr, "staging", "payments-api"); got == "1.5.0" {
+		t.Fatal("payments-api was patched in staging although a Kustomization applies it")
+	}
+	if got := ociTag(t, mgr, "staging", "checkout-ui"); got != "2.1.0" {
+		t.Fatalf("staging checkout-ui = %q, want auto-promoted 2.1.0", got)
+	}
+	st, _ := svc.StageStatus("ocirepositories/flux-system/payments-api", "staging")
+	if !strings.Contains(st.Message, "applied by Kustomization flux-system/infra-core") {
+		t.Fatalf("stage note = %q", st.Message)
+	}
+	if len(warned) != 1 || !strings.Contains(warned[0].Text, "oci-retag or git-pr") {
+		t.Fatalf("warnings = %+v, want one", warned)
+	}
+
+	// Neither a promotion by hand nor a request for one gets through.
+	plan, err := svc.Exec.Plan(ctx, "ocirepositories", "flux-system", "payments-api", "dev", "staging")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dpe *release.DirectPatchError
+	if _, err := svc.Exec.Execute(ctx, plan, release.ModeClusterPatch, "jared", true); !errors.As(err, &dpe) || dpe.Owner != "flux-system/infra-core" {
+		t.Fatalf("direct patch = %v", err)
+	}
+	if _, _, err := svc.Request(ctx, plan, release.ModeClusterPatch, svc.Gate(ctx, plan), authz.Identity{User: "jared"}, ""); !errors.As(err, &dpe) {
+		t.Fatalf("request for a direct patch = %v", err)
+	}
+	if got := ociTag(t, mgr, "staging", "payments-api"); got == "1.5.0" {
+		t.Fatal("payments-api was patched in staging")
 	}
 }

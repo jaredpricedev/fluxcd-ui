@@ -4,6 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
+
+	kustomizev1 "github.com/fluxcd/kustomize-controller/api/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -78,6 +82,58 @@ func (s *Store) FrozenObjects(ctx context.Context) (objs []FrozenObject, ok bool
 		}
 	}
 	return objs, true, nil
+}
+
+// Annotations with which an object tells kustomize-controller to leave
+// changes made in the cluster alone.
+const (
+	ksReconcileAnnotation = "kustomize.toolkit.fluxcd.io/reconcile" // "disabled"
+	ksSSAAnnotation       = "kustomize.toolkit.fluxcd.io/ssa"       // "Ignore", "IfNotPresent"
+)
+
+// DirectPatchOwner reports whether patching an object directly in the
+// cluster would be undone: it names the Kustomization that applies the
+// object a promotion patches (for a HelmRelease taking its chart from an
+// OCIRepository, that OCIRepository) and reports blocked when that
+// Kustomization exists and would reapply the object. kustomize-controller
+// leaves objects annotated kustomize.toolkit.fluxcd.io/reconcile: disabled,
+// or ssa: Ignore or IfNotPresent, as they are in the cluster.
+func (s *Store) DirectPatchOwner(ctx context.Context, kindID, namespace, name string) (target ObjectRef, owner string, blocked bool) {
+	k, ok := flux.KindByID(kindID)
+	if !ok {
+		return ObjectRef{}, "", false
+	}
+	target = ObjectRef{Kind: k.GVK.Kind, Namespace: namespace, Name: name}
+	if kindID == "helmreleases" {
+		if src, ok := s.HelmReleaseChartRef(ctx, namespace, name); ok {
+			target = src
+			k, _ = flux.KindByID("ocirepositories")
+		}
+	}
+	obj := k.NewObjectFor(s.State(k.ID).GVK)
+	if err := s.reader.Get(ctx, client.ObjectKey{Namespace: target.Namespace, Name: target.Name}, obj); err != nil {
+		return target, "", false
+	}
+	l := obj.GetLabels()
+	ksName, ksNS := l["kustomize.toolkit.fluxcd.io/name"], l["kustomize.toolkit.fluxcd.io/namespace"]
+	if ksName == "" {
+		return target, "", false
+	}
+	owner = ksNS + "/" + ksName
+	a := obj.GetAnnotations()
+	if strings.EqualFold(a[ksReconcileAnnotation], "disabled") {
+		return target, owner, false
+	}
+	switch strings.ToLower(a[ksSSAAnnotation]) {
+	case "ignore", "ifnotpresent":
+		return target, owner, false
+	}
+	// Labels left behind by a Kustomization that no longer exists.
+	ks := &kustomizev1.Kustomization{}
+	if err := s.reader.Get(ctx, client.ObjectKey{Namespace: ksNS, Name: ksName}, ks); apierrors.IsNotFound(err) {
+		return target, owner, false
+	}
+	return target, owner, true
 }
 
 // GitOpsOwner returns the Flux Kustomization ("namespace/name") that applies

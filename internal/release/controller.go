@@ -74,9 +74,10 @@ type StageStatus struct {
 
 type controllerState struct {
 	mu       sync.Mutex
-	status   map[string]StageStatus    // object|cluster
-	retryAt  map[string]time.Time      // object|cluster@version: failed auto-promotions back off
-	health   map[string]observedHealth // object|cluster: health of sources as observed
+	status   map[string]StageStatus // object|cluster
+	retryAt  map[string]time.Time   // object|cluster@version: failed auto-promotions back off
+	health   map[string]observedHealth
+	warned   map[string]bool // object|cluster@version@digest: warned that it cannot be promoted // object|cluster: health of sources as observed
 	lastTick time.Time
 }
 
@@ -498,6 +499,19 @@ func (s *Service) autoPromoteOne(ctx context.Context, c candidate, rollouts []Ro
 		return "up to date"
 	}
 
+	mode := cmp.Or(c.stage.Mode, ModeClusterPatch)
+	if mode == ModeClusterPatch {
+		if err := s.Exec.CheckDirectPatch(ctx, plan); err != nil {
+			s.warnOnce(key, Event{
+				Type: EventPromotionFailed, Severity: "warning",
+				Title:   fmt.Sprintf("%s %s cannot be promoted to %s by a direct patch", c.row.Name, version, c.target.Cluster),
+				Text:    err.Error(),
+				Cluster: c.target.Cluster, Tier: c.target.Tier, Kind: c.row.Kind, Namespace: c.row.Namespace, Name: c.row.Name, Version: version, By: by,
+			})
+			return "cannot promote by a direct patch: " + err.Error()
+		}
+	}
+
 	if c.stage.Approval.Required {
 		for _, r := range requests {
 			if r.KindID == c.row.KindID && r.Namespace == c.row.Namespace && r.Name == c.row.Name && r.To == c.target.Cluster && sameArtifact(r.Version, r.Digest, version, digest) {
@@ -520,7 +534,6 @@ func (s *Service) autoPromoteOne(ctx context.Context, c candidate, rollouts []Ro
 		return fmt.Sprintf("promotion of %s requested (%s)", version, req.Status)
 	}
 
-	mode := cmp.Or(c.stage.Mode, ModeClusterPatch)
 	detail, err := s.Exec.Execute(ctx, plan, mode, by, false)
 	if err != nil {
 		s.audit(by, nil, c.target.Cluster, "auto-promote", c.row.Kind+" "+c.row.Namespace+"/"+c.row.Name, fmt.Sprintf("%s -> %s from %s", cmp.Or(plan.ToVersion, "none"), version, c.src.Cluster), audit.StatusError, err)
@@ -565,4 +578,19 @@ func artifactKey(version, digest string) string {
 		return version
 	}
 	return version + "@" + digest
+}
+
+// warnOnce emits an event the first time key is warned about.
+func (s *Service) warnOnce(key string, e Event) {
+	s.ctl.mu.Lock()
+	if s.ctl.warned == nil {
+		s.ctl.warned = map[string]bool{}
+	}
+	seen := s.ctl.warned[key]
+	s.ctl.warned[key] = true
+	s.ctl.mu.Unlock()
+	if !seen {
+		s.Log.Warn(e.Title, "reason", e.Text)
+		s.emit(e)
+	}
 }

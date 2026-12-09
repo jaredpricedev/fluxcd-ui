@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -240,9 +241,9 @@ type promotePreviewData struct {
 	CanOverrideFreeze bool
 	CanOverrideGates  bool
 	Actions           bool // actions are enabled at all
-	// GitOpsOwner is the Kustomization ("namespace/name") that applies the
-	// target object from Git: it reverts a direct patch.
-	GitOpsOwner string
+	// DirectPatch, when set, is why the target cannot be patched directly:
+	// a Kustomization applies it. The direct patch mode is then not offered.
+	DirectPatch *release.DirectPatchError
 	Err         error
 }
 
@@ -266,9 +267,12 @@ func (s *Server) handlePromotePreview(w http.ResponseWriter, r *http.Request) {
 		data.CanPromote = s.opts.Actions && s.allowedCtx(ctx, r, verb, ref)
 		data.CanOverrideFreeze = data.CanPromote && plan.ToFrozen && !data.Gate.NeedsApproval() && s.allowedCtx(ctx, r, authz.VerbOverrideFreeze, ref)
 		data.CanOverrideGates = data.CanPromote && !data.Gate.NeedsApproval() && !data.Gate.SoakMet() && s.allowedCtx(ctx, r, authz.VerbOverrideGates, ref)
-		if toCl, ok := s.opts.Clusters.Get(plan.ToCluster); ok && toCl.Store != nil {
-			if k, ok := flux.KindByID(plan.KindID); ok {
-				data.GitOpsOwner, _ = toCl.Store.GitOpsOwner(r.Context(), k, plan.Namespace, plan.Name)
+		if err := rel.Exec.CheckDirectPatch(r.Context(), plan); err != nil {
+			errors.As(err, &data.DirectPatch)
+			if data.DirectPatch != nil {
+				shown := *plan // the executor refuses it anyway; do not offer it
+				shown.AvailableModes = slices.DeleteFunc(slices.Clone(plan.AvailableModes), func(m string) bool { return m == release.ModeClusterPatch })
+				data.Plan = &shown
 			}
 		}
 	}

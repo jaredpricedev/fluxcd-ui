@@ -334,13 +334,11 @@
         <pre class="max-h-52 overflow-auto rounded-lg border border-slate-200 bg-slate-50 p-3 font-mono text-xs dark:border-slate-800 dark:bg-slate-950">{{.ProposedYAML}}</pre>
       </div>
 
-      {{- with $.GitOpsOwner}}
-      {{- if has $.Plan.AvailableModes "cluster-patch"}}
-      <div class="rounded-lg border border-sky-300 bg-sky-50 p-3 text-xs text-sky-900 dark:border-sky-500/30 dark:bg-sky-500/10 dark:text-sky-200">
-        <strong>Managed from Git:</strong> Kustomization <span class="font-mono">{{.}}</span> applies this object in {{$.Plan.ToCluster}}, so a direct patch is reverted at its next reconciliation.
-        {{- if has $.Plan.AvailableModes "git-pr"}} Prefer opening a GitOps PR.{{else}} Change the version in Git (or configure <code class="font-mono">--git-provider</code> for promotion PRs) to make it stick.{{end}}
+      {{- with $.DirectPatch}}
+      <div class="rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200" data-direct-patch-blocked>
+        <strong>Applied by Flux:</strong> Kustomization <span class="font-mono">{{.Owner}}</span> applies {{.Target}} in {{.Cluster}}, so a direct patch would be undone at its next reconciliation and is not offered.
+        {{- if $.Plan.AvailableModes}} Promote with one of the modes below.{{else}} Change the version where the Kustomization takes it from (its Git repository or OCI artifact), configure the <code class="font-mono">oci-retag</code> or <code class="font-mono">git-pr</code> promotion mode, or annotate the object <code class="font-mono">kustomize.toolkit.fluxcd.io/reconcile: disabled</code> to change it in the cluster.{{end}}
       </div>
-      {{- end}}
       {{- end}}
 
       {{- if $.CanPromote}}

@@ -238,6 +238,12 @@ func (s *Service) Gate(ctx context.Context, plan *promote.Plan) Gate {
 
 // Request records a promotion request for a stage that needs approval.
 func (s *Service) Request(ctx context.Context, plan *promote.Plan, mode string, g Gate, requester authz.Identity, requestedBy string) (Request, bool, error) {
+	if cmp.Or(mode, ModeClusterPatch) == ModeClusterPatch {
+		// Refuse now rather than when the request is approved.
+		if err := s.Exec.CheckDirectPatch(ctx, plan); err != nil {
+			return Request{}, false, err
+		}
+	}
 	st := g.Stage.Stage()
 	r := Request{
 		RequestedBy:     cmp.Or(requestedBy, requester.User, "anonymous"),
