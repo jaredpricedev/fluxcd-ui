@@ -34,6 +34,7 @@ import (
 	"github.com/jaredpricedev/fluxcd-ui/internal/authz"
 	"github.com/jaredpricedev/fluxcd-ui/internal/cluster"
 	"github.com/jaredpricedev/fluxcd-ui/internal/demo"
+	"github.com/jaredpricedev/fluxcd-ui/internal/notify"
 	"github.com/jaredpricedev/fluxcd-ui/internal/oidc"
 	"github.com/jaredpricedev/fluxcd-ui/internal/promote"
 	"github.com/jaredpricedev/fluxcd-ui/internal/release"
@@ -317,6 +318,17 @@ func run(cfg appConfig, log *slog.Logger) error {
 		Clusters: mgr, OCI: cfg.webOpts.OCIPromoter, Git: cfg.webOpts.GitPromoter,
 	}, st, auditLog, log.With("component", "release"))
 	cfg.webOpts.Release = rel
+	rel.OnEvent = func(e release.Event) {
+		link := notify.PromotionsLink
+		if e.Type == release.EventFreeze {
+			link = notify.ClusterLink(e.Cluster)
+		}
+		notifier.Notify(notify.Event{
+			Type: e.Type, Severity: e.Severity, Title: e.Title, Text: e.Text,
+			Cluster: e.Cluster, Tier: e.Tier, Kind: e.Kind, Namespace: e.Namespace, Name: e.Name,
+			Version: e.Version, By: e.By, Link: link,
+		})
+	}
 	if len(policy.Pipelines) > 0 {
 		log.Info("release pipelines configured", "pipelines", len(policy.Pipelines))
 	}

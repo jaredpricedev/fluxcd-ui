@@ -302,10 +302,20 @@ func (s *Service) TryExecute(ctx context.Context, req Request) (Request, string,
 	if execErr != nil {
 		req, err = s.Requests.Finish(ctx, req.ID, execErr.Error(), true)
 		s.audit(by, nil, req.To, "promote", req.Target(), "Approved request "+req.ID, audit.StatusError, execErr)
+		s.emit(Event{
+			Type: EventPromotionFailed, Severity: "error",
+			Title: fmt.Sprintf("Approved promotion of %s %s to %s failed", req.Name, req.Version, req.To), Text: execErr.Error(),
+			Cluster: req.To, Tier: req.ToTier, Kind: req.Kind, Namespace: req.Namespace, Name: req.Name, Version: req.Version, By: by,
+		})
 		return req, "", errors.Join(fmt.Errorf("promotion failed: %w", execErr), err)
 	}
 	req, err = s.Requests.Finish(ctx, req.ID, detail, false)
 	s.audit(by, nil, req.To, "promote", req.Target(), "Approved request "+req.ID+": "+detail, audit.StatusOK, nil)
+	s.emit(Event{
+		Type: EventPromotion, Severity: "info",
+		Title: fmt.Sprintf("Promoted %s %s to %s", req.Name, req.Version, req.To), Text: "Approved request " + req.ID + ": " + detail,
+		Cluster: req.To, Tier: req.ToTier, Kind: req.Kind, Namespace: req.Namespace, Name: req.Name, Version: req.Version, By: by,
+	})
 	s.Promoted(ctx, plan, req.Mode, TriggerApproval, by)
 	return req, detail, err
 }

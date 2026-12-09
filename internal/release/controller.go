@@ -41,6 +41,8 @@ const (
 	EventVerificationFailed = "verification-failed"
 	EventRollback           = "rollback"
 	EventFreeze             = "freeze"
+	EventPromotion          = "promotion"
+	EventPromotionFailed    = "promotion-failed"
 )
 
 func (s *Service) emit(e Event) {
