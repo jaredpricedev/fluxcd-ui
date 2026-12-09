@@ -7,6 +7,7 @@ import (
 
 	helmv2 "github.com/fluxcd/helm-controller/api/v2"
 	kustomizev1 "github.com/fluxcd/kustomize-controller/api/v1"
+	fluxmeta "github.com/fluxcd/pkg/apis/meta"
 	sourcev1 "github.com/fluxcd/source-controller/api/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -63,5 +64,31 @@ func TestDirectPatchOwner(t *testing.T) {
 		if target.String() != tt.target || owner != tt.owner || blocked != tt.blocked {
 			t.Errorf("%s %s/%s = %s, %q, %v; want %s, %q, %v", tt.kind, tt.ns, tt.name, target, owner, blocked, tt.target, tt.owner, tt.blocked)
 		}
+	}
+}
+
+func TestChartSourceDigestIsTheManifestDigest(t *testing.T) {
+	scheme, err := flux.NewScheme()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const manifest = "sha256:3f68101cada19cff8ded3b130348c90d6d63ecb3355f7cd7645493dc5658d645"
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(
+		&sourcev1.OCIRepository{
+			ObjectMeta: om("flux-system", "chart"),
+			Spec:       sourcev1.OCIRepositorySpec{Reference: &sourcev1.OCIRepositoryRef{Tag: "dev1"}},
+			Status: sourcev1.OCIRepositoryStatus{Artifact: &fluxmeta.Artifact{
+				Revision: "dev1@" + manifest,
+				Digest:   "sha256:ef26a663c4d434fe9a68d802ef15887d3100c2640255f99ee4be27d83d3d83c1", // the stored tarball
+			}},
+		},
+		&helmv2.HelmRelease{
+			ObjectMeta: om("apps", "web"),
+			Spec:       helmv2.HelmReleaseSpec{ChartRef: &helmv2.CrossNamespaceSourceReference{Kind: "OCIRepository", Name: "chart", Namespace: "flux-system"}},
+		},
+	).Build()
+	st := New(c, NewBroker(time.Millisecond))
+	if got := st.ChartSourceDigest(context.Background(), "apps", "web"); got != manifest {
+		t.Fatalf("ChartSourceDigest = %s, want the manifest digest %s", got, manifest)
 	}
 }

@@ -320,8 +320,8 @@ func (s *Store) HelmReleaseChartRef(ctx context.Context, namespace, name string)
 	return ObjectRef{}, false
 }
 
-// ChartSourceDigest returns the digest of the artifact the OCIRepository
-// a HelmRelease's spec.chartRef names holds now, or "".
+// ChartSourceDigest returns the manifest digest of the artifact the
+// OCIRepository a HelmRelease's spec.chartRef names holds now, or "".
 func (s *Store) ChartSourceDigest(ctx context.Context, namespace, name string) string {
 	src, ok := s.HelmReleaseChartRef(ctx, namespace, name)
 	if !ok {
@@ -331,7 +331,10 @@ func (s *Store) ChartSourceDigest(ctx context.Context, namespace, name string) s
 	if err := s.reader.Get(ctx, client.ObjectKey{Namespace: src.Namespace, Name: src.Name}, repo); err != nil || repo.Status.Artifact == nil {
 		return ""
 	}
-	return repo.Status.Artifact.Digest
+	// The OCI manifest digest is in the revision ("<tag>@sha256:..."):
+	// status.artifact.digest is the digest of source-controller's tarball.
+	_, digest := SplitVersion(flux.OCIRevision(repo))
+	return digest
 }
 
 // PromoteHelmReleaseChart moves a HelmRelease to chart version: through the
