@@ -31,6 +31,7 @@ import (
 	"github.com/jaredpricedev/fluxcd-ui/internal/demo"
 	"github.com/jaredpricedev/fluxcd-ui/internal/oidc"
 	"github.com/jaredpricedev/fluxcd-ui/internal/promote"
+	"github.com/jaredpricedev/fluxcd-ui/internal/release"
 	"github.com/jaredpricedev/fluxcd-ui/internal/state"
 	"github.com/jaredpricedev/fluxcd-ui/internal/store"
 	"github.com/jaredpricedev/fluxcd-ui/internal/web"
@@ -59,6 +60,7 @@ type appConfig struct {
 	auditLogLines   bool
 	auditWebhook    string
 	auditToken      string
+	policyConfig    string
 	oidcCfg         oidc.Config
 	ociCfg          promote.OCIConfig
 	gitCfg          promote.GitConfig
@@ -121,6 +123,9 @@ func main() {
 	flag.BoolVar(&cfg.webOpts.YAMLView, "yaml-view", true, "offer each object as YAML in its drawer")
 	flag.BoolVar(&cfg.webOpts.ReleaseContent, "helm-release-content", false, "offer the values and manifest of a HelmRelease's current Helm release")
 	flag.BoolVar(&cfg.webOpts.ManagedStatus, "managed-objects-status", true, "show the health of the objects a Kustomization or HelmRelease manages")
+	// Release management: pipelines, gates, approvals, freeze windows.
+	flag.StringVar(&cfg.policyConfig, "policy-config", "", "path to a YAML file with pipelines and freezeWindows (they may also be given in --clusters-config)")
+
 	// Durable state and audit trail.
 	flag.StringVar(&cfg.stateNamespace, "state-namespace", os.Getenv("POD_NAMESPACE"), "namespace whose ConfigMaps keep the audit trail, promotion requests and rollouts (default: the pod's namespace; empty out of cluster keeps them in memory)")
 	flag.IntVar(&cfg.auditMax, "audit-max-entries", 1000, "audit entries kept (and shown on /audit)")
@@ -292,6 +297,19 @@ func run(cfg appConfig, log *slog.Logger) error {
 	auditLog.Attach(st)
 	go auditLog.Run(ctx, 3*time.Second, log)
 
+	policy, err := loadPolicy(cfg)
+	if err != nil {
+		return err
+	}
+	rel := release.NewService(policy, mgr, &release.Executor{
+		Clusters: mgr, OCI: cfg.webOpts.OCIPromoter, Git: cfg.webOpts.GitPromoter,
+	}, st, auditLog, log.With("component", "release"))
+	cfg.webOpts.Release = rel
+	if len(policy.Pipelines) > 0 {
+		log.Info("release pipelines configured", "pipelines", len(policy.Pipelines))
+	}
+	go runEvery(ctx, 15*time.Second, rel.Tick)
+
 	switch cfg.authorization {
 	case "groups":
 		gr := authz.NewGroupRoles(authz.GroupRoleConfig{
@@ -372,6 +390,32 @@ func run(cfg appConfig, log *slog.Logger) error {
 	err = httpSrv.Shutdown(shutdownCtx)
 	mgr.Close()
 	return err
+}
+
+// loadPolicy reads pipelines and freeze windows; demo mode has its own.
+func loadPolicy(cfg appConfig) (*release.Policy, error) {
+	if cfg.demoMode && cfg.policyConfig == "" {
+		return demo.Policy(), nil
+	}
+	clustersFile := cfg.clustersConfig
+	if cfg.demoMode {
+		clustersFile = ""
+	}
+	return release.LoadPolicy(clustersFile, cfg.policyConfig)
+}
+
+// runEvery calls fn every interval until ctx is done.
+func runEvery(ctx context.Context, interval time.Duration, fn func(context.Context)) {
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			fn(ctx)
+		}
+	}
 }
 
 // openState returns where durable records are kept: ConfigMaps in

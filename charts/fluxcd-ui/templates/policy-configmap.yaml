@@ -1,0 +1,18 @@
+{{- if or .Values.pipelines .Values.freezeWindows -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "fluxcd-ui.fullname" . }}-policy
+  labels:
+    {{- include "fluxcd-ui.labels" . | nindent 4 }}
+data:
+  policy.yaml: |
+    {{- with .Values.pipelines }}
+    pipelines:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
+    {{- with .Values.freezeWindows }}
+    freezeWindows:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
+{{- end }}

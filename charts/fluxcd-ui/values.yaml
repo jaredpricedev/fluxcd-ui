@@ -48,6 +48,32 @@ multiCluster:
     namespace: "" # defaults to Release.Namespace
     labelSelector: "fluxcd-ui.jaredpricedev.io/cluster=true"
 
+# Release pipelines chain clusters into stages. Stages are not hard-coded:
+# list the clusters in the order versions move through them. An object skips
+# stages whose cluster does not run it. Per object, the annotation
+# fluxcd-ui.jaredpricedev.io/pipeline picks a pipeline (or "none"), and
+# fluxcd-ui.jaredpricedev.io/auto-promote: "false" stops auto-promotion.
+# Example:
+#   - name: apps
+#     match:
+#       namespaces: ["apps"]          # globs; also kinds and names
+#     stages:
+#       - cluster: dev1
+#       - cluster: dev2
+#         autoPromote: true           # promote as soon as dev1 passes
+#         soak: 10m                   # healthy in dev1 for 10m first
+#         verify: {timeout: 10m, rollback: true}
+#       - cluster: staging
+#         soak: 1h
+#       - cluster: prod
+#         soak: 24h
+#         mode: git-pr                # cluster-patch (default), git-pr, oci-retag
+#         approval: {required: true, minApprovals: 2, groups: ["k8s-admins"]}
+pipelines: []
+
+# Scheduled freeze windows (see the README).
+freezeWindows: []
+
 logs:
   enabled: true
 

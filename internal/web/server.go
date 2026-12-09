@@ -30,6 +30,8 @@ import (
 	"github.com/jaredpricedev/fluxcd-ui/internal/diff"
 	"github.com/jaredpricedev/fluxcd-ui/internal/flux"
 	"github.com/jaredpricedev/fluxcd-ui/internal/promote"
+	"github.com/jaredpricedev/fluxcd-ui/internal/release"
+	"github.com/jaredpricedev/fluxcd-ui/internal/state"
 	"github.com/jaredpricedev/fluxcd-ui/internal/store"
 )
 
@@ -105,6 +107,9 @@ type Options struct {
 	// OCIPromoter and GitPromoter power the /promotions workflows.
 	OCIPromoter *promote.OCIPromoter
 	GitPromoter *promote.GitPRPromoter
+	// Release runs pipelines, gates and promotion requests. When nil, a
+	// gate-less one (no pipelines, requests kept in memory) is used.
+	Release *release.Service
 }
 
 // Server is the HTTP handler of the UI.
@@ -145,11 +150,17 @@ func New(backend Backend, broker *store.Broker, opts Options, log *slog.Logger) 
 	if s.authz == nil {
 		s.authz = authz.AllowAll{}
 	}
+	if s.opts.Release == nil && s.opts.Clusters != nil {
+		s.opts.Release = release.NewService(nil, s.opts.Clusters,
+			&release.Executor{Clusters: s.opts.Clusters, OCI: opts.OCIPromoter, Git: opts.GitPromoter},
+			state.NewMemory(), opts.Audit, log)
+	}
 	s.mux.HandleFunc("GET /{$}", s.handleIndex)
 	s.mux.HandleFunc("GET /topology", s.handleTopology)
 	s.mux.HandleFunc("GET /promotions", s.handlePromotions)
 	s.mux.HandleFunc("GET /promotions/preview", s.handlePromotePreview)
 	s.mux.HandleFunc("POST /promotions/execute", s.handlePromoteExecute)
+	s.mux.HandleFunc("POST /promotions/requests/{id}/{action}", s.handleRequestAction)
 	s.mux.HandleFunc("POST /clusters/{cluster}/freeze", s.handleClusterFreeze)
 	s.mux.HandleFunc("POST /clusters/{cluster}/unfreeze", s.handleClusterUnfreeze)
 	s.mux.HandleFunc("GET /automation", s.handleAutomation)

@@ -1,0 +1,337 @@
+package release
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"time"
+
+	"github.com/jaredpricedev/fluxcd-ui/internal/audit"
+	"github.com/jaredpricedev/fluxcd-ui/internal/authz"
+	"github.com/jaredpricedev/fluxcd-ui/internal/cluster"
+	"github.com/jaredpricedev/fluxcd-ui/internal/flux"
+	"github.com/jaredpricedev/fluxcd-ui/internal/promote"
+	"github.com/jaredpricedev/fluxcd-ui/internal/state"
+	"github.com/jaredpricedev/fluxcd-ui/internal/store"
+)
+
+// Service is release management for a fleet of clusters.
+type Service struct {
+	Policy   *Policy
+	Clusters *cluster.Manager
+	Exec     *Executor
+	Requests *Requests
+	Audit    *audit.Log
+	State    state.Store
+	Log      *slog.Logger
+
+	now func() time.Time
+}
+
+// NewService returns release management for mgr, keeping its records in st.
+func NewService(p *Policy, mgr *cluster.Manager, exec *Executor, st state.Store, auditLog *audit.Log, log *slog.Logger) *Service {
+	if p == nil {
+		p = &Policy{}
+	}
+	if log == nil {
+		log = slog.Default()
+	}
+	if exec == nil {
+		exec = &Executor{Clusters: mgr}
+	}
+	return &Service{
+		Policy:   p,
+		Clusters: mgr,
+		Exec:     exec,
+		Requests: NewRequests(st),
+		Audit:    auditLog,
+		State:    st,
+		Log:      log,
+		now:      time.Now,
+	}
+}
+
+// SetClock replaces the clock, for tests.
+func (s *Service) SetClock(now func() time.Time) {
+	s.now = now
+	s.Requests.now = now
+}
+
+func (s *Service) audit(user string, groups []string, cluster, action, target, detail string, status audit.Status, err error) {
+	if s.Audit == nil {
+		return
+	}
+	e := audit.Entry{User: cmp.Or(user, "anonymous"), Groups: groups, Cluster: cluster, Action: action, Target: target, Detail: detail, Status: status}
+	if err != nil {
+		e.Error = err.Error()
+	}
+	s.Audit.Record(e)
+}
+
+// annotations reads an object's annotations in cluster, or nil.
+func (s *Service) annotations(ctx context.Context, kindID, ns, name, clusterName string) map[string]string {
+	cl, ok := s.Clusters.Get(clusterName)
+	k, kok := flux.KindByID(kindID)
+	if !ok || !kok || cl.Store == nil {
+		return nil
+	}
+	a, _ := cl.Store.Annotations(ctx, k, ns, name)
+	return a
+}
+
+// StageOf returns the pipeline stage an object in clusterName is in.
+func (s *Service) StageOf(ctx context.Context, kindID, kind, ns, name, clusterName string) (StageRef, bool) {
+	return s.Policy.Lookup(kindID, kind, ns, name, clusterName, s.annotations(ctx, kindID, ns, name, clusterName))
+}
+
+// Gate is what a promotion into a pipeline stage must satisfy.
+type Gate struct {
+	Stage StageRef
+	// Source is the release status of the promoted version where it comes from.
+	Source    store.ReleaseStatus
+	SourceErr error
+	// HealthyFor is how long the version has been healthy in the source.
+	HealthyFor time.Duration
+	Frozen     bool
+}
+
+// InPipeline reports whether the target is a pipeline stage.
+func (g Gate) InPipeline() bool { return g.Stage.Valid() }
+
+// NeedsApproval reports whether the promotion must be requested.
+func (g Gate) NeedsApproval() bool { return g.InPipeline() && g.Stage.Stage().Approval.Required }
+
+// Soak is how long the version must have been healthy in the source.
+func (g Gate) Soak() time.Duration {
+	if !g.InPipeline() {
+		return 0
+	}
+	return g.Stage.Stage().Soak.Duration
+}
+
+// SoakMet reports whether the version soaked long enough in the source.
+func (g Gate) SoakMet() bool { return g.HealthyFor >= g.Soak() }
+
+// SoakRemaining is how much longer the version must soak.
+func (g Gate) SoakRemaining() time.Duration { return max(0, g.Soak()-g.HealthyFor) }
+
+// SoakStatus describes the soak in one sentence.
+func (g Gate) SoakStatus(version, from string) string {
+	switch {
+	case g.Soak() <= 0:
+		return ""
+	case g.SourceErr != nil:
+		return fmt.Sprintf("cannot judge %s in %s: %v", version, from, g.SourceErr)
+	case g.Source.Version != version:
+		return fmt.Sprintf("%s no longer runs %s (it runs %s)", from, version, cmp.Or(g.Source.Version, "nothing"))
+	case !g.Source.Healthy():
+		return fmt.Sprintf("%s is not healthy in %s: %s", version, from, g.Source.Summary())
+	case g.SoakMet():
+		return fmt.Sprintf("%s has been healthy in %s for %s (soak %s)", version, from, roundDur(g.HealthyFor), roundDur(g.Soak()))
+	default:
+		return fmt.Sprintf("%s has been healthy in %s for %s of the required %s", version, from, roundDur(g.HealthyFor), roundDur(g.Soak()))
+	}
+}
+
+// FormatDuration renders a duration compactly: "45s", "12m30s", "3h5m", "4d".
+func FormatDuration(d time.Duration) string { return roundDur(d) }
+
+func roundDur(d time.Duration) string {
+	switch {
+	case d >= 48*time.Hour:
+		return fmt.Sprintf("%dd", int(d.Hours()/24))
+	case d >= time.Hour:
+		return strings.TrimSuffix(d.Round(time.Minute).String(), "0s")
+	case d >= time.Minute:
+		return strings.TrimSuffix(d.Round(time.Second).String(), "0s")
+	default:
+		return d.Round(time.Second).String()
+	}
+}
+
+// sourceHealth reports how long version has been healthy in cluster.
+func (s *Service) sourceHealth(ctx context.Context, kindID, ns, name, clusterName, version string) (store.ReleaseStatus, time.Duration, error) {
+	cl, ok := s.Clusters.Get(clusterName)
+	if !ok || cl.Store == nil {
+		return store.ReleaseStatus{}, 0, fmt.Errorf("cluster %q unavailable", clusterName)
+	}
+	rs, err := cl.Store.ReleaseStatus(ctx, kindID, ns, name)
+	if err != nil {
+		return rs, 0, err
+	}
+	since := rs.HealthySince()
+	if rs.Version != version || since.IsZero() {
+		return rs, 0, nil
+	}
+	return rs, max(0, s.now().Sub(since)), nil
+}
+
+// Gate evaluates the gates of a promotion.
+func (s *Service) Gate(ctx context.Context, plan *promote.Plan) Gate {
+	g := Gate{Frozen: plan.ToFrozen}
+	ref, ok := s.StageOf(ctx, plan.KindID, plan.Kind, plan.Namespace, plan.Name, plan.ToCluster)
+	if !ok {
+		return g
+	}
+	g.Stage = ref
+	if ref.Stage().Soak.Duration > 0 {
+		g.Source, g.HealthyFor, g.SourceErr = s.sourceHealth(ctx, plan.KindID, plan.Namespace, plan.Name, plan.FromCluster, plan.FromVersion)
+	}
+	return g
+}
+
+// Request records a promotion request for a stage that needs approval.
+func (s *Service) Request(ctx context.Context, plan *promote.Plan, mode string, g Gate, requester authz.Identity, requestedBy string) (Request, bool, error) {
+	st := g.Stage.Stage()
+	r := Request{
+		RequestedBy:     cmp.Or(requestedBy, requester.User, "anonymous"),
+		KindID:          plan.KindID,
+		Kind:            plan.Kind,
+		Namespace:       plan.Namespace,
+		Name:            plan.Name,
+		From:            plan.FromCluster,
+		To:              plan.ToCluster,
+		ToTier:          plan.ToTier,
+		Version:         plan.FromVersion,
+		Digest:          plan.FromDigest,
+		PreviousVersion: plan.ToVersion,
+		Mode:            cmp.Or(mode, st.Mode),
+		Pipeline:        g.Stage.Pipeline.Name,
+		MinApprovals:    st.Approval.MinApprovals,
+		Groups:          st.Approval.Groups,
+		AllowSelf:       st.Approval.AllowSelfApproval,
+		ExpiresAt:       s.now().Add(st.Approval.ExpiresAfter.Duration).UTC(),
+	}
+	req, created, err := s.Requests.Create(ctx, r)
+	if err != nil {
+		return req, false, err
+	}
+	if created {
+		s.audit(req.RequestedBy, requester.Groups, req.To, "request-promotion", req.Target(),
+			fmt.Sprintf("Requested %s -> %s from %s (%s); needs %d approval(s)%s", cmp.Or(req.PreviousVersion, "none"), req.Version, req.From, req.Mode, req.MinApprovals, groupsNote(req.Groups)),
+			audit.StatusOK, nil)
+	}
+	return req, created, nil
+}
+
+func groupsNote(groups []string) string {
+	if len(groups) == 0 {
+		return ""
+	}
+	return " from " + strings.Join(groups, ", ")
+}
+
+// Approve records id's approval and, when the request has all its
+// approvals, makes the promotion if its gates allow. It returns what
+// happened.
+func (s *Service) Approve(ctx context.Context, reqID string, id authz.Identity, comment string) (Request, string, error) {
+	req, err := s.Requests.Approve(ctx, reqID, id, comment)
+	if err != nil {
+		return req, "", err
+	}
+	s.audit(id.User, id.Groups, req.To, "approve", req.Target(),
+		fmt.Sprintf("Approved request %s (%s -> %s, %d/%d)", req.ID, req.From, req.Version, len(req.Approvals), req.MinApprovals), audit.StatusOK, nil)
+	if req.Status != RequestApproved {
+		return req, fmt.Sprintf("Approved (%d of %d approvals).", len(req.Approvals), req.MinApprovals), nil
+	}
+	req, msg, err := s.TryExecute(ctx, req)
+	return req, msg, err
+}
+
+// Reject rejects a request.
+func (s *Service) Reject(ctx context.Context, reqID string, id authz.Identity, comment string) (Request, error) {
+	req, err := s.Requests.Reject(ctx, reqID, id, comment)
+	if err == nil {
+		s.audit(id.User, id.Groups, req.To, "reject", req.Target(), fmt.Sprintf("Rejected request %s (%s -> %s): %s", req.ID, req.From, req.Version, cmp.Or(comment, "no reason given")), audit.StatusOK, nil)
+	}
+	return req, err
+}
+
+// Cancel withdraws a request.
+func (s *Service) Cancel(ctx context.Context, reqID string, id authz.Identity) (Request, error) {
+	req, err := s.Requests.Cancel(ctx, reqID, id)
+	if err == nil {
+		s.audit(id.User, id.Groups, req.To, "cancel-request", req.Target(), fmt.Sprintf("Cancelled request %s (%s)", req.ID, req.Version), audit.StatusOK, nil)
+	}
+	return req, err
+}
+
+// TryExecute makes an approved request's promotion when its gates allow,
+// and otherwise records what it waits for.
+func (s *Service) TryExecute(ctx context.Context, req Request) (Request, string, error) {
+	if req.Status != RequestApproved {
+		return req, "", fmt.Errorf("request is %s", req.Status)
+	}
+	plan, err := s.Exec.PlanVersion(ctx, req.KindID, req.Namespace, req.Name, req.From, req.To, req.Version, req.Digest)
+	if err != nil {
+		_ = s.Requests.SetWaiting(ctx, req.ID, err.Error())
+		return req, "Approved; waiting: " + err.Error(), nil
+	}
+	if plan.ToVersion == req.Version && (req.Digest == "" || plan.ToDigest == "" || plan.ToDigest == req.Digest) {
+		req, err = s.Requests.Finish(ctx, req.ID, req.To+" already runs "+req.Version, false)
+		return req, "Approved; " + req.To + " already runs " + req.Version + ".", err
+	}
+	if plan.ToFrozen {
+		why := "waiting for the freeze on " + req.To + " to end"
+		_ = s.Requests.SetWaiting(ctx, req.ID, why)
+		return req, "Approved; " + why + ".", nil
+	}
+	g := s.Gate(ctx, plan)
+	// Soak is judged while the source still runs the version: once it moved
+	// on, the version is the one the approvers approved, and is made.
+	if g.Soak() > 0 && g.SourceErr == nil && g.Source.Version == req.Version && !g.SoakMet() {
+		why := g.SoakStatus(req.Version, req.From)
+		_ = s.Requests.SetWaiting(ctx, req.ID, why)
+		return req, "Approved; " + why + ".", nil
+	}
+
+	by := fmt.Sprintf("%s (approved by %s)", req.RequestedBy, strings.Join(req.ApprovedBy(), ", "))
+	detail, execErr := s.Exec.Execute(ctx, plan, req.Mode, by, false)
+	if execErr != nil {
+		req, err = s.Requests.Finish(ctx, req.ID, execErr.Error(), true)
+		s.audit(by, nil, req.To, "promote", req.Target(), "Approved request "+req.ID, audit.StatusError, execErr)
+		return req, "", errors.Join(fmt.Errorf("promotion failed: %w", execErr), err)
+	}
+	req, err = s.Requests.Finish(ctx, req.ID, detail, false)
+	s.audit(by, nil, req.To, "promote", req.Target(), "Approved request "+req.ID+": "+detail, audit.StatusOK, nil)
+	s.Promoted(ctx, plan, req.Mode, TriggerApproval, by)
+	return req, detail, err
+}
+
+// Promotion triggers, recorded with each deployment.
+const (
+	TriggerManual   = "manual"
+	TriggerApproval = "approval"
+	TriggerAuto     = "auto"
+	TriggerRollback = "rollback"
+)
+
+// Promoted records a promotion that was made.
+func (s *Service) Promoted(ctx context.Context, plan *promote.Plan, mode, trigger, by string) {}
+
+// Tick expires stale requests and makes approved ones whose gates now allow.
+func (s *Service) Tick(ctx context.Context) {
+	expired, err := s.Requests.Expire(ctx)
+	if err != nil {
+		s.Log.Warn("expiring promotion requests", "err", err)
+	}
+	for _, r := range expired {
+		s.audit("fluxcd-ui", nil, r.To, "expire-request", r.Target(), "Request "+r.ID+" for "+r.Version+" expired", audit.StatusOK, nil)
+	}
+	all, err := s.Requests.List(ctx)
+	if err != nil {
+		return
+	}
+	for _, r := range all {
+		if r.Status != RequestApproved {
+			continue
+		}
+		if _, _, err := s.TryExecute(ctx, r); err != nil {
+			s.Log.Warn("making approved promotion", "request", r.ID, "err", err)
+		}
+	}
+	_ = s.Requests.Prune(ctx, 30*24*time.Hour)
+}

@@ -58,6 +58,15 @@ type FreezeState struct {
 	Since     time.Time
 	ExpiresAt time.Time // zero means manual unfreeze
 	Targets   []string  // Flux objects suspended by this freeze
+	// Namespaces limits the freeze to these namespaces; empty freezes all.
+	Namespaces []string
+	// Window names the scheduled freeze window that started it, if any.
+	Window string
+}
+
+// Covers reports whether the freeze applies to objects in namespace.
+func (fs FreezeState) Covers(namespace string) bool {
+	return fs.Active && (len(fs.Namespaces) == 0 || slices.Contains(fs.Namespaces, namespace))
 }
 
 // Cluster represents one managed Kubernetes cluster in the hub.

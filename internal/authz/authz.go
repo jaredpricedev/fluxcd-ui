@@ -33,6 +33,14 @@ const (
 	// VerbOverrideFreeze lets a user promote into a frozen cluster without
 	// lifting the freeze. With group roles only admins hold it.
 	VerbOverrideFreeze = "override-freeze"
+	// VerbRequestPromotion lets a user ask for a promotion into a stage
+	// that requires approval.
+	VerbRequestPromotion = "request-promotion"
+	// VerbApprove lets a user approve or reject promotion requests.
+	VerbApprove = "approve"
+	// VerbOverrideGates lets a user promote although a pipeline's soak
+	// time has not passed.
+	VerbOverrideGates = "override-gates"
 )
 
 // Identity is a user, and their groups, as vouched for by OIDC or an
@@ -142,8 +150,10 @@ func (g *GroupRoles) Allowed(ctx context.Context, id Identity, verb string, _ st
 		switch verb {
 		case VerbReconcile, VerbSuspend, VerbInspect, VerbRestart:
 			return true, nil
-		case VerbPromote, VerbFreeze:
+		case VerbPromote, VerbFreeze, VerbApprove:
 			return !isProd || g.cfg.OperatorCanProd, nil
+		case VerbRequestPromotion:
+			return true, nil
 		default:
 			return false, nil
 		}

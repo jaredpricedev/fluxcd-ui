@@ -50,7 +50,7 @@ metadata:
 rules:
   - apiGroups: ["source.toolkit.fluxcd.io", "helm.toolkit.fluxcd.io", "kustomize.toolkit.fluxcd.io"]
     resources: ["*"]
-    verbs: ["promote", "freeze"]
+    verbs: ["promote", "freeze", "request-promotion", "approve"]
 ---
 # Promote into a frozen cluster without lifting the freeze. Keep it for the
 # few people who handle emergencies.
@@ -63,5 +63,5 @@ metadata:
 rules:
   - apiGroups: ["source.toolkit.fluxcd.io", "helm.toolkit.fluxcd.io"]
     resources: ["ocirepositories", "helmreleases"]
-    verbs: ["override-freeze"]
+    verbs: ["override-freeze", "override-gates"]
 {{- end }}

@@ -175,7 +175,7 @@ func BuildMatrix(ctx context.Context, mgr *cluster.Manager, ociReady, gitReady b
 			cell := Cell{
 				Cluster: info.Name,
 				Tier:    info.Tier,
-				Frozen:  info.Freeze.Active,
+				Frozen:  info.Freeze.Covers(meta.ns),
 			}
 			if it, ok := perCluster[info.Name][key]; ok {
 				cell.Present = true
@@ -241,26 +241,37 @@ func BuildPlan(ctx context.Context, mgr *cluster.Manager, kindID, namespace, nam
 	if !ok || fromCl.Store == nil {
 		return nil, fmt.Errorf("source cluster %q not available", fromCluster)
 	}
-	toCl, ok := mgr.Get(toCluster)
-	if !ok || toCl.Store == nil {
-		return nil, fmt.Errorf("target cluster %q not available", toCluster)
-	}
-
 	fromDet, err := fromCl.Store.Get(ctx, k, namespace, name)
 	if err != nil {
 		return nil, fmt.Errorf("reading source %s %s/%s in %s: %w", k.GVK.Kind, namespace, name, fromCluster, err)
+	}
+	fromVer, fromDig := splitOCIVersionDigest(fromDet.Revision)
+	ociURL := ""
+	if len(fromDet.Cells) > 0 && strings.HasPrefix(fromDet.Cells[0].Text, "oci://") {
+		ociURL = fromDet.Cells[0].Text
+	}
+	return PlanVersion(ctx, mgr, kindID, namespace, name, fromCluster, toCluster, fromVer, fromDig, ociURL, ociReady, gitReady)
+}
+
+// PlanVersion plans setting an object in toCluster to version (and digest),
+// whatever cluster runs it: fromCluster only labels where it comes from. A
+// rollback plans the version the target ran before.
+func PlanVersion(ctx context.Context, mgr *cluster.Manager, kindID, namespace, name, fromCluster, toCluster, fromVer, fromDig, ociURL string, ociReady, gitReady bool) (*Plan, error) {
+	k, ok := flux.KindByID(kindID)
+	if !ok {
+		return nil, fmt.Errorf("unknown kind %q", kindID)
+	}
+	toCl, ok := mgr.Get(toCluster)
+	if !ok || toCl.Store == nil {
+		return nil, fmt.Errorf("target cluster %q not available", toCluster)
 	}
 	toDet, err := toCl.Store.Get(ctx, k, namespace, name)
 	if err != nil {
 		return nil, fmt.Errorf("reading target %s %s/%s in %s: %w", k.GVK.Kind, namespace, name, toCluster, err)
 	}
-
-	fromVer, fromDig := splitOCIVersionDigest(fromDet.Revision)
 	toVer, toDig := splitOCIVersionDigest(toDet.Revision)
-
-	ociURL := ""
-	if len(fromDet.Cells) > 0 && strings.HasPrefix(fromDet.Cells[0].Text, "oci://") {
-		ociURL = fromDet.Cells[0].Text
+	if ociURL == "" && len(toDet.Cells) > 0 && strings.HasPrefix(toDet.Cells[0].Text, "oci://") {
+		ociURL = toDet.Cells[0].Text
 	}
 
 	plan := &Plan{
@@ -271,7 +282,7 @@ func BuildPlan(ctx context.Context, mgr *cluster.Manager, kindID, namespace, nam
 		FromCluster:  fromCluster,
 		ToCluster:    toCluster,
 		ToTier:       toCl.Config.Tier,
-		ToFrozen:     mgr.FreezeOf(toCluster).Active,
+		ToFrozen:     mgr.FreezeOf(toCluster).Covers(namespace),
 		OCIURL:       ociURL,
 		FromVersion:  fromVer,
 		FromDigest:   fromDig,
@@ -369,6 +380,10 @@ func ClassifyBump(curVer, candVer, curDig, candDig string) string {
 	}
 	return ""
 }
+
+// CompareVersions orders two versions by SemVer when both parse, and as
+// strings otherwise.
+func CompareVersions(a, b string) int { return compareSemVer(a, b) }
 
 func compareSemVer(a, b string) int {
 	sa, err1 := parseLooseSemVer(a)

@@ -25,6 +25,7 @@ import (
 	"github.com/jaredpricedev/fluxcd-ui/internal/audit"
 	"github.com/jaredpricedev/fluxcd-ui/internal/cluster"
 	"github.com/jaredpricedev/fluxcd-ui/internal/flux"
+	"github.com/jaredpricedev/fluxcd-ui/internal/release"
 	"github.com/jaredpricedev/fluxcd-ui/internal/store"
 )
 
@@ -117,6 +118,21 @@ func BuildManager(broker *store.Broker, auditLog *audit.Log, log *slog.Logger) (
 	return mgr, nil
 }
 
+// Policy is the demo fleet's release policy: versions soak in dev before
+// reaching staging, and production promotions need an approval.
+func Policy() *release.Policy {
+	p := &release.Policy{Pipelines: []release.Pipeline{{
+		Name: "apps",
+		Stages: []release.Stage{
+			{Cluster: "dev"},
+			{Cluster: "staging", Soak: metav1.Duration{Duration: time.Minute}},
+			{Cluster: "prod", Soak: metav1.Duration{Duration: 30 * time.Minute}, Approval: release.Approval{Required: true, MinApprovals: 1}},
+		},
+	}}}
+	_ = p.Normalize()
+	return p
+}
+
 func readyCond(msg string, ago time.Duration) []metav1.Condition {
 	return []metav1.Condition{{
 		Type: meta.ReadyCondition, Status: metav1.ConditionTrue, Reason: "ReconciliationSucceeded",
@@ -149,6 +165,10 @@ func ociRepo(ns, name, url, semver, rev string, conds []metav1.Condition) *sourc
 			Revision:       rev,
 			Digest:         "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
 			LastUpdateTime: metav1.NewTime(time.Now().Add(-4 * time.Minute)),
+		}
+		// The artifact arrived when the repository last became Ready.
+		if len(conds) > 0 {
+			o.Status.Artifact.LastUpdateTime = conds[0].LastTransitionTime
 		}
 	}
 	return o

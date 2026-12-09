@@ -48,6 +48,9 @@ spec:
             {{- if .Values.multiCluster.clusters }}
             - --clusters-config=/etc/fluxcd-ui/clusters.yaml
             {{- end }}
+            {{- if or .Values.pipelines .Values.freezeWindows }}
+            - --policy-config=/etc/fluxcd-ui-policy/policy.yaml
+            {{- end }}
             {{- if .Values.multiCluster.secretDiscovery.enabled }}
             - {{ printf "--cluster-secret-namespace=%s" (.Values.multiCluster.secretDiscovery.namespace | default .Release.Namespace) | quote }}
             - {{ printf "--cluster-secret-selector=%s" .Values.multiCluster.secretDiscovery.labelSelector | quote }}
@@ -200,6 +203,11 @@ spec:
               mountPath: /etc/fluxcd-ui
               readOnly: true
             {{- end }}
+            {{- if or .Values.pipelines .Values.freezeWindows }}
+            - name: policy
+              mountPath: /etc/fluxcd-ui-policy
+              readOnly: true
+            {{- end }}
       volumes:
         - name: tmp
           emptyDir:
@@ -208,6 +216,11 @@ spec:
         - name: clusters-config
           configMap:
             name: {{ include "fluxcd-ui.fullname" . }}-clusters
+        {{- end }}
+        {{- if or .Values.pipelines .Values.freezeWindows }}
+        - name: policy
+          configMap:
+            name: {{ include "fluxcd-ui.fullname" . }}-policy
         {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:

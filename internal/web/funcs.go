@@ -5,6 +5,7 @@ import (
 	"html/template"
 	"regexp"
 	"slices"
+	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/jaredpricedev/fluxcd-ui/internal/diff"
 	"github.com/jaredpricedev/fluxcd-ui/internal/flux"
+	"github.com/jaredpricedev/fluxcd-ui/internal/release"
 	"github.com/jaredpricedev/fluxcd-ui/internal/store"
 )
 
@@ -211,6 +213,22 @@ func templateFuncs() template.FuncMap {
 		"prevIndex": func(i int) int { return i - 1 },
 		"nextIndex": func(i int) int { return i + 1 },
 		"add":       func(a, b int) int { return a + b },
+		"dur":       release.FormatDuration,
+		"join":      strings.Join,
+		"requestStatusClass": func(st release.RequestStatus) string {
+			switch st {
+			case release.RequestPending:
+				return "bg-amber-50 text-amber-800 ring-amber-600/20 dark:bg-amber-500/10 dark:text-amber-300"
+			case release.RequestApproved:
+				return "bg-sky-50 text-sky-800 ring-sky-600/20 dark:bg-sky-500/10 dark:text-sky-300"
+			case release.RequestExecuted:
+				return "bg-emerald-50 text-emerald-700 ring-emerald-600/20 dark:bg-emerald-500/10 dark:text-emerald-300"
+			case release.RequestFailed, release.RequestRejected:
+				return "bg-red-50 text-red-700 ring-red-600/20 dark:bg-red-500/10 dark:text-red-300"
+			default:
+				return "bg-slate-100 text-slate-600 ring-slate-500/20 dark:bg-slate-800 dark:text-slate-400"
+			}
+		},
 	}
 }
 

@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	sourcev1 "github.com/fluxcd/source-controller/api/v1"
 	"net/http"
 	"strconv"
 	"strings"
@@ -17,6 +16,7 @@ import (
 	"github.com/jaredpricedev/fluxcd-ui/internal/cluster"
 	"github.com/jaredpricedev/fluxcd-ui/internal/flux"
 	"github.com/jaredpricedev/fluxcd-ui/internal/promote"
+	"github.com/jaredpricedev/fluxcd-ui/internal/release"
 	"github.com/jaredpricedev/fluxcd-ui/internal/store"
 )
 
@@ -189,6 +189,18 @@ type promotionsPage struct {
 	Matrix     *promote.Matrix
 	CanPromote bool
 	CanFreeze  bool
+	Requests   []requestView
+	Pipelines  []release.Pipeline
+}
+
+// requestView is a promotion request and what the viewer may do with it.
+type requestView struct {
+	release.Request
+	CanApprove bool
+	CanReject  bool
+	CanCancel  bool
+	// WhyNot explains to a would-be approver why they cannot approve.
+	WhyNot string
 }
 
 func (s *Server) handlePromotions(w http.ResponseWriter, r *http.Request) {
@@ -211,13 +223,19 @@ func (s *Server) handlePromotions(w http.ResponseWriter, r *http.Request) {
 		CanPromote: s.opts.Actions && s.allowed(r, authz.VerbPromote, ref),
 		CanFreeze:  s.opts.Actions && s.allowed(r, authz.VerbFreeze, ref),
 	}
+	if rel := s.opts.Release; rel != nil {
+		pp.Pipelines = rel.Policy.Pipelines
+		pp.Requests = s.requestViews(r, rel)
+	}
 	s.render(w, http.StatusOK, "promotions-page", pp)
 }
 
 type promotePreviewData struct {
 	Plan              *promote.Plan
+	Gate              release.Gate
 	CanPromote        bool
 	CanOverrideFreeze bool
+	CanOverrideGates  bool
 	// GitOpsOwner is the Kustomization ("namespace/name") that applies the
 	// target object from Git: it reverts a direct patch.
 	GitOpsOwner string
@@ -230,17 +248,20 @@ func (s *Server) handlePromotePreview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
-	ociReady := s.opts.OCIPromoter != nil && s.opts.OCIPromoter.Ready()
-	gitReady := s.opts.GitPromoter != nil && s.opts.GitPromoter.Ready()
-
-	plan, err := promote.BuildPlan(r.Context(), s.opts.Clusters,
-		q.Get("kind"), q.Get("ns"), q.Get("name"), q.Get("from"), q.Get("to"), ociReady, gitReady)
+	rel := s.opts.Release
+	plan, err := rel.Exec.Plan(r.Context(), q.Get("kind"), q.Get("ns"), q.Get("name"), q.Get("from"), q.Get("to"))
 	data := promotePreviewData{Plan: plan, Err: err}
 	if err == nil {
+		data.Gate = rel.Gate(r.Context(), plan)
 		ctx := authz.WithClusterTier(r.Context(), plan.ToTier)
 		ref := store.ObjectRef{Kind: plan.Kind, Namespace: plan.Namespace, Name: plan.Name}
-		data.CanPromote = s.opts.Actions && s.allowedCtx(ctx, r, authz.VerbPromote, ref)
-		data.CanOverrideFreeze = data.CanPromote && plan.ToFrozen && s.allowedCtx(ctx, r, authz.VerbOverrideFreeze, ref)
+		verb := authz.VerbPromote
+		if data.Gate.NeedsApproval() {
+			verb = authz.VerbRequestPromotion
+		}
+		data.CanPromote = s.opts.Actions && s.allowedCtx(ctx, r, verb, ref)
+		data.CanOverrideFreeze = data.CanPromote && plan.ToFrozen && !data.Gate.NeedsApproval() && s.allowedCtx(ctx, r, authz.VerbOverrideFreeze, ref)
+		data.CanOverrideGates = data.CanPromote && !data.Gate.NeedsApproval() && !data.Gate.SoakMet() && s.allowedCtx(ctx, r, authz.VerbOverrideGates, ref)
 		if toCl, ok := s.opts.Clusters.Get(plan.ToCluster); ok && toCl.Store != nil {
 			if k, ok := flux.KindByID(plan.KindID); ok {
 				data.GitOpsOwner, _ = toCl.Store.GitOpsOwner(r.Context(), k, plan.Namespace, plan.Name)
@@ -270,10 +291,10 @@ func (s *Server) handlePromoteExecute(w http.ResponseWriter, r *http.Request) {
 	toCluster := r.FormValue("to")
 	mode := r.FormValue("mode")
 	forceFrozen := r.FormValue("override_freeze") == "1"
+	forceGates := r.FormValue("override_gates") == "1"
 
-	ociReady := s.opts.OCIPromoter != nil && s.opts.OCIPromoter.Ready()
-	gitReady := s.opts.GitPromoter != nil && s.opts.GitPromoter.Ready()
-	plan, err := promote.BuildPlan(r.Context(), s.opts.Clusters, kindID, ns, name, fromCluster, toCluster, ociReady, gitReady)
+	rel := s.opts.Release
+	plan, err := rel.Exec.Plan(r.Context(), kindID, ns, name, fromCluster, toCluster)
 	if err != nil {
 		s.render(w, http.StatusBadRequest, "toast", toast{Error: true, Message: err.Error()})
 		return
@@ -286,6 +307,32 @@ func (s *Server) handlePromoteExecute(w http.ResponseWriter, r *http.Request) {
 	}
 	authCtx := authz.WithClusterTier(r.Context(), plan.ToTier)
 	ref := store.ObjectRef{Kind: plan.Kind, Namespace: ns, Name: name}
+	gate := rel.Gate(r.Context(), plan)
+
+	// A stage that requires approval turns the promotion into a request.
+	if gate.NeedsApproval() {
+		if err := s.authorize(authCtx, id, authz.VerbRequestPromotion, ref); err != nil {
+			s.recordAudit(r, toCluster, "request-promotion", ref.String(), plan.FromVersion, audit.StatusDenied, err)
+			s.render(w, http.StatusForbidden, "toast", toast{Error: true, Message: err.Error()})
+			return
+		}
+		req, created, err := rel.Request(r.Context(), plan, mode, gate, id, "")
+		if err != nil {
+			s.render(w, http.StatusInternalServerError, "toast", toast{Error: true, Message: "Requesting the promotion failed: " + err.Error()})
+			return
+		}
+		msg := fmt.Sprintf("Promotion of %s %s into %s requested: it needs %d approval(s)", req.Target(), req.Version, req.To, req.MinApprovals)
+		if len(req.Groups) > 0 {
+			msg += " from " + strings.Join(req.Groups, ", ")
+		}
+		if !created {
+			msg = fmt.Sprintf("A request to promote %s %s into %s is already open (%s).", req.Target(), req.Version, req.To, req.Status)
+		}
+		w.Header().Set("HX-Refresh", "true")
+		s.render(w, http.StatusAccepted, "toast", toast{Message: msg + "."})
+		return
+	}
+
 	if err := s.authorize(authCtx, id, authz.VerbPromote, ref); err != nil {
 		s.recordAudit(r, toCluster, "promote", ref.String(), fmt.Sprintf("%s -> %s (%s)", plan.ToVersion, plan.FromVersion, mode), audit.StatusDenied, err)
 		s.render(w, http.StatusForbidden, "toast", toast{Error: true, Message: err.Error()})
@@ -304,79 +351,127 @@ func (s *Server) handlePromoteExecute(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-
-	var detail string
-	switch mode {
-	case "oci-retag":
-		if !ociReady {
-			err = errors.New("OCI registry credentials not configured")
-		} else {
-			srcRef := cmp.Or(plan.FromDigest, plan.FromVersion)
-			var dig string
-			dig, err = s.opts.OCIPromoter.Retag(r.Context(), plan.OCIURL, srcRef, plan.TargetOCITag)
-			if err == nil {
-				if toCl, ok := s.opts.Clusters.Get(toCluster); ok && toCl.Store != nil {
-					_ = toCl.Store.RequestReconcile(r.Context(), []store.ObjectRef{ref})
-				}
-				detail = fmt.Sprintf("Re-tagged %s:%s -> :%s (%s) and reconciled %s", plan.OCIURL, plan.FromVersion, plan.TargetOCITag, flux.ShortRevision(dig), toCluster)
-			}
+	gateNote := ""
+	if !gate.SoakMet() {
+		soak := gate.SoakStatus(plan.FromVersion, plan.FromCluster)
+		if !forceGates {
+			s.render(w, http.StatusConflict, "toast", toast{Error: true, Message: fmt.Sprintf("Pipeline %s: %s.", gate.Stage.Pipeline.Name, soak)})
+			return
 		}
-	case "git-pr":
-		if !gitReady {
-			err = errors.New("Git PR promotion not configured (--git-provider / --git-token)")
-		} else {
-			var pr *promote.PRResult
-			pr, err = s.opts.GitPromoter.OpenPromotionPR(r.Context(), plan, id.User)
-			if err == nil {
-				detail = fmt.Sprintf("Opened promotion PR #%d (%s): %s", pr.Number, pr.Branch, pr.URL)
-			}
+		if err := s.authorize(authCtx, id, authz.VerbOverrideGates, ref); err != nil {
+			s.recordAudit(r, toCluster, "promote", ref.String(), "soak override refused", audit.StatusDenied, err)
+			s.render(w, http.StatusForbidden, "toast", toast{Error: true, Message: "Only admins may skip a pipeline's soak time: " + err.Error()})
+			return
 		}
-	case "cluster-patch":
-		toCl, ok := s.opts.Clusters.Get(toCluster)
-		if !ok || toCl.Store == nil {
-			err = fmt.Errorf("target cluster %q unavailable", toCluster)
-		} else if plan.KindID == "ocirepositories" {
-			err = toCl.Store.PatchOCIRef(r.Context(), ns, name, plan.FromVersion, "", "")
-			detail = fmt.Sprintf("Patched %s in %s to tag %s (from %s)", ref.String(), toCluster, plan.FromVersion, fromCluster)
-		} else if plan.KindID == "helmreleases" {
-			var patched store.ObjectRef
-			patched, err = toCl.Store.PromoteHelmReleaseChart(r.Context(), ns, name, plan.FromVersion)
-			if patched.Kind == sourcev1.OCIRepositoryKind {
-				detail = fmt.Sprintf("Patched chart source %s of %s in %s to tag %s (from %s)", patched, ref.String(), toCluster, store.OCIChartTag(plan.FromVersion), fromCluster)
-			} else {
-				detail = fmt.Sprintf("Patched %s in %s to chart version %s (from %s)", ref.String(), toCluster, plan.FromVersion, fromCluster)
-			}
-		} else {
-			err = fmt.Errorf("direct patch unsupported for %s", plan.Kind)
-		}
-	default:
-		err = fmt.Errorf("unknown promotion mode %q", mode)
+		gateNote = "SOAK OVERRIDE (" + soak + "): "
 	}
 
+	detail, err := rel.Exec.Execute(r.Context(), plan, mode, id.User, forceFrozen)
 	if err != nil {
 		s.recordAudit(r, toCluster, "promote", ref.String(), mode, audit.StatusError, err)
 		s.render(w, http.StatusInternalServerError, "toast", toast{Error: true, Message: "Promotion failed: " + err.Error()})
 		return
 	}
-	if plan.ToFrozen {
-		// A suspended release would not roll the promotion out, so the
-		// override takes this release, and only it, out of the freeze.
-		if mode == "cluster-patch" && plan.KindID == "helmreleases" {
-			if toCl, ok := s.opts.Clusters.Get(toCluster); ok && toCl.Store != nil {
-				if k, ok := flux.KindByID("helmreleases"); ok {
-					if err := toCl.Store.SetSuspended(r.Context(), k, ns, name, false); err == nil {
-						detail += "; resumed it, leaving the rest of the cluster frozen"
-					}
-				}
-			}
-		} else {
-			detail += "; objects suspended by the freeze roll it out when resumed"
-		}
-		detail = "FREEZE OVERRIDE: " + detail
-	}
+	detail = gateNote + detail
+	rel.Promoted(r.Context(), plan, mode, release.TriggerManual, cmp.Or(id.User, "anonymous"))
 	s.recordAudit(r, toCluster, "promote", ref.String(), detail, audit.StatusOK, nil)
 	w.Header().Set("HX-Refresh", "true")
 	s.render(w, http.StatusOK, "toast", toast{Message: detail})
+}
+
+// requestViews lists the promotion requests worth showing: open ones and
+// the latest decided ones.
+func (s *Server) requestViews(r *http.Request, rel *release.Service) []requestView {
+	all, err := rel.Requests.List(r.Context())
+	if err != nil {
+		s.log.Warn("listing promotion requests", "err", err)
+		return nil
+	}
+	id := s.identity(r)
+	var out []requestView
+	closed := 0
+	for _, req := range all {
+		if !req.Status.Open() {
+			if closed++; closed > 8 {
+				continue
+			}
+		}
+		v := requestView{Request: req}
+		if req.Status.Open() && s.opts.Actions {
+			ctx := authz.WithClusterTier(r.Context(), req.ToTier)
+			ref := store.ObjectRef{Kind: req.Kind, Namespace: req.Namespace, Name: req.Name}
+			allowed := s.allowedCtx(ctx, r, authz.VerbApprove, ref)
+			why := req.CanDecide(id)
+			switch {
+			case !allowed:
+				v.WhyNot = "You may not approve promotions into " + req.To + "."
+			case why != nil:
+				v.WhyNot = strings.ToUpper(why.Error()[:1]) + why.Error()[1:] + "."
+			case req.HasApproved(id.User):
+				v.WhyNot = "You approved this request."
+			}
+			v.CanApprove = allowed && why == nil && !req.HasApproved(id.User) && req.Status == release.RequestPending
+			v.CanReject = allowed && why == nil
+			v.CanCancel = id.User != "" && id.User == req.RequestedBy
+		}
+		out = append(out, v)
+	}
+	return out
+}
+
+func (s *Server) handleRequestAction(w http.ResponseWriter, r *http.Request) {
+	if !s.opts.Actions || s.opts.Release == nil {
+		s.render(w, http.StatusForbidden, "toast", toast{Error: true, Message: "Actions are disabled (start fluxcd-ui with --enable-actions)."})
+		return
+	}
+	rel := s.opts.Release
+	reqID, action := r.PathValue("id"), r.PathValue("action")
+	req, err := rel.Requests.Get(r.Context(), reqID)
+	if err != nil {
+		s.render(w, http.StatusNotFound, "toast", toast{Error: true, Message: err.Error()})
+		return
+	}
+	_ = r.ParseForm()
+	comment := strings.TrimSpace(r.FormValue("comment"))
+	id := s.identity(r)
+	if s.requireUserHeader(id) {
+		s.render(w, http.StatusUnauthorized, "toast", toast{Error: true, Message: "Not authenticated."})
+		return
+	}
+	authCtx := authz.WithClusterTier(r.Context(), req.ToTier)
+	ref := store.ObjectRef{Kind: req.Kind, Namespace: req.Namespace, Name: req.Name}
+
+	var msg string
+	switch action {
+	case "approve", "reject":
+		if err := s.authorize(authCtx, id, authz.VerbApprove, ref); err != nil {
+			s.recordAudit(r, req.To, action, ref.String(), "request "+req.ID, audit.StatusDenied, err)
+			s.render(w, http.StatusForbidden, "toast", toast{Error: true, Message: err.Error()})
+			return
+		}
+		if action == "approve" {
+			_, msg, err = rel.Approve(r.Context(), reqID, id, comment)
+		} else {
+			_, err = rel.Reject(r.Context(), reqID, id, comment)
+			msg = "Rejected the promotion of " + req.Target() + " " + req.Version + " into " + req.To + "."
+		}
+	case "cancel":
+		_, err = rel.Cancel(r.Context(), reqID, id)
+		msg = "Cancelled the request."
+	default:
+		http.NotFound(w, r)
+		return
+	}
+	if err != nil {
+		status := http.StatusConflict
+		if errors.Is(err, release.ErrNoRequest) {
+			status = http.StatusNotFound
+		}
+		s.render(w, status, "toast", toast{Error: true, Message: err.Error()})
+		return
+	}
+	w.Header().Set("HX-Refresh", "true")
+	s.render(w, http.StatusOK, "toast", toast{Message: msg})
 }
 
 func (s *Server) handleClusterFreeze(w http.ResponseWriter, r *http.Request) {

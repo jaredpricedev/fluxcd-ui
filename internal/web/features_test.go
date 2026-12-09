@@ -12,6 +12,8 @@ import (
 	"github.com/jaredpricedev/fluxcd-ui/internal/audit"
 	"github.com/jaredpricedev/fluxcd-ui/internal/authz"
 	"github.com/jaredpricedev/fluxcd-ui/internal/demo"
+	"github.com/jaredpricedev/fluxcd-ui/internal/release"
+	"github.com/jaredpricedev/fluxcd-ui/internal/state"
 	"github.com/jaredpricedev/fluxcd-ui/internal/store"
 )
 
@@ -140,4 +142,62 @@ func TestMultiClusterViewsAndPromotions(t *testing.T) {
 		t.Fatalf("search status = %d", res.StatusCode)
 	}
 	assertContains(t, body, `"billing-app"`, `"billing-oci"`)
+}
+
+func TestPromotionRequestsNeedApproval(t *testing.T) {
+	broker := store.NewBroker(time.Millisecond)
+	auditLog := audit.New(100, nil)
+	log := slog.New(slog.DiscardHandler)
+	mgr, err := demo.BuildManager(broker, auditLog, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gr := authz.NewGroupRoles(authz.GroupRoleConfig{AdminGroups: []string{"k8s-admins"}, OperatorGroups: []string{"k8s-engineers"}})
+	rel := release.NewService(demo.Policy(), mgr, &release.Executor{Clusters: mgr}, state.NewMemory(), auditLog, log)
+	cl, _ := mgr.Get("dev")
+	srv, err := New(cl.Store, broker, Options{
+		Version: "test", Actions: true, OIDCEnabled: true, Authorizer: gr, GroupRoles: gr,
+		Clusters: mgr, Audit: auditLog, Release: rel,
+	}, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	admin := authz.Identity{User: "jared", Groups: []string{"k8s-admins"}}
+	eng := authz.Identity{User: "alex", Groups: []string{"k8s-engineers"}}
+
+	_, body := doAsOIDC(srv, http.MethodGet, "/promotions/preview?kind=ocirepositories&ns=flux-system&name=payments-api&from=staging&to=prod", "", eng)
+	assertContains(t, body, "Pipeline apps", "Needs 1 approval", "Request approval via")
+
+	form := url.Values{"kind": {"ocirepositories"}, "ns": {"flux-system"}, "name": {"payments-api"},
+		"from": {"staging"}, "to": {"prod"}, "mode": {"cluster-patch"}}.Encode()
+	res, body := doAsOIDC(srv, http.MethodPost, "/promotions/execute", form, eng)
+	if res.StatusCode != http.StatusAccepted {
+		t.Fatalf("engineer prod promotion = %d, want 202 (a request): %s", res.StatusCode, body)
+	}
+	reqs, _ := rel.Requests.List(t.Context())
+	if len(reqs) != 1 || reqs[0].RequestedBy != "alex" {
+		t.Fatalf("requests = %+v", reqs)
+	}
+	id := reqs[0].ID
+
+	_, body = doAsOIDC(srv, http.MethodGet, "/promotions", "", admin)
+	assertContains(t, body, "Promotion requests", "/promotions/requests/"+id+"/approve")
+
+	if res, _ := doAsOIDC(srv, http.MethodPost, "/promotions/requests/"+id+"/approve", "comment=x", eng); res.StatusCode != http.StatusForbidden {
+		t.Fatalf("engineer approving prod = %d, want 403", res.StatusCode)
+	}
+	res, body = doAsOIDC(srv, http.MethodPost, "/promotions/requests/"+id+"/approve", "comment=ship+it", admin)
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("admin approve = %d: %s", res.StatusCode, body)
+	}
+	if r, _ := rel.Requests.Get(t.Context(), id); r.Status != release.RequestExecuted {
+		t.Fatalf("request after approval = %s (%s)", r.Status, r.Result)
+	}
+
+	// Staging has a 1m soak but no approval: dev's 1.5.0 has soaked 3m.
+	form = url.Values{"kind": {"ocirepositories"}, "ns": {"flux-system"}, "name": {"payments-api"},
+		"from": {"dev"}, "to": {"staging"}, "mode": {"cluster-patch"}}.Encode()
+	if res, body := doAsOIDC(srv, http.MethodPost, "/promotions/execute", form, eng); res.StatusCode != http.StatusOK {
+		t.Fatalf("soaked staging promotion = %d: %s", res.StatusCode, body)
+	}
 }

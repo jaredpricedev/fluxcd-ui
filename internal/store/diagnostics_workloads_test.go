@@ -88,4 +88,3 @@ func TestDiagnoseReportsPodProblems(t *testing.T) {
 		}
 	}
 }
-
