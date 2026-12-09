@@ -308,6 +308,7 @@ type fleet struct {
 	// Workloads counts the distinct workload clusters.
 	Workloads int
 	byKey     map[string]*fleetApp
+	namer     *appNamer
 }
 
 // App returns the app with the key.
@@ -363,8 +364,8 @@ func (s *Server) fleetSources() []fleetSource {
 // buildFleet gathers the fleet from every cluster's cache.
 func (s *Server) buildFleet(ctx context.Context) *fleet {
 	srcs := s.fleetSources()
-	namer := newAppNamer(srcs)
-	f := &fleet{byKey: map[string]*fleetApp{}}
+	f := &fleet{byKey: map[string]*fleetApp{}, namer: newAppNamer(srcs)}
+	var deps []*appDeployment
 	configured := map[string]bool{}
 	for _, src := range srcs {
 		configured[src.Info.Name] = true
@@ -438,19 +439,16 @@ func (s *Server) buildFleet(ctx context.Context) *fleet {
 					fc.Remote++
 				}
 				d := newDeployment(src.Info, k, row, t)
-				d.App = namer.key(row.Name)
 				t.Apps = append(t.Apps, d)
 				t.Health.add(row.Status.State)
-				a := f.byKey[d.App]
-				if a == nil {
-					a = &fleetApp{Key: d.App}
-					f.byKey[d.App] = a
-					f.Apps = append(f.Apps, a)
-				}
-				a.Deployments = append(a.Deployments, d)
+				deps = append(deps, d)
 			}
 		}
 		slices.SortFunc(discovered, func(a, b *fleetTarget) int { return cmp.Compare(a.Name, b.Name) })
+		// Names carry the workload clusters found deploying, too.
+		for _, t := range discovered {
+			f.namer.add(t.Name)
+		}
 		fc.Targets = append(order, discovered...)
 		for _, t := range fc.Targets {
 			if !t.Local {
@@ -475,6 +473,16 @@ func (s *Server) buildFleet(ctx context.Context) *fleet {
 	}
 	f.Workloads = len(workloads)
 
+	for _, d := range deps {
+		d.App = f.namer.key(d.Name)
+		a := f.byKey[d.App]
+		if a == nil {
+			a = &fleetApp{Key: d.App}
+			f.byKey[d.App] = a
+			f.Apps = append(f.Apps, a)
+		}
+		a.Deployments = append(a.Deployments, d)
+	}
 	for _, a := range f.Apps {
 		a.finish(srcs)
 	}
@@ -648,9 +656,23 @@ func newAppNamer(srcs []fleetSource) *appNamer {
 		}
 	}
 	n := &appNamer{tokens: slices.Collect(mapsKeys(set))}
-	// Longest first, so "prod-euw1" goes before "prod".
-	slices.SortFunc(n.tokens, func(a, b string) int { return cmp.Or(cmp.Compare(len(b), len(a)), cmp.Compare(a, b)) })
+	n.sort()
 	return n
+}
+
+// add adds tokens: names of workload clusters found deploying.
+func (n *appNamer) add(tokens ...string) {
+	for _, t := range tokens {
+		if t = strings.ToLower(t); t != "" && !slices.Contains(n.tokens, t) {
+			n.tokens = append(n.tokens, t)
+		}
+	}
+	n.sort()
+}
+
+// sort puts the longest tokens first, so "prod-euw1" goes before "prod".
+func (n *appNamer) sort() {
+	slices.SortFunc(n.tokens, func(a, b string) int { return cmp.Or(cmp.Compare(len(b), len(a)), cmp.Compare(a, b)) })
 }
 
 func (n *appNamer) key(name string) string {
@@ -1038,4 +1060,13 @@ func clip(s string, n int) string {
 		return s
 	}
 	return strings.TrimSpace(s[:n]) + "…"
+}
+
+// appNamer is the fleet's namer, which knows the workload clusters found
+// deploying; without a fleet, one from the configured clusters.
+func (f *fleet) appNamer(s *Server) *appNamer {
+	if f != nil && f.namer != nil {
+		return f.namer
+	}
+	return newAppNamer(s.fleetSources())
 }

@@ -5,10 +5,13 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	kustomizev1 "github.com/fluxcd/kustomize-controller/api/v1"
+	"github.com/fluxcd/pkg/apis/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/jaredpricedev/fluxcd-ui/internal/audit"
 	"github.com/jaredpricedev/fluxcd-ui/internal/authz"
@@ -82,8 +85,7 @@ func TestVersionLabel(t *testing.T) {
 // Names carrying the environment or the workload cluster line up as one app.
 func TestAppNamerStripsEnvironmentAndWorkload(t *testing.T) {
 	n := newAppNamer(nil)
-	n.tokens = append(n.tokens, "prod-euw1")
-	slices.SortFunc(n.tokens, func(a, b string) int { return len(b) - len(a) })
+	n.add("prod-euw1", "PROD-euw1", "")
 	for in, want := range map[string]string{
 		"payments-api-prod": "payments-api",
 		"prod-euw1-infra":   "infra",
@@ -364,5 +366,34 @@ func TestActivityAndHistoryNewestFirst(t *testing.T) {
 	}
 	if a, b := at(latest), at(oldest); a < 0 || b < 0 || a > b {
 		t.Errorf("app history: latest at %d, oldest at %d; want both, latest first", a, b)
+	}
+}
+
+// With no workload clusters declared, a release named after the workload
+// cluster it deploys to still lines up with the app, and the cluster is
+// named after its kubeconfig Secret.
+func TestUndeclaredWorkloadFoldsAppName(t *testing.T) {
+	ks := func(name, secret string) *kustomizev1.Kustomization {
+		k := &kustomizev1.Kustomization{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "flux-system", Name: name},
+			Spec: kustomizev1.KustomizationSpec{
+				SourceRef: kustomizev1.CrossNamespaceSourceReference{Kind: "GitRepository", Name: "flux-system"},
+				Path:      "./web",
+			},
+		}
+		if secret != "" {
+			k.Spec.KubeConfig = &meta.KubeConfigReference{SecretRef: &meta.SecretKeyReference{Name: secret}}
+		}
+		return k
+	}
+	srv, _, _ := newTestServerWith(t, false, Options{Version: "test"},
+		ks("web-shop", "shop-east-kubeconfig"), ks("web-shop-shop-west", "shop-west-kubeconfig"))
+	f := srv.buildFleet(t.Context())
+	a, ok := f.App("web-shop")
+	if !ok || len(a.Deployments) != 2 {
+		t.Fatalf("web-shop: %+v", a)
+	}
+	if !a.runsOn("shop-east") || !a.runsOn("shop-west") {
+		t.Errorf("web-shop runs on %v, want shop-east and shop-west", a.Targets)
 	}
 }

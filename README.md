@@ -97,7 +97,7 @@ promotion:
 helm upgrade --install fluxcd-ui charts/fluxcd-ui -n fluxcd-ui --create-namespace -f values.yaml
 ```
 
-Discovered clusters are kubeconfig Secrets (key `kubeconfig` or `value`) carrying that label. Annotations describe them: `fluxcd-ui/cluster-name`, `fluxcd-ui/display-name`, `fluxcd-ui/tier`, `fluxcd-ui/order` (column in the promotions matrix; without it they follow the configured clusters), `fluxcd-ui/oci-tag`, `fluxcd-ui/flux-namespace`, `fluxcd-ui/git-repo`, `fluxcd-ui/git-branch` and `fluxcd-ui/git-path`.
+Discovered clusters are kubeconfig Secrets (key `kubeconfig` or `value`) carrying that label. Annotations describe them: `fluxcd-ui/cluster-name`, `fluxcd-ui/display-name`, `fluxcd-ui/tier`, `fluxcd-ui/order` (column in the promotions matrix; without it they follow the configured clusters), `fluxcd-ui/oci-tag`, `fluxcd-ui/flux-namespace`, `fluxcd-ui/git-repo`, `fluxcd-ui/git-branch`, `fluxcd-ui/git-path` and `fluxcd-ui/workloads`, the workload clusters it deploys to (`[{name: stg-east, secretRef: stg-east-kubeconfig, region: us-east-1}]`).
 
 > **Keycloak note:** `fluxcd-ui` automatically reads both flat `groups` claims (stripping leading `/` from Keycloak's "Full group path" mapper so `/k8s-engineers` matches `k8s-engineers`) as well as `realm_access.roles` and `resource_access.<clientId>.roles`, and falls back to the OIDC UserInfo endpoint when groups aren't mapped into the ID token.
 

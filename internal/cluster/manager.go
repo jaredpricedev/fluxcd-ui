@@ -19,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
@@ -251,22 +252,37 @@ func DiscoverFromSecrets(ctx context.Context, hubCfg *rest.Config, namespace, la
 		if err != nil {
 			continue
 		}
-		name := cmp.Or(sec.Annotations["fluxcd-ui/cluster-name"], sec.Name)
-		tier := cmp.Or(sec.Annotations["fluxcd-ui/tier"], inferTier(name))
-		cfgs = append(cfgs, ClusterConfig{
-			Name:          name,
-			DisplayName:   cmp.Or(sec.Annotations["fluxcd-ui/display-name"], name),
-			Tier:          tier,
-			Order:         discoveredOrder(sec.Annotations["fluxcd-ui/order"], i),
-			FluxNamespace: cmp.Or(sec.Annotations["fluxcd-ui/flux-namespace"], defaultFluxNS),
-			OCITag:        cmp.Or(sec.Annotations["fluxcd-ui/oci-tag"], tier),
-			GitRepo:       sec.Annotations["fluxcd-ui/git-repo"],
-			GitBranch:     sec.Annotations["fluxcd-ui/git-branch"],
-			GitPath:       sec.Annotations["fluxcd-ui/git-path"],
-		})
+		cfgs = append(cfgs, configFromSecret(&sec, i, defaultFluxNS))
 		restCfgs = append(restCfgs, rc)
 	}
 	return cfgs, restCfgs, nil
+}
+
+// configFromSecret describes a discovered cluster from its Secret's
+// annotations; i orders it after the configured clusters.
+func configFromSecret(sec *corev1.Secret, i int, defaultFluxNS string) ClusterConfig {
+	name := cmp.Or(sec.Annotations["fluxcd-ui/cluster-name"], sec.Name)
+	tier := cmp.Or(sec.Annotations["fluxcd-ui/tier"], inferTier(name))
+	// The workload clusters it deploys to, as YAML or JSON:
+	// [{name: stg-east, secretRef: stg-east-kubeconfig, region: us-east-1}].
+	var workloads []WorkloadConfig
+	if v := sec.Annotations["fluxcd-ui/workloads"]; v != "" {
+		if err := yaml.Unmarshal([]byte(v), &workloads); err != nil {
+			workloads = nil
+		}
+	}
+	return ClusterConfig{
+		Name:          name,
+		DisplayName:   cmp.Or(sec.Annotations["fluxcd-ui/display-name"], name),
+		Tier:          tier,
+		Order:         discoveredOrder(sec.Annotations["fluxcd-ui/order"], i),
+		FluxNamespace: cmp.Or(sec.Annotations["fluxcd-ui/flux-namespace"], defaultFluxNS),
+		OCITag:        cmp.Or(sec.Annotations["fluxcd-ui/oci-tag"], tier),
+		GitRepo:       sec.Annotations["fluxcd-ui/git-repo"],
+		GitBranch:     sec.Annotations["fluxcd-ui/git-branch"],
+		GitPath:       sec.Annotations["fluxcd-ui/git-path"],
+		Workloads:     workloads,
+	}
 }
 
 // Add registers a pre-built cluster store (useful for single-cluster, tests, and demo mode).

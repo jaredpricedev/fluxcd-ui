@@ -173,7 +173,7 @@ func (s *Server) buildLanes(r *http.Request, m *promote.Matrix, f *fleet) []*lan
 		}
 		if appKey == "" {
 			if namer == nil {
-				namer = newAppNamer(s.fleetSources())
+				namer = f.appNamer(s)
 			}
 			appKey = namer.key(row.Name)
 		}

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	kustomizev1 "github.com/fluxcd/kustomize-controller/api/v1"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -266,5 +267,26 @@ func TestConfigWorkloads(t *testing.T) {
 	}
 	if len(cfgs) != 1 || !slices.Equal(cfgs[0].Workloads, want) {
 		t.Fatalf("workloads = %+v, want %+v", cfgs, want)
+	}
+}
+
+// A discovered cluster's Secret declares its workload clusters in an
+// annotation; one that does not parse declares none.
+func TestDiscoveredWorkloads(t *testing.T) {
+	sec := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "staging-kubeconfig", Annotations: map[string]string{
+		"fluxcd-ui/cluster-name": "staging",
+		"fluxcd-ui/workloads":    `[{name: stg-east, secretRef: stg-east-kubeconfig, region: us-east-1}, {"name": "stg-west", "secretRef": "stg-west-kubeconfig"}]`,
+	}}}
+	cfg := configFromSecret(sec, 0, "flux-system")
+	want := []WorkloadConfig{
+		{Name: "stg-east", SecretRef: "stg-east-kubeconfig", Region: "us-east-1"},
+		{Name: "stg-west", SecretRef: "stg-west-kubeconfig"},
+	}
+	if cfg.Name != "staging" || !slices.Equal(cfg.Workloads, want) {
+		t.Errorf("config = %+v, want staging with %+v", cfg, want)
+	}
+	sec.Annotations["fluxcd-ui/workloads"] = "{not: [a list"
+	if cfg := configFromSecret(sec, 0, "flux-system"); cfg.Workloads != nil {
+		t.Errorf("unparsable annotation gave workloads %+v", cfg.Workloads)
 	}
 }
