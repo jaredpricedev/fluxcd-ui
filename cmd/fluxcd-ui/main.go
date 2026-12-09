@@ -17,6 +17,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	_ "time/tzdata"
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
