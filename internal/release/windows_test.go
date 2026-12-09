@@ -68,3 +68,20 @@ func TestFreezeWindowOccurrences(t *testing.T) {
 		}
 	}
 }
+
+func TestFormatDuration(t *testing.T) {
+	for d, want := range map[time.Duration]string{
+		10 * time.Second:                  "10s",
+		time.Minute:                       "1m",
+		70 * time.Second:                  "1m10s",
+		3*time.Minute + 10*time.Second:    "3m10s",
+		time.Hour:                         "1h",
+		2*time.Hour + 10*time.Minute:      "2h10m",
+		2*time.Hour + 25*time.Minute + 40: "2h25m",
+		50 * time.Hour:                    "2d",
+	} {
+		if got := FormatDuration(d); got != want {
+			t.Errorf("FormatDuration(%v) = %q, want %q", d, got, want)
+		}
+	}
+}
