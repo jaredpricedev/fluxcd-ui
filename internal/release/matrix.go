@@ -66,7 +66,7 @@ func (s *Service) AnnotateMatrix(ctx context.Context, m *promote.Matrix) {
 				continue
 			}
 			c.Pipeline = ref.Pipeline.Name
-			c.Behind, c.BumpType, c.PromoteFrom, c.PromoteVer, c.PromoteDig = false, "", "", "", ""
+			c.Behind, c.BumpType, c.PromoteFrom, c.PromoteVer, c.PromoteLabel, c.PromoteDig = false, "", "", "", "", ""
 			if ref.Index == 0 {
 				continue
 			}
@@ -81,9 +81,9 @@ func (s *Service) AnnotateMatrix(ctx context.Context, m *promote.Matrix) {
 				}
 				src := row.Cells[si]
 				if src.State == flux.StateReady {
-					if bump := promote.ClassifyBump(c.Version, src.Version, c.Digest, src.Digest); bump != "" {
+					if bump := promote.ClassifyLabeled(c.Version, src.Version, c.Digest, src.Digest, c.Label, src.Label); bump != "" {
 						c.Behind, c.BumpType = true, bump
-						c.PromoteFrom, c.PromoteVer, c.PromoteDig = src.Cluster, src.Version, src.Digest
+						c.PromoteFrom, c.PromoteVer, c.PromoteLabel, c.PromoteDig = src.Cluster, src.Version, src.Label, src.Digest
 						pending++
 					}
 				}

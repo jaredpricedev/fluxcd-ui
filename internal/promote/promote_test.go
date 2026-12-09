@@ -148,12 +148,45 @@ func TestEnvironmentTagBumpsAreClassifiedByTheirLabels(t *testing.T) {
 		{"1.2.0@sha1:defc921", "1.2.0@sha1:0dd4d1d", "digest"},
 	}
 	for _, tt := range tests {
-		got := classifyLabeled("staging", "dev2", "sha256:a", "sha256:b", tt.curLabel, tt.candLabel)
+		got := ClassifyLabeled("staging", "dev2", "sha256:a", "sha256:b", tt.curLabel, tt.candLabel)
 		if got != tt.want {
 			t.Errorf("%s -> %s = %q, want %q", tt.curLabel, tt.candLabel, got, tt.want)
 		}
 	}
-	if got := classifyLabeled("staging", "dev2", "sha256:a", "sha256:a", "6.7.1", "6.8.0"); got != "" {
+	if got := ClassifyLabeled("staging", "dev2", "sha256:a", "sha256:a", "6.7.1", "6.8.0"); got != "" {
 		t.Errorf("same digest = %q, want up to date", got)
+	}
+}
+
+func TestBuildMatrixClassifiesEnvironmentTagsByLabel(t *testing.T) {
+	scheme, err := flux.NewScheme()
+	if err != nil {
+		t.Fatal(err)
+	}
+	makeStore := func(tag, rev, label string) *store.Store {
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(
+			&sourcev1.OCIRepository{
+				ObjectMeta: metav1.ObjectMeta{Namespace: "flux-system", Name: "web-app"},
+				Spec: sourcev1.OCIRepositorySpec{
+					URL:       "oci://registry/web-app",
+					Reference: &sourcev1.OCIRepositoryRef{Tag: tag},
+				},
+				Status: sourcev1.OCIRepositoryStatus{
+					Conditions: []metav1.Condition{{Type: "Ready", Status: metav1.ConditionTrue, Reason: "Succeeded"}},
+					Artifact: &meta.Artifact{Revision: rev, Metadata: map[string]string{
+						"org.opencontainers.image.revision": label,
+					}},
+				},
+			},
+		).Build()
+		return store.New(c, store.NewBroker(time.Millisecond), "ocirepositories")
+	}
+	mgr := cluster.NewManager(store.NewBroker(time.Millisecond), nil)
+	mgr.Add(cluster.ClusterConfig{Name: "dev2", Tier: "dev", Order: 1}, makeStore("dev2", "dev2@sha256:1900858aaaa", "1.3.0@sha1:451484e0000"), nil)
+	mgr.Add(cluster.ClusterConfig{Name: "staging", Tier: "staging", Order: 2}, makeStore("staging", "staging@sha256:38bfe01bbbb", "1.1.0@sha1:0463e1b0000"), nil)
+
+	row := BuildMatrix(context.Background(), mgr, true, true).Rows[0]
+	if c := row.Cells[1]; !c.Behind || c.BumpType != "minor" {
+		t.Errorf("staging cell: label %q behind %v bump %q, want minor", c.Label, c.Behind, c.BumpType)
 	}
 }

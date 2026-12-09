@@ -447,3 +447,24 @@ func TestKustomizationAppliedObjectsAreNotPatchedDirectly(t *testing.T) {
 		t.Fatal("payments-api was patched in staging")
 	}
 }
+
+func TestPipelineCellsClassifyEnvironmentTagsByLabel(t *testing.T) {
+	ctx := context.Background()
+	svc, _, _ := newService(t, autoPolicy(true))
+	cell := func(cl, ver, dig, label string) promote.Cell {
+		return promote.Cell{Cluster: cl, Present: true, State: flux.StateReady, Version: ver, Digest: dig, Label: label}
+	}
+	m := &promote.Matrix{Rows: []promote.MatrixRow{{
+		Key: "ocirepositories/flux-system/web-app", KindID: "ocirepositories", Kind: "OCIRepository",
+		Namespace: "flux-system", Name: "web-app",
+		Cells: []promote.Cell{
+			cell("dev", "dev", "sha256:1900858", "1.3.0@sha1:451484e"),
+			cell("staging", "staging", "sha256:38bfe01", "1.1.0@sha1:0463e1b"),
+		},
+	}}}
+	svc.AnnotateMatrix(ctx, m)
+	c := m.Rows[0].Cells[1]
+	if !c.Behind || c.BumpType != "minor" || c.PromoteLabel != "1.3.0@sha1:451484e" {
+		t.Fatalf("staging cell: behind %v bump %q promote label %q, want minor from 1.3.0@sha1:451484e", c.Behind, c.BumpType, c.PromoteLabel)
+	}
+}
