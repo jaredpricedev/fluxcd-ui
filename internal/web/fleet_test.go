@@ -427,3 +427,18 @@ func TestNameVersionsByDigest(t *testing.T) {
 		}
 	}
 }
+
+func TestSourceVersion(t *testing.T) {
+	for in, want := range map[string]string{
+		"1.3.0@sha1:451484e": "1.3.0",
+		"1.3.0/1796790109":   "1.3.0",
+		"v2.0.1":             "v2.0.1",
+		"main@sha1:451484e":  "main@sha1:451484e",
+		"release/1.2":        "release/1.2",
+	} {
+		if got := sourceVersion(in); got != want {
+			t.Errorf("sourceVersion(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+

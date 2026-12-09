@@ -1118,10 +1118,10 @@ func revisionDigest(rev string) string {
 }
 
 // sourceVersion is the version an OCI label names: "1.3.0" in
-// "1.3.0@sha1:451484e", else the label.
+// "1.3.0@sha1:451484e" or "1.3.0/1796790109", else the label.
 func sourceVersion(label string) string {
-	if v, _, ok := strings.Cut(label, "@"); ok && looksLikeVersion(v) {
-		return v
+	if i := strings.IndexAny(label, "@/"); i > 0 && looksLikeVersion(label[:i]) {
+		return label[:i]
 	}
 	return label
 }
