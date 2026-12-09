@@ -394,10 +394,16 @@ func ClassifyBump(curVer, candVer, curDig, candDig string) string {
 			return "patch"
 		}
 	}
-	if curVer != candVer {
-		return "digest"
+	// Tags that are not versions, such as the environment tags of the
+	// oci-retag mode ("dev1", "staging"): the digest says whether two
+	// clusters run the same artifact.
+	if candDig != "" && curDig != "" {
+		if candDig != curDig {
+			return "digest"
+		}
+		return ""
 	}
-	if candDig != "" && curDig != "" && candDig != curDig {
+	if curVer != candVer {
 		return "digest"
 	}
 	return ""

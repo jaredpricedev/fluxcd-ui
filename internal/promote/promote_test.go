@@ -30,6 +30,11 @@ func TestClassifyBump(t *testing.T) {
 		// helm-controller's "<chart version>+<digest>" for a chart pushed again
 		{"6.7.1+4d5bd3562f0b", "6.7.1+0123456789ab", "", "", "digest"},
 		{"1.2.3+build.1", "1.2.3+build.2", "", "", "digest"},
+		// environment tags (oci-retag): the digests decide
+		{"staging", "dev2", "sha256:aaa", "sha256:aaa", ""},
+		{"staging", "dev2", "sha256:aaa", "sha256:bbb", "digest"},
+		{"staging", "dev2", "", "", "digest"},
+		{"1.2.3", "dev2", "sha256:aaa", "sha256:aaa", ""},
 	}
 	for _, tt := range tests {
 		if got := ClassifyBump(tt.cur, tt.cand, tt.curD, tt.candD); got != tt.want {

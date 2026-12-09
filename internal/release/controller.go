@@ -205,10 +205,21 @@ func (s *Service) verify(ctx context.Context, r Rollout) {
 	}
 
 	arrived := rs.Version == r.Version && (r.Digest == "" || rs.Digest == "" || rs.Digest == r.Digest)
+	movedOn := false
+	if r.Mode == ModeOCIRetag && r.Digest != "" && rs.Digest != "" {
+		// The target follows its own tag, which names the artifact now:
+		// another artifact than this one and the one before was re-tagged.
+		arrived = rs.Digest == r.Digest
+		movedOn = !arrived && rs.Digest != r.PreviousDigest
+	}
 	if !arrived {
 		running := cmp.Or(rs.Version, "nothing")
+		if r.Mode == ModeOCIRetag && rs.Digest != "" {
+			running = artifactLabel(running, rs.Digest)
+		}
 		switch {
-		case !r.ArrivedAt.IsZero() && rs.Version != r.PreviousVersion,
+		case movedOn,
+			!r.ArrivedAt.IsZero() && rs.Version != r.PreviousVersion,
 			r.ArrivedAt.IsZero() && rs.Version != r.PreviousVersion && promote.CompareVersions(rs.Version, r.Version) > 0:
 			// Someone moved the cluster on to another version.
 			s.finish(ctx, r, PhaseSuperseded, ResultSucceeded, r.Cluster+" moved on to "+running+" before verification ended")
