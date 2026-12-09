@@ -203,3 +203,35 @@ func TestFreezeSyncsAcrossReplicas(t *testing.T) {
 		t.Fatalf("replica B still reports frozen after replica A unfroze: %+v", gotB)
 	}
 }
+
+func TestFreezeExpiryCallsCallbackAndWatchErrorMarksDisconnected(t *testing.T) {
+	_, st, broker := newFreezeFixture(t, &kustomizev1.Kustomization{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "flux-system", Name: "apps"},
+	})
+	ctx := context.Background()
+	m := NewManager(broker, nil)
+	m.Add(ClusterConfig{Name: "prod", Tier: "prod"}, st, nil)
+
+	var expiredName, expiredTier, expiredReason string
+	var expiredResumed int
+	m.OnFreezeExpired = func(name, tier string, prev FreezeState, resumed int, err error) {
+		if err != nil {
+			t.Errorf("unexpected expiry err: %v", err)
+		}
+		expiredName, expiredTier, expiredReason, expiredResumed = name, tier, prev.Reason, resumed
+	}
+
+	if _, err := m.FreezeWith(ctx, "prod", FreezeOptions{Reason: "short freeze", By: "ada", Duration: time.Minute}); err != nil {
+		t.Fatal(err)
+	}
+	m.expireFreezes(ctx, time.Now().Add(2*time.Minute))
+	if expiredName != "prod" || expiredTier != "prod" || expiredReason != "short freeze" || expiredResumed != 1 {
+		t.Fatalf("OnFreezeExpired got (%q, %q, %q, %d)", expiredName, expiredTier, expiredReason, expiredResumed)
+	}
+
+	st.SetWatchError(errors.New("dial tcp: connection refused"))
+	infos := m.Clusters()
+	if infos[0].Connected || infos[0].Err == "" {
+		t.Fatalf("expected watch error to mark cluster disconnected: %+v", infos[0])
+	}
+}

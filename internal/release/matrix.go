@@ -90,7 +90,7 @@ func (s *Service) AnnotateMatrix(ctx context.Context, m *promote.Matrix) {
 						srcCluster, _ := s.freezeGateSourceStage(ref, row.Namespace, row.Name)
 						srcName := ref.Stage().SourceName(row.Name)
 						var srcInfo *store.OCIRepoInfo
-						if srcCl, ok := s.Clusters.Get(srcCluster); ok && srcCl.Store != nil {
+						if srcCl, ok := s.Clusters.Get(srcCluster); ok && srcCl.Store != nil && srcCl.Store.WatchErr() == nil {
 							if si, err := srcCl.Store.OCIRepo(ctx, row.Namespace, srcName); err == nil {
 								srcInfo = &si
 							}

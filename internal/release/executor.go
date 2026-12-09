@@ -144,10 +144,13 @@ func (e *Executor) Execute(ctx context.Context, plan *promote.Plan, mode, user s
 			return "", fmt.Errorf("releasing freeze-gate on %s in %s: %w", ref, plan.ToCluster, err)
 		}
 		_ = toCl.Store.RequestReconcile(ctx, []store.ObjectRef{ref})
-		if plan.PendingDigest != "" {
+		switch {
+		case plan.PendingDigest != "":
 			detail = fmt.Sprintf("Released freeze-gate on %s in %s (fetching %s; will re-hold automatically)", ref, plan.ToCluster, flux.ShortRevision(plan.PendingDigest))
-		} else {
+		case plan.FromDigest != "":
 			detail = fmt.Sprintf("Released freeze-gate on %s in %s (fetching build proven in %s; will re-hold automatically)", ref, plan.ToCluster, plan.FromCluster)
+		default:
+			detail = fmt.Sprintf("Released freeze-gate on %s in %s (manual break-glass release — backup %s unavailable; will re-hold automatically)", ref, plan.ToCluster, plan.FromCluster)
 		}
 	default:
 		return "", fmt.Errorf("unknown promotion mode %q", mode)
@@ -218,13 +221,15 @@ type DirectPatchError struct {
 
 func (e *DirectPatchError) Error() string {
 	ownerDesc := "Kustomization " + e.Owner
+	reconcileAnn := "kustomize.toolkit.fluxcd.io/reconcile: disabled"
 	if rest, ok := strings.CutPrefix(e.Owner, "flux-operator:"); ok {
 		ownerDesc = "Flux Operator resource " + rest
+		reconcileAnn = "fluxcd.controlplane.io/reconcile: disabled"
 	}
 	return fmt.Sprintf("%s in %s is applied by %s, which would undo a direct patch at its next reconciliation "+
 		"(and keep a pinned digest after its source moves on): promote it with the oci-retag or git-pr mode (or freeze-gate), "+
-		"or annotate it kustomize.toolkit.fluxcd.io/reconcile: disabled to change it in the cluster",
-		e.Target, e.Cluster, ownerDesc)
+		"or annotate it %s to change it in the cluster",
+		e.Target, e.Cluster, ownerDesc, reconcileAnn)
 }
 
 // CheckDirectPatch returns a *DirectPatchError when a direct patch of the

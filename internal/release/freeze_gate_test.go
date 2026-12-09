@@ -3,6 +3,7 @@ package release_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -365,6 +366,9 @@ func TestFreezeGateBackupFallbackAndFetchTimeout(t *testing.T) {
 	if !pInfo.Suspended || pInfo.GateHold.State != store.GateStateHeld {
 		t.Fatalf("expected held on initial baseline, got %+v", pInfo)
 	}
+	if st, _ := svc.StageStatus("ocirepositories/flux-system/app", "primary"); !strings.Contains(st.Message, "registry not checked") {
+		t.Fatalf("expected fallback hint in stage note, got %q", st.Message)
+	}
 
 	// Backup receives a new digest and soaks 10m -> fallback releases primary!
 	bOCI := &sourcev1.OCIRepository{}
@@ -382,19 +386,41 @@ func TestFreezeGateBackupFallbackAndFetchTimeout(t *testing.T) {
 	if pInfo.Suspended || pInfo.GateHold.State != store.GateStateReleasing {
 		t.Fatalf("backup-driven fallback did not release primary: suspended=%v hold=%+v", pInfo.Suspended, pInfo.GateHold)
 	}
+	if st, _ := svc.StageStatus("ocirepositories/flux-system/app", "primary"); !strings.Contains(st.Message, "proven by") {
+		t.Fatalf("expected fallback release note naming backup proof, got %q", st.Message)
+	}
 
-	// If source-controller fails to fetch before FetchTimeout (2m), gate MUST re-hold!
+	// Simulate forged releasing annotation missing sourceCluster/sourceObject and past deadline:
+	// timeout re-hold must re-populate sourceCluster and sourceObject.
+	_ = primary.store.SetGateHold(ctx, "flux-system", "app", &store.GateHoldState{
+		State: store.GateStateReleasing, PreviousDigest: "sha256:primary-v1", Deadline: now.Add(-time.Minute),
+	}, false)
 	now = now.Add(3 * time.Minute)
 	svc.Reconcile(ctx)
 	pInfo, _ = primary.store.OCIRepo(ctx, "flux-system", "app")
-	if !pInfo.Suspended || pInfo.GateHold.State != store.GateStateHeld {
-		t.Fatalf("expected fetch timeout to re-hold primary, got suspended=%v hold=%+v", pInfo.Suspended, pInfo.GateHold)
+	if !pInfo.Suspended || pInfo.GateHold.State != store.GateStateHeld || pInfo.GateHold.SourceCluster != "backup" || pInfo.GateHold.SourceObject != "flux-system/app" {
+		t.Fatalf("expected fetch timeout to re-hold and preserve source metadata, got suspended=%v hold=%+v", pInfo.Suspended, pInfo.GateHold)
 	}
 
-	// Break-glass plan works even when backup cluster is offline.
-	mgr.Add(cluster.ClusterConfig{Name: "backup", Tier: "dev", Order: 1}, nil, nil)
+	// Unreachable backup (watch error) must NOT count as healthy soak, and break-glass
+	// release must report manual break-glass instead of "proven in backup".
+	backup.store.SetWatchError(errors.New("dial tcp 10.0.0.2:6443: connection refused"))
 	plan, err := svc.Plan(ctx, "ocirepositories", "flux-system", "app", "backup", "primary")
 	if err != nil || !plan.Offers(release.ModeFreezeGate) {
-		t.Fatalf("break-glass Plan with offline backup = %+v, %v", plan, err)
+		t.Fatalf("break-glass Plan with unreachable backup = %+v, %v", plan, err)
+	}
+	g := svc.Gate(ctx, plan)
+	if g.SourceErr == nil || g.SoakMet() {
+		t.Fatalf("unreachable backup must fail Gate soak check: SourceErr=%v SoakMet=%v", g.SourceErr, g.SoakMet())
+	}
+	detail, err := svc.Exec.Execute(ctx, plan, release.ModeFreezeGate, "admin", false)
+	if err != nil || !strings.Contains(detail, "break-glass") {
+		t.Fatalf("break-glass Execute detail = %q, err=%v", detail, err)
+	}
+
+	// Flux Operator DirectPatchError must name fluxcd.controlplane.io/reconcile: disabled.
+	dpe := &release.DirectPatchError{Cluster: "primary", Target: store.ObjectRef{Kind: "OCIRepository", Namespace: "flux-system", Name: "app"}, Owner: "flux-operator:flux-system/apps"}
+	if !strings.Contains(dpe.Error(), "fluxcd.controlplane.io/reconcile: disabled") {
+		t.Fatalf("Flux Operator DirectPatchError = %q", dpe.Error())
 	}
 }

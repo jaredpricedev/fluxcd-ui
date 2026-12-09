@@ -193,6 +193,9 @@ func (s *Service) sourceHealth(ctx context.Context, kindID, ns, name, clusterNam
 	if !ok || cl.Store == nil {
 		return store.ReleaseStatus{}, 0, fmt.Errorf("cluster %q unavailable", clusterName)
 	}
+	if werr := cl.Store.CheckWatchHealth(ctx); werr != nil {
+		return store.ReleaseStatus{}, 0, fmt.Errorf("cluster %q unreachable: %w", clusterName, werr)
+	}
 	rs, err := cl.Store.ReleaseStatus(ctx, kindID, ns, name)
 	if err != nil {
 		return rs, 0, err
@@ -447,7 +450,7 @@ func (s *Service) TryExecute(ctx context.Context, req Request) (Request, string,
 		if toCl, ok := s.Clusters.Get(req.To); ok && toCl.Store != nil {
 			if updated, gerr := toCl.Store.OCIRepo(ctx, req.Namespace, req.Name); gerr == nil && updated.GateHold != nil && updated.GateHold.State == store.GateStateReleasing && updated.Digest != updated.GateHold.PreviousDigest {
 				if ref, ok := s.StageOf(ctx, req.KindID, req.Kind, req.Namespace, req.Name, req.To); ok {
-					s.finishGateRelease(ctx, toCl, updated, ref.Stage(), ref.Pipeline.Name)
+					s.finishGateRelease(ctx, toCl, updated, ref.Stage(), ref.Pipeline.Name, req.From, req.Namespace+"/"+cmp.Or(req.SourceName, req.Name))
 				}
 			}
 		}

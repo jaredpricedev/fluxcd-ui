@@ -70,7 +70,7 @@ func (s *Service) planFreezeGate(ctx context.Context, ref StageRef, ns, name, fr
 	}
 	srcName := stage.SourceName(name)
 	fromVer, fromDig := cmp.Or(toInfo.Version, toInfo.Tag, "1.0.0"), ""
-	if fromCl, ok := s.Clusters.Get(from); ok && fromCl.Store != nil {
+	if fromCl, ok := s.Clusters.Get(from); ok && fromCl.Store != nil && fromCl.Store.CheckWatchHealth(ctx) == nil {
 		if srcInfo, err := fromCl.Store.OCIRepo(ctx, ns, srcName); err == nil {
 			fromVer = cmp.Or(srcInfo.Version, srcInfo.Tag, fromVer)
 			fromDig = srcInfo.Digest
@@ -309,7 +309,7 @@ func (s *Service) reconcileFreezeGates(ctx context.Context, activeStages, active
 
 				// 1. Finish any in-flight release (re-hold as soon as fetched or timed out).
 				if toInfo.GateHold != nil && toInfo.GateHold.State == store.GateStateReleasing {
-					msg := s.finishGateRelease(ctx, toCl, toInfo, stage, ref.Pipeline.Name)
+					msg := s.finishGateRelease(ctx, toCl, toInfo, stage, ref.Pipeline.Name, srcCluster, toInfo.Namespace+"/"+srcName)
 					s.setStatus(objKey, st.Cluster, StageStatus{Pipeline: ref.Pipeline.Name, Auto: true, Message: msg})
 					continue
 				}
@@ -369,7 +369,7 @@ func (s *Service) freezeGateSourceStage(ref StageRef, ns, targetName string) (st
 // finishGateRelease completes a "releasing" OCIRepository: as soon as
 // source-controller fetches a new digest (or FetchTimeout expires), it
 // immediately re-suspends the OCIRepository so primary never stays ungated.
-func (s *Service) finishGateRelease(ctx context.Context, toCl *cluster.Cluster, toInfo store.OCIRepoInfo, stage Stage, pipeline string) string {
+func (s *Service) finishGateRelease(ctx context.Context, toCl *cluster.Cluster, toInfo store.OCIRepoInfo, stage Stage, pipeline, srcCluster, srcObj string) string {
 	now := s.now().UTC()
 	hold := toInfo.GateHold
 	objKey := "ocirepositories/" + toInfo.Namespace + "/" + toInfo.Name
@@ -380,8 +380,8 @@ func (s *Service) finishGateRelease(ctx context.Context, toCl *cluster.Cluster, 
 		next := &store.GateHoldState{
 			State:         store.GateStateHeld,
 			Pipeline:      cmp.Or(hold.Pipeline, pipeline),
-			SourceCluster: hold.SourceCluster,
-			SourceObject:  hold.SourceObject,
+			SourceCluster: cmp.Or(hold.SourceCluster, srcCluster),
+			SourceObject:  cmp.Or(hold.SourceObject, srcObj),
 			By:            cmp.Or(hold.By, pipelineBy(pipeline)),
 		}
 		if err := toCl.Store.SetGateHold(ctx, toInfo.Namespace, toInfo.Name, next, true); err != nil {
@@ -548,7 +548,7 @@ func (s *Service) reconcileOneFreezeGate(
 	by := pipelineBy(ref.Pipeline.Name)
 
 	var srcInfo *store.OCIRepoInfo
-	if srcCl, ok := s.Clusters.Get(srcCluster); ok && srcCl.Store != nil {
+	if srcCl, ok := s.Clusters.Get(srcCluster); ok && srcCl.Store != nil && srcCl.Store.CheckWatchHealth(ctx) == nil {
 		if info, err := srcCl.Store.OCIRepo(ctx, toInfo.Namespace, srcName); err == nil {
 			srcInfo = &info
 		}
@@ -556,6 +556,9 @@ func (s *Service) reconcileOneFreezeGate(
 
 	eval := s.evalGatePending(ctx, toCl, toInfo, srcInfo, stage, rec)
 	if !eval.pending {
+		if !eval.usedHead {
+			return "held · up to date (registry not checked)"
+		}
 		return "held · up to date"
 	}
 	if eval.waitReason != "" {
@@ -657,7 +660,10 @@ func (s *Service) reconcileOneFreezeGate(
 	s.Promoted(ctx, plan, ModeFreezeGate, TriggerAuto, by)
 	// If the cluster updated synchronously (e.g. demo hook / tests), re-hold immediately.
 	if updated, err := toCl.Store.OCIRepo(ctx, toInfo.Namespace, toInfo.Name); err == nil && updated.GateHold != nil && updated.GateHold.State == store.GateStateReleasing && updated.Digest != toInfo.Digest {
-		return s.finishGateRelease(ctx, toCl, updated, stage, ref.Pipeline.Name)
+		return s.finishGateRelease(ctx, toCl, updated, stage, ref.Pipeline.Name, srcCluster, toInfo.Namespace+"/"+srcName)
+	}
+	if !eval.usedHead {
+		return fmt.Sprintf("releasing (proven by %s in %s)", flux.ShortRevision(srcInfo.Digest), srcCluster)
 	}
 	return fmt.Sprintf("releasing %s (proven in %s)", shown, srcCluster)
 }

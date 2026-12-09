@@ -141,6 +141,10 @@ type Manager struct {
 	freezes  map[string]FreezeState
 	broker   *store.Broker
 	log      *slog.Logger
+
+	// OnFreezeExpired, when set, is called after WatchFreezes automatically
+	// unfreezes a cluster whose timed freeze expired.
+	OnFreezeExpired func(clusterName, tier string, prev FreezeState, resumed int, err error)
 }
 
 // NewManager creates an empty Manager sharing broker for SSE updates.
@@ -346,6 +350,11 @@ func (m *Manager) Clusters() []Info {
 		}
 		if cl.Err != nil {
 			info.Err = cl.Err.Error()
+		} else if cl.Store != nil {
+			if werr := cl.Store.WatchErr(); werr != nil {
+				info.Connected = false
+				info.Err = werr.Error()
+			}
 		}
 		out = append(out, info)
 	}
@@ -637,19 +646,34 @@ func (m *Manager) freezeLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case now := <-ticker.C:
-			m.syncAllFreezes(ctx)
-			var expired []string
-			m.mu.RLock()
-			for name, fs := range m.freezes {
-				if fs.Active && !fs.ExpiresAt.IsZero() && now.After(fs.ExpiresAt) {
-					expired = append(expired, name)
-				}
+			m.expireFreezes(ctx, now)
+		}
+	}
+}
+
+func (m *Manager) expireFreezes(ctx context.Context, now time.Time) {
+	m.syncAllFreezes(ctx)
+	type expiredFreeze struct {
+		name, tier string
+		prev       FreezeState
+	}
+	var expired []expiredFreeze
+	m.mu.RLock()
+	for name, fs := range m.freezes {
+		if fs.Active && !fs.ExpiresAt.IsZero() && now.After(fs.ExpiresAt) {
+			tier := ""
+			if cl := m.clusters[name]; cl != nil {
+				tier = cl.Config.Tier
 			}
-			m.mu.RUnlock()
-			for _, name := range expired {
-				n, err := m.Unfreeze(ctx, name)
-				m.log.Info("freeze window expired", "cluster", name, "resumed", n, "err", err)
-			}
+			expired = append(expired, expiredFreeze{name: name, tier: tier, prev: fs})
+		}
+	}
+	m.mu.RUnlock()
+	for _, ex := range expired {
+		n, err := m.Unfreeze(ctx, ex.name)
+		m.log.Info("freeze window expired", "cluster", ex.name, "resumed", n, "err", err)
+		if m.OnFreezeExpired != nil {
+			m.OnFreezeExpired(ex.name, ex.tier, ex.prev, n, err)
 		}
 	}
 }

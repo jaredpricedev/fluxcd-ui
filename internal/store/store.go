@@ -62,8 +62,10 @@ type Store struct {
 	broker        *Broker
 	log           *slog.Logger
 
-	mu     sync.RWMutex
-	states map[string]*KindState
+	mu         sync.RWMutex
+	states     map[string]*KindState
+	watchErr   error
+	watchErrAt time.Time
 
 	// afterPatch, when set, runs after each successful write: demo mode
 	// uses it to play the Flux controllers' part.
@@ -118,9 +120,23 @@ func NewForCluster(cfg *rest.Config, broker *Broker, fluxNamespace string, log *
 		}
 	}
 
+	ociObj := client.Object(&sourcev1.OCIRepository{})
+	if gvk, ok := installed["ocirepositories"]; ok {
+		if k, ok := flux.KindByID("ocirepositories"); ok {
+			ociObj = k.NewObjectFor(gvk)
+		}
+	}
 	c, err := cache.New(cfg, cache.Options{
-		Scheme:                   scheme,
-		DefaultTransform:         cache.TransformStripManagedFields(),
+		Scheme:           scheme,
+		DefaultTransform: cache.TransformStripManagedFields(),
+		ByObject: map[client.Object]cache.ByObject{
+			// Preserve ManagedFields on OCIRepository so freeze-gate can warn
+			// when kustomize-controller or flux-operator owns spec.suspend.
+			// ObjectYAML still strips ManagedFields before rendering.
+			ociObj: {
+				Transform: func(obj any) (any, error) { return obj, nil },
+			},
+		},
 		DefaultWatchErrorHandler: s.onWatchError,
 	})
 	if err != nil {
@@ -195,6 +211,65 @@ func (s *Store) State(id string) KindState {
 		return *st
 	}
 	return KindState{}
+}
+
+// WatchErr returns the latest cluster watch error without blocking on I/O, or
+// nil when watches are healthy.
+func (s *Store) WatchErr() error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.watchErr
+}
+
+// CheckWatchHealth reports whether this cluster's informer watches are
+// healthy. When a watch error was recorded more than 10s ago and a clientset
+// is available, it probes the API server so a cluster that recovered without
+// object mutations clears its error state promptly.
+func (s *Store) CheckWatchHealth(ctx context.Context) error {
+	s.mu.RLock()
+	err, at := s.watchErr, s.watchErrAt
+	s.mu.RUnlock()
+	if err == nil {
+		return nil
+	}
+	if time.Since(at) < 10*time.Second || s.clientset == nil {
+		return err
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, perr := s.clientset.Discovery().ServerVersion()
+		done <- perr
+	}()
+	select {
+	case perr := <-done:
+		s.mu.Lock()
+		if perr == nil {
+			s.watchErr = nil
+			s.watchErrAt = time.Time{}
+		} else {
+			s.watchErr = perr
+			s.watchErrAt = time.Now()
+		}
+		s.mu.Unlock()
+		return perr
+	case <-probeCtx.Done():
+		return err
+	}
+}
+
+// SetWatchError records (or clears, when err == nil) a cluster watch error.
+// Used by onWatchError and tests simulating an unreachable cluster API server.
+func (s *Store) SetWatchError(err error) {
+	s.mu.Lock()
+	s.watchErr = err
+	if err != nil {
+		s.watchErrAt = time.Now()
+	} else {
+		s.watchErrAt = time.Time{}
+	}
+	s.mu.Unlock()
 }
 
 // Ready reports whether every installed kind has either synced or reported a
@@ -288,6 +363,7 @@ func (s *Store) Get(ctx context.Context, k flux.Kind, namespace, name string) (f
 
 func (s *Store) eventHandler(k flux.Kind) toolscache.ResourceEventHandler {
 	notify := func(stateChanged bool) {
+		s.SetWatchError(nil)
 		s.broker.Notify(k.ID, TopicChanged)
 		if stateChanged { // rows naming the object as their source show its state
 			s.broker.Notify(k.UsedBy...)
@@ -328,29 +404,35 @@ func (s *Store) waitForSync(ctx context.Context, k flux.Kind, inf cache.Informer
 	s.broker.Notify(k.UsedBy...) // their rows can now show these sources' state
 }
 
-// onWatchError records list/watch failures (typically missing RBAC) against
-// the kind they belong to, so the UI can show them instead of syncing forever.
+// onWatchError records list/watch failures (typically missing RBAC or an
+// unreachable API server) against both the kind and the cluster store, logging
+// with the store's cluster-scoped logger.
 func (s *Store) onWatchError(ctx context.Context, r *toolscache.Reflector, err error) {
-	toolscache.DefaultWatchErrorHandler(ctx, r, err)
-
 	// Typed informers describe their type as e.g. "*v1.GitRepository".
 	desc := r.TypeDescription()
+	kindID := desc
 	for _, k := range flux.Kinds {
 		if !strings.HasSuffix(desc, "."+k.GVK.Kind) {
 			continue
 		}
+		kindID = k.ID
 		s.mu.Lock()
 		st := s.states[k.ID]
 		notify := !st.Synced && st.Err == nil
 		if !st.Synced {
 			st.Err = err
 		}
+		s.watchErr = err
+		s.watchErrAt = time.Now()
 		s.mu.Unlock()
+		s.log.Warn("cluster watch error", "kind", kindID, "err", err)
 		if notify {
 			s.broker.Notify(k.ID, TopicChanged)
 		}
 		return
 	}
+	s.SetWatchError(err)
+	s.log.Warn("cluster watch error", "kind", kindID, "err", err)
 }
 
 // discoverInstalled reports, per kind ID, the GroupVersionKind the cluster serves.

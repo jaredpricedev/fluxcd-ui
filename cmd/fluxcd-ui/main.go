@@ -405,29 +405,60 @@ func run(cfg appConfig, log *slog.Logger) error {
 			}
 		}()
 	}
+	mgr.OnFreezeExpired = func(name, tier string, prev cluster.FreezeState, resumed int, ferr error) {
+		by := "schedule:expiry"
+		if prev.Window != "" {
+			by = "schedule:" + prev.Window
+		}
+		detail := fmt.Sprintf("Freeze expired (%s): resumed %d resources", prev.Reason, resumed)
+		status := audit.StatusOK
+		errText := ""
+		if ferr != nil {
+			status = audit.StatusError
+			errText = ferr.Error()
+		}
+		auditLog.Record(audit.Entry{
+			User: by, Cluster: name, Action: "unfreeze", Target: "cluster/" + name,
+			Detail: detail, Status: status, Error: errText,
+		})
+		if ferr == nil {
+			notifier.Notify(notify.Event{
+				Type: notify.TypeUnfreeze, Severity: "info",
+				Title:   fmt.Sprintf("%s freeze expired", name),
+				Text:    detail + ".",
+				Cluster: name, Tier: tier, By: by, Link: notify.ClusterLink(name),
+			})
+		}
+	}
+
 	// Singleton background loops (release controller, freeze expiry, failure
 	// notification watcher) run under the leader Lease so multi-replica
 	// deployments never duplicate promotions, unfreezes or alerts.
 	watchDiagnoses := notifier != nil && cfg.notifyCfg.diagnoses && mgr != nil
+	var leaderDone chan struct{}
 	if cfg.webOpts.Actions || watchDiagnoses {
-		go runAsLeader(ctx, cfg, log, func(leaderCtx context.Context) {
-			var wg sync.WaitGroup
-			if cfg.webOpts.Actions {
-				wg.Go(func() {
-					rel.Reconcile(leaderCtx)
-					runEvery(leaderCtx, 15*time.Second, rel.Reconcile)
-				})
-				wg.Go(func() {
-					mgr.WatchFreezes(leaderCtx)
-				})
-			}
-			if watchDiagnoses {
-				wg.Go(func() {
-					runNotifyWatcher(leaderCtx, cfg.notifyCfg, mgr, notifier, log)
-				})
-			}
-			wg.Wait()
-		})
+		leaderDone = make(chan struct{})
+		go func() {
+			defer close(leaderDone)
+			runAsLeader(ctx, cfg, log, func(leaderCtx context.Context) {
+				var wg sync.WaitGroup
+				if cfg.webOpts.Actions {
+					wg.Go(func() {
+						rel.Reconcile(leaderCtx)
+						runEvery(leaderCtx, 15*time.Second, rel.Reconcile)
+					})
+					wg.Go(func() {
+						mgr.WatchFreezes(leaderCtx)
+					})
+				}
+				if watchDiagnoses {
+					wg.Go(func() {
+						runNotifyWatcher(leaderCtx, cfg.notifyCfg, mgr, notifier, log)
+					})
+				}
+				wg.Wait()
+			})
+		}()
 	}
 
 	httpSrv := &http.Server{
@@ -443,19 +474,32 @@ func run(cfg appConfig, log *slog.Logger) error {
 		}
 	}()
 
+	var runErr error
 	select {
 	case <-ctx.Done():
 		log.Info("shutting down")
-	case err := <-errs:
-		return err
+	case runErr = <-errs:
+		stop()
 	}
 
 	broker.Close()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	err = httpSrv.Shutdown(shutdownCtx)
+	if leaderDone != nil {
+		// Wait for runAsLeader to release the Lease (ReleaseOnCancel) before
+		// exiting so a standby replica takes over immediately instead of
+		// waiting out LeaseDuration.
+		select {
+		case <-leaderDone:
+		case <-shutdownCtx.Done():
+		}
+	}
 	notifier.Close(shutdownCtx)
 	mgr.Close()
+	if runErr != nil {
+		return runErr
+	}
 	return err
 }
 
