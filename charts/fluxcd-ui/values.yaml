@@ -62,7 +62,10 @@ multiCluster:
 #       - cluster: dev2
 #         autoPromote: true           # promote as soon as dev1 passes
 #         soak: 10m                   # healthy in dev1 for 10m first
-#         verify: {timeout: 10m, rollback: true}
+#         # Every promotion is verified: applied and healthy for healthyFor
+#         # within timeout, failing for at most failureGrace. In a pipeline a
+#         # failed version is rolled back and blocked from auto-promotion.
+#         verify: {timeout: 10m, healthyFor: 2m, failureGrace: 2m, rollback: true}
 #       - cluster: staging
 #         soak: 1h
 #       - cluster: prod
@@ -71,7 +74,23 @@ multiCluster:
 #         approval: {required: true, minApprovals: 2, groups: ["k8s-admins"]}
 pipelines: []
 
-# Scheduled freeze windows (see the README).
+# Scheduled freeze windows: the clusters they select are frozen (Kustomizations
+# and HelmReleases suspended, promotions blocked) for each occurrence, and
+# resumed at its end. Objects annotated
+# fluxcd-ui.jaredpricedev.io/freeze-exempt: "true" are left alone. Unfreezing
+# by hand ends the current occurrence early. Example:
+#   - name: weekend
+#     reason: No production changes over the weekend
+#     tiers: ["prod"]                 # and/or clusters: ["prod-*"]
+#     start: "Fri 16:00"              # weekly; "18:00"/"08:00" is daily
+#     end: "Mon 08:00"
+#     timezone: Europe/London
+#   - name: year-end
+#     clusters: ["prod-eu", "prod-us"]
+#     namespaces: ["payments", "team-*"]   # freeze only these namespaces
+#     from: "2026-12-23 18:00"        # one-off
+#     until: "2027-01-04 08:00"
+#     timezone: America/New_York
 freezeWindows: []
 
 logs:

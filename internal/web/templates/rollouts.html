@@ -1,0 +1,77 @@
+{{define "rollout-phase" -}}
+<span class="rounded-full px-1.5 py-0.5 text-[10px] font-medium ring-1 ring-inset {{if eq . "verifying"}}bg-sky-50 text-sky-700 ring-sky-600/20 dark:bg-sky-500/10 dark:text-sky-300{{else if eq . "succeeded"}}bg-emerald-50 text-emerald-700 ring-emerald-600/20 dark:bg-emerald-500/10 dark:text-emerald-300{{else if eq . "rolled-back"}}bg-orange-50 text-orange-700 ring-orange-600/20 dark:bg-orange-500/10 dark:text-orange-300{{else if eq . "failed"}}bg-red-50 text-red-700 ring-red-600/20 dark:bg-red-500/10 dark:text-red-300{{else}}bg-slate-100 text-slate-600 ring-slate-500/20 dark:bg-slate-800 dark:text-slate-400{{end}}">{{if eq . "verifying"}}⏳ {{end}}{{.}}</span>
+{{- end}}
+
+{{define "release-rollouts" -}}
+{{- if or .Rollouts .Blocked}}
+<section class="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-xs dark:border-slate-800 dark:bg-slate-900" aria-label="Rollouts" id="rollouts">
+  <div class="border-b border-slate-200 px-4 py-3 dark:border-slate-800">
+    <h2 class="text-sm font-semibold">Rollouts</h2>
+    <p class="text-xs text-slate-500">Every promotion is verified: the new version must be applied and stay healthy. In a pipeline stage, a version that fails is rolled back and blocked from automatic promotion.</p>
+  </div>
+  {{- with .Blocked}}
+  <ul class="divide-y divide-slate-100 border-b border-slate-200 bg-orange-50/40 dark:divide-slate-800 dark:border-slate-800 dark:bg-orange-500/5">
+    {{- range .}}
+    <li class="flex flex-wrap items-center justify-between gap-2 px-4 py-2 text-xs" data-blocked="{{.Object}}@{{.Version}}">
+      <p class="min-w-0"><span class="font-semibold text-orange-700 dark:text-orange-300">⛔ Blocked</span>
+        <span class="font-medium">{{.Target}}</span> <span class="font-mono font-semibold">{{.Version}}</span>
+        <span class="text-slate-500">failed verification in {{.Cluster}} <span title="{{timestamp .Time}}">{{ago .Time}} ago</span>: {{.Reason}}</span></p>
+      {{- if .CanUnblock}}
+      <form hx-post="/promotions/unblock" hx-swap="none">
+        <input type="hidden" name="object" value="{{.Object}}"><input type="hidden" name="version" value="{{.Version}}">
+        <button type="submit" data-action class="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200">Unblock</button>
+      </form>
+      {{- end}}
+    </li>
+    {{- end}}
+  </ul>
+  {{- end}}
+  {{- with .Rollouts}}
+  <div class="overflow-x-auto">
+    <table class="w-full text-left text-xs">
+      <thead class="border-b border-slate-200 bg-slate-50 font-medium tracking-wide text-slate-500 uppercase dark:border-slate-800 dark:bg-slate-900/60">
+        <tr><th class="px-4 py-2">Phase</th><th class="px-4 py-2">Object</th><th class="px-4 py-2">Cluster</th><th class="px-4 py-2">Version</th><th class="px-4 py-2">Trigger</th><th class="px-4 py-2">Started</th><th class="px-4 py-2">Status</th></tr>
+      </thead>
+      <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
+        {{- range .}}
+        <tr class="align-top" data-rollout="{{.ID}}" data-phase="{{.Phase}}">
+          <td class="px-4 py-2 whitespace-nowrap">{{template "rollout-phase" .Phase}}</td>
+          <td class="px-4 py-2"><span class="text-slate-400">{{.Namespace}}/</span><span class="font-medium">{{.Name}}</span> <span class="text-[10px] text-slate-400">{{.Kind}}</span></td>
+          <td class="px-4 py-2 font-mono">{{.Cluster}}</td>
+          <td class="px-4 py-2 font-mono whitespace-nowrap">{{or .PreviousVersion "none"}} → <span class="font-semibold">{{.Version}}</span></td>
+          <td class="px-4 py-2 whitespace-nowrap">{{.Trigger}}{{if .Pipeline}} <span class="text-slate-400">· {{.Pipeline}}</span>{{end}}<br><span class="text-slate-400">{{.By}}</span></td>
+          <td class="px-4 py-2 whitespace-nowrap" title="{{timestamp .Started}}">{{ago .Started}} ago</td>
+          <td class="max-w-xl px-4 py-2 text-slate-600 dark:text-slate-400">{{.Message}}{{if and .Active .Rollback}} <span class="text-slate-400">(rolls back to {{.PreviousVersion}} on failure)</span>{{end}}</td>
+        </tr>
+        {{- end}}
+      </tbody>
+    </table>
+  </div>
+  {{- end}}
+</section>
+{{- end}}
+{{- end}}
+
+{{define "freeze-windows" -}}
+{{- with .}}
+<section class="space-y-2" aria-label="Freeze windows" id="freeze-windows">
+  {{- range .}}
+  <div class="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-xl border px-4 py-2.5 text-xs shadow-xs {{if .Active}}border-amber-300 bg-amber-50 dark:border-amber-500/30 dark:bg-amber-500/10{{else}}border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900{{end}}" data-window="{{.Window.Name}}">
+    <span class="font-semibold {{if .Active}}text-amber-800 dark:text-amber-300{{else}}text-slate-700 dark:text-slate-200{{end}}">❄ {{.Window.Name}}</span>
+    <span class="text-slate-500">{{.Window.Schedule}}</span>
+    <span class="text-slate-300 dark:text-slate-600">|</span>
+    <span class="font-mono">{{join .Clusters ", "}}</span>
+    {{- with .Window.Namespaces}}<span class="text-slate-500">ns {{join . ", "}}</span>{{end}}
+    <span class="text-slate-300 dark:text-slate-600">|</span>
+    {{- if .Active}}
+    <span class="font-medium text-amber-800 dark:text-amber-300">active until <span title="{{timestamp .End}}">{{.Window.When .End}}</span></span>
+    {{- with .Suppressed}}<span class="text-slate-500">(lifted by hand in {{join . ", "}})</span>{{end}}
+    {{- else}}
+    <span class="text-slate-600 dark:text-slate-400">next <span title="{{timestamp .Start}}">{{datetime .Start}}</span> → <span title="{{timestamp .End}}">{{.Window.When .End}}</span></span>
+    {{- end}}
+    {{- with .Window.Reason}}<span class="text-slate-500">· {{.}}</span>{{end}}
+  </div>
+  {{- end}}
+</section>
+{{- end}}
+{{- end}}

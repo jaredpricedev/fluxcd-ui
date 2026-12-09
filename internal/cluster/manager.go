@@ -12,7 +12,9 @@ import (
 	"log/slog"
 	"maps"
 	"os"
+	"path"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -66,7 +68,45 @@ type FreezeState struct {
 
 // Covers reports whether the freeze applies to objects in namespace.
 func (fs FreezeState) Covers(namespace string) bool {
-	return fs.Active && (len(fs.Namespaces) == 0 || slices.Contains(fs.Namespaces, namespace))
+	return fs.Active && NamespaceMatches(fs.Namespaces, namespace)
+}
+
+// NamespaceMatches reports whether namespace matches one of patterns (glob
+// patterns like "team-*"); no patterns match every namespace.
+func NamespaceMatches(patterns []string, namespace string) bool {
+	if len(patterns) == 0 {
+		return true
+	}
+	for _, p := range patterns {
+		if ok, _ := path.Match(p, namespace); ok || p == namespace {
+			return true
+		}
+	}
+	return false
+}
+
+// AnnotationFreezeExempt, set to "true" on a Kustomization, HelmRelease or
+// promoted source, keeps it out of freezes: it is neither suspended nor
+// blocked from promotion.
+const AnnotationFreezeExempt = "fluxcd-ui.jaredpricedev.io/freeze-exempt"
+
+// FreezeExempt reports whether annotations exempt an object from freezes.
+func FreezeExempt(annotations map[string]string) bool {
+	v, err := strconv.ParseBool(strings.TrimSpace(annotations[AnnotationFreezeExempt]))
+	return err == nil && v
+}
+
+// FreezeOptions describe a freeze.
+type FreezeOptions struct {
+	Reason string
+	By     string
+	// Duration or ExpiresAt end the freeze automatically; zero is manual.
+	Duration  time.Duration
+	ExpiresAt time.Time
+	// Namespaces limits the freeze to these namespaces (glob patterns).
+	Namespaces []string
+	// Window names the scheduled freeze window making the freeze.
+	Window string
 }
 
 // Cluster represents one managed Kubernetes cluster in the hub.
@@ -354,6 +394,9 @@ type FreezeMeta struct {
 	By        string    `json:"by"`
 	Since     time.Time `json:"since"`
 	ExpiresAt time.Time `json:"expiresAt,omitzero"`
+	// Namespaces and Window, see FreezeState.
+	Namespaces []string `json:"namespaces,omitempty"`
+	Window     string   `json:"window,omitempty"`
 }
 
 // ErrAlreadyFrozen is returned when freezing a cluster that is frozen.
@@ -363,6 +406,13 @@ var ErrAlreadyFrozen = errors.New("cluster is already frozen: unfreeze it first"
 // records the freeze, with its optional auto-expiry, in an annotation on each
 // object it suspends, so that the freeze outlives this process.
 func (m *Manager) Freeze(ctx context.Context, clusterName, reason, user string, duration time.Duration) (FreezeState, error) {
+	return m.FreezeWith(ctx, clusterName, FreezeOptions{Reason: reason, By: user, Duration: duration})
+}
+
+// FreezeWith freezes clusterName as opts describe: the Kustomizations and
+// HelmReleases in its namespaces are suspended, except those annotated
+// AnnotationFreezeExempt.
+func (m *Manager) FreezeWith(ctx context.Context, clusterName string, opts FreezeOptions) (FreezeState, error) {
 	cl, ok := m.Get(clusterName)
 	if !ok || cl.Store == nil {
 		return FreezeState{}, fmt.Errorf("cluster %q not available", clusterName)
@@ -371,15 +421,18 @@ func (m *Manager) Freeze(ctx context.Context, clusterName, reason, user string, 
 		return FreezeState{}, ErrAlreadyFrozen
 	}
 	fs := FreezeState{
-		Active: true,
-		Reason: cmp.Or(strings.TrimSpace(reason), "Maintenance freeze"),
-		By:     cmp.Or(user, "operator"),
-		Since:  time.Now().UTC().Truncate(time.Second),
+		Active:     true,
+		Reason:     cmp.Or(strings.TrimSpace(opts.Reason), "Maintenance freeze"),
+		By:         cmp.Or(opts.By, "operator"),
+		Since:      time.Now().UTC().Truncate(time.Second),
+		ExpiresAt:  opts.ExpiresAt.UTC(),
+		Namespaces: opts.Namespaces,
+		Window:     opts.Window,
 	}
-	if duration > 0 {
-		fs.ExpiresAt = fs.Since.Add(duration)
+	if opts.Duration > 0 {
+		fs.ExpiresAt = fs.Since.Add(opts.Duration)
 	}
-	raw, err := json.Marshal(FreezeMeta{Reason: fs.Reason, By: fs.By, Since: fs.Since, ExpiresAt: fs.ExpiresAt})
+	raw, err := json.Marshal(FreezeMeta{Reason: fs.Reason, By: fs.By, Since: fs.Since, ExpiresAt: fs.ExpiresAt, Namespaces: fs.Namespaces, Window: fs.Window})
 	if err != nil {
 		return FreezeState{}, err
 	}
@@ -397,7 +450,10 @@ kinds:
 			break
 		}
 		for _, r := range rows {
-			if r.Status.State == flux.StateSuspended {
+			if r.Status.State == flux.StateSuspended || !fs.Covers(r.Namespace) {
+				continue
+			}
+			if ann, err := cl.Store.Annotations(ctx, k, r.Namespace, r.Name); err == nil && FreezeExempt(ann) {
 				continue
 			}
 			if err := cl.Store.SetFrozen(ctx, k, r.Namespace, r.Name, string(raw)); err != nil {
@@ -539,6 +595,7 @@ func freezeFromObjects(objs []store.FrozenObject) FreezeState {
 		}
 		if fs.Since.IsZero() || (!fm.Since.IsZero() && fm.Since.Before(fs.Since)) {
 			fs.Reason, fs.By, fs.Since, fs.ExpiresAt = fm.Reason, fm.By, fm.Since, fm.ExpiresAt
+			fs.Namespaces, fs.Window = fm.Namespaces, fm.Window
 		}
 	}
 	fs.Reason = cmp.Or(fs.Reason, "Maintenance freeze")

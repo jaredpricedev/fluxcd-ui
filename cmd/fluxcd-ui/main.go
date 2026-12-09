@@ -12,14 +12,19 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
+	"k8s.io/client-go/tools/leaderelection"
+	"k8s.io/client-go/tools/leaderelection/resourcelock"
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/config"
@@ -308,7 +313,10 @@ func run(cfg appConfig, log *slog.Logger) error {
 	if len(policy.Pipelines) > 0 {
 		log.Info("release pipelines configured", "pipelines", len(policy.Pipelines))
 	}
-	go runEvery(ctx, 15*time.Second, rel.Tick)
+	go runAsLeader(ctx, cfg, log, func(ctx context.Context) {
+		rel.Reconcile(ctx)
+		runEvery(ctx, 15*time.Second, rel.Reconcile)
+	})
 
 	switch cfg.authorization {
 	case "groups":
@@ -418,17 +426,70 @@ func runEvery(ctx context.Context, interval time.Duration, fn func(context.Conte
 	}
 }
 
+// stateNamespace is the namespace that keeps durable state and the
+// controller's leader lease: empty in demo mode and out of cluster.
+func stateNamespace(cfg appConfig) string {
+	if cfg.demoMode {
+		return ""
+	}
+	if cfg.stateNamespace != "" {
+		return cfg.stateNamespace
+	}
+	if raw, err := os.ReadFile("/var/run/secrets/kubernetes.io/serviceaccount/namespace"); err == nil {
+		return strings.TrimSpace(string(raw))
+	}
+	return ""
+}
+
+// runAsLeader runs fn while this replica holds the release controller's
+// Lease, so that only one replica promotes, verifies and rolls back. With
+// no state namespace (demo, out of cluster) it simply runs fn.
+func runAsLeader(ctx context.Context, cfg appConfig, log *slog.Logger, fn func(context.Context)) {
+	ns := stateNamespace(cfg)
+	if ns == "" {
+		fn(ctx)
+		return
+	}
+	restCfg, err := config.GetConfig()
+	if err == nil {
+		var cs *kubernetes.Clientset
+		if cs, err = kubernetes.NewForConfig(restCfg); err == nil {
+			id := os.Getenv("POD_NAME")
+			if id == "" {
+				id, _ = os.Hostname()
+			}
+			id += "_" + strconv.FormatInt(time.Now().UnixNano(), 36)
+			lock := &resourcelock.LeaseLock{
+				LeaseMeta:  metav1.ObjectMeta{Namespace: ns, Name: "fluxcd-ui-release-controller"},
+				Client:     cs.CoordinationV1(),
+				LockConfig: resourcelock.ResourceLockConfig{Identity: id},
+			}
+			for ctx.Err() == nil {
+				leaderelection.RunOrDie(ctx, leaderelection.LeaderElectionConfig{
+					Lock: lock, ReleaseOnCancel: true,
+					LeaseDuration: 30 * time.Second, RenewDeadline: 20 * time.Second, RetryPeriod: 5 * time.Second,
+					Callbacks: leaderelection.LeaderCallbacks{
+						OnStartedLeading: func(ctx context.Context) {
+							log.Info("leading the release controller", "identity", id)
+							fn(ctx)
+						},
+						OnStoppedLeading: func() { log.Info("stopped leading the release controller", "identity", id) },
+					},
+				})
+			}
+			return
+		}
+	}
+	log.Error("leader election unavailable; running the release controller in this replica", "err", err)
+	fn(ctx)
+}
+
 // openState returns where durable records are kept: ConfigMaps in
 // --state-namespace of the cluster fluxcd-ui runs in, or memory in demo mode
 // and when no namespace is known.
 func openState(cfg appConfig, log *slog.Logger) (state.Store, error) {
-	ns := cfg.stateNamespace
-	if ns == "" && !cfg.demoMode {
-		if raw, err := os.ReadFile("/var/run/secrets/kubernetes.io/serviceaccount/namespace"); err == nil {
-			ns = strings.TrimSpace(string(raw))
-		}
-	}
-	if cfg.demoMode || ns == "" {
+	ns := stateNamespace(cfg)
+	if ns == "" {
 		if !cfg.demoMode {
 			log.Warn("no --state-namespace: the audit trail, promotion requests and rollouts are kept in memory only")
 		}

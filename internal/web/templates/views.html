@@ -160,6 +160,9 @@
     </section>
     {{- end}}
 
+    {{- template "freeze-windows" .Release.Windows}}
+    {{- template "release-rollouts" .Release}}
+
     {{- if gt (len .Matrix.Clusters) 0}}
     <section class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
       {{- range .Matrix.Clusters}}
@@ -180,7 +183,7 @@
         {{- if $.CanFreeze}}
         <div class="mt-3 border-t border-slate-100 pt-3 dark:border-slate-800">
           {{- if .Freeze.Active}}
-          <p class="mb-2 text-xs text-amber-700 dark:text-amber-300">{{.Freeze.Reason}} (by {{.Freeze.By}})</p>
+          <p class="mb-2 text-xs text-amber-700 dark:text-amber-300">{{.Freeze.Reason}} (by {{.Freeze.By}}){{with .Freeze.Namespaces}} · namespaces {{join . ", "}}{{end}}{{if not .Freeze.ExpiresAt.IsZero}} · until <span title="{{timestamp .Freeze.ExpiresAt}}">{{datetime .Freeze.ExpiresAt}}</span>{{end}}</p>
           <button type="button" data-action hx-post="/clusters/{{.Name}}/unfreeze" hx-swap="none"
                   class="rounded-lg border border-amber-400 bg-amber-50 px-2.5 py-1 text-xs font-medium text-amber-900 hover:bg-amber-100 dark:border-amber-500/40 dark:bg-amber-500/15 dark:text-amber-200">
             Unfreeze {{.Name}}
@@ -188,6 +191,7 @@
           {{- else}}
           <form hx-post="/clusters/{{.Name}}/freeze" hx-swap="none" class="flex flex-wrap items-center gap-1.5">
             <input name="reason" type="text" placeholder="Freeze reason…" class="min-w-0 flex-1 rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs dark:border-slate-700 dark:bg-slate-950">
+            <input name="namespaces" type="text" placeholder="Namespaces (all)" title="Comma-separated namespaces or globs (team-*) to freeze; empty freezes the whole cluster" class="w-32 rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs dark:border-slate-700 dark:bg-slate-950">
             <select name="duration" class="rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs dark:border-slate-700 dark:bg-slate-950">
               <option value="2h">2h</option>
               <option value="8h">8h</option>
@@ -243,6 +247,10 @@
                     {{- if $cell.Frozen}}
                     <span class="rounded-full bg-amber-100 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 dark:bg-amber-500/20 dark:text-amber-300">❄ frozen</span>
                     {{- end}}
+                    {{- if $cell.AutoPromote}}
+                    <span class="rounded bg-emerald-100 px-1 text-[10px] font-medium text-emerald-800 dark:bg-emerald-500/20 dark:text-emerald-300" title="Pipeline {{$cell.Pipeline}} promotes into {{$cell.Cluster}} automatically">auto</span>
+                    {{- end}}
+                    {{- with $cell.RolloutPhase}}<span title="{{$cell.RolloutNote}}">{{template "rollout-phase" .}}</span>{{end}}
                   </div>
                   {{- with $cell.Digest}}<p class="font-mono text-[11px] text-slate-400">{{shortRev .}}</p>{{end}}
                   {{- if $cell.Behind}}
@@ -253,6 +261,8 @@
                     Promote {{$cell.PromoteVer}} from {{$cell.PromoteFrom}} →
                   </button>
                   {{- end}}
+                  {{- with $cell.Blocked}}<p class="max-w-56 text-[11px] text-orange-700 dark:text-orange-300">⛔ {{.}}</p>
+                  {{- else}}{{with $cell.StageNote}}<p class="max-w-56 text-[11px] text-slate-500" data-stage-note>🤖 {{.}}</p>{{end}}{{end}}
                 </div>
                 {{- end}}
               </td>

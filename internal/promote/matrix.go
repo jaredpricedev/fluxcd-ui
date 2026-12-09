@@ -37,6 +37,14 @@ type Cell struct {
 	PromoteFrom string // upstream cluster name that can promote into this cell
 	PromoteVer  string // version available from PromoteFrom
 	PromoteDig  string // digest available from PromoteFrom
+
+	// Release pipeline annotations (set by the release service).
+	Pipeline     string // pipeline the object follows into this cluster
+	AutoPromote  bool   // the stage is promoted into automatically
+	StageNote    string // what the release controller waits for or did
+	RolloutPhase string // phase of the latest rollout here: verifying, succeeded, ...
+	RolloutNote  string
+	Blocked      string // a version blocked from automatic promotion
 }
 
 // MatrixRow is one promotable OCIRepository or HelmRelease tracked across clusters.
@@ -282,7 +290,7 @@ func PlanVersion(ctx context.Context, mgr *cluster.Manager, kindID, namespace, n
 		FromCluster:  fromCluster,
 		ToCluster:    toCluster,
 		ToTier:       toCl.Config.Tier,
-		ToFrozen:     mgr.FreezeOf(toCluster).Covers(namespace),
+		ToFrozen:     mgr.FreezeOf(toCluster).Covers(namespace) && !freezeExempt(ctx, toCl.Store, k, namespace, name),
 		OCIURL:       ociURL,
 		FromVersion:  fromVer,
 		FromDigest:   fromDig,
@@ -343,6 +351,13 @@ spec:
 	}
 	plan.AvailableModes = append(plan.AvailableModes, "cluster-patch")
 	return plan, nil
+}
+
+// freezeExempt reports whether an object is annotated to be exempt from
+// freezes.
+func freezeExempt(ctx context.Context, st *store.Store, k flux.Kind, namespace, name string) bool {
+	ann, err := st.Annotations(ctx, k, namespace, name)
+	return err == nil && cluster.FreezeExempt(ann)
 }
 
 // ClassifyBump compares current vs candidate SemVer / digest and returns

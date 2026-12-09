@@ -1,0 +1,549 @@
+package release
+
+import (
+	"cmp"
+	"context"
+	"fmt"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	"github.com/jaredpricedev/fluxcd-ui/internal/audit"
+	"github.com/jaredpricedev/fluxcd-ui/internal/authz"
+	"github.com/jaredpricedev/fluxcd-ui/internal/cluster"
+	"github.com/jaredpricedev/fluxcd-ui/internal/promote"
+)
+
+// Event is something the release controller did that people may want to be
+// told about (see Service.OnEvent).
+type Event struct {
+	Type      string // auto-promotion, request, verification-passed, verification-failed, rollback
+	Severity  string // info, warning, error
+	Title     string
+	Text      string
+	Cluster   string
+	Tier      string
+	Kind      string
+	Namespace string
+	Name      string
+	Version   string
+	By        string
+}
+
+// Event types.
+const (
+	EventAutoPromotion      = "auto-promotion"
+	EventRequest            = "request"
+	EventVerificationPassed = "verification-passed"
+	EventVerificationFailed = "verification-failed"
+	EventRollback           = "rollback"
+	EventFreeze             = "freeze"
+)
+
+func (s *Service) emit(e Event) {
+	if s.OnEvent != nil {
+		s.OnEvent(e)
+	}
+}
+
+// defaultVerify verifies promotions outside any pipeline: they are watched
+// and recorded, never rolled back.
+var defaultVerify = Verify{
+	Timeout:      durationOf(10 * time.Minute),
+	HealthyFor:   durationOf(time.Minute),
+	FailureGrace: durationOf(2 * time.Minute),
+	Rollback:     new(false),
+}
+
+// pipelineBy is who the controller acts as for a pipeline.
+func pipelineBy(name string) string { return "pipeline:" + name }
+
+// StageStatus is what the controller last decided about promoting an
+// object into a pipeline stage: shown next to the cell in the matrix.
+type StageStatus struct {
+	Pipeline string
+	Auto     bool
+	Message  string
+	Time     time.Time
+}
+
+type controllerState struct {
+	mu       sync.Mutex
+	status   map[string]StageStatus // object|cluster
+	retryAt  map[string]time.Time   // object|cluster@version: failed auto-promotions back off
+	lastTick time.Time
+}
+
+func stageKey(obj, clusterName string) string { return obj + "|" + clusterName }
+
+// StageStatus returns what the controller last decided for an object's
+// stage in clusterName.
+func (s *Service) StageStatus(obj, clusterName string) (StageStatus, bool) {
+	s.ctl.mu.Lock()
+	defer s.ctl.mu.Unlock()
+	st, ok := s.ctl.status[stageKey(obj, clusterName)]
+	return st, ok
+}
+
+func (s *Service) setStatus(obj, clusterName string, st StageStatus) {
+	st.Time = s.now()
+	s.ctl.mu.Lock()
+	defer s.ctl.mu.Unlock()
+	if s.ctl.status == nil {
+		s.ctl.status = map[string]StageStatus{}
+	}
+	s.ctl.status[stageKey(obj, clusterName)] = st
+}
+
+// Reconcile is one pass of the release controller: it expires and makes
+// approved requests, verifies rollouts (rolling failed ones back), and
+// promotes versions that passed a stage into the next one where the
+// pipeline promotes automatically. Only one replica (the leader) runs it.
+func (s *Service) Reconcile(ctx context.Context) {
+	s.Tick(ctx)
+	s.applyFreezeWindows(ctx)
+	m := promote.BuildMatrix(ctx, s.Clusters, s.Exec.OCIReady(), s.Exec.GitReady())
+	s.observe(ctx, m)
+	s.verifyRollouts(ctx)
+	s.autoPromote(ctx, m)
+	s.ctl.mu.Lock()
+	s.ctl.lastTick = s.now()
+	s.ctl.mu.Unlock()
+}
+
+// LastReconcile is when this replica last ran the controller (zero when it
+// is not the leader).
+func (s *Service) LastReconcile() time.Time {
+	s.ctl.mu.Lock()
+	defer s.ctl.mu.Unlock()
+	return s.ctl.lastTick
+}
+
+// observe records when each version was first seen in the fleet.
+func (s *Service) observe(ctx context.Context, m *promote.Matrix) {
+	seen := map[string][]string{}
+	for _, row := range m.Rows {
+		for _, c := range row.Cells {
+			if c.Present && c.Version != "" {
+				seen[row.Key] = append(seen[row.Key], c.Version)
+			}
+		}
+	}
+	if err := s.History.ObserveVersions(ctx, seen); err != nil {
+		s.Log.Warn("recording versions", "err", err)
+	}
+}
+
+// startRollout begins verifying a deployment, or records it as succeeded
+// when its stage does not verify.
+func (s *Service) startRollout(ctx context.Context, d Deployment, plan *promote.Plan, rollbackOf string) {
+	v, inPipeline := defaultVerify, false
+	if ref, ok := s.StageOf(ctx, d.KindID, d.Kind, d.Namespace, d.Name, d.Cluster); ok {
+		v, inPipeline = ref.Stage().Verify, true
+	}
+	if v.Disabled {
+		_ = s.History.Update(ctx, d.ID, func(x *Deployment) {
+			x.Result, x.ResultAt, x.Message = ResultSucceeded, s.now().UTC(), "not verified (verification disabled)"
+		})
+		return
+	}
+	r := Rollout{
+		ID: d.ID, Started: d.Time,
+		KindID: d.KindID, Kind: d.Kind, Namespace: d.Namespace, Name: d.Name,
+		Cluster: d.Cluster, Tier: d.Tier, Pipeline: d.Pipeline,
+		Version: d.Version, Digest: d.Digest, PreviousVersion: plan.ToVersion, PreviousDigest: plan.ToDigest,
+		Mode: d.Mode, Trigger: d.Trigger, By: d.By,
+		Timeout:      cmp.Or(v.Timeout.Duration, defaultVerify.Timeout.Duration),
+		HealthyFor:   cmp.Or(v.HealthyFor.Duration, defaultVerify.HealthyFor.Duration),
+		FailureGrace: cmp.Or(v.FailureGrace.Duration, defaultVerify.FailureGrace.Duration),
+		Rollback:     inPipeline && v.RollbackEnabled() && rollbackOf == "" && plan.ToVersion != "",
+		RollbackOf:   rollbackOf,
+		Message:      "waiting for " + d.Cluster + " to apply " + d.Version,
+	}
+	if err := s.Rollouts.Add(ctx, r); err != nil {
+		s.Log.Warn("recording rollout", "object", r.Object(), "cluster", r.Cluster, "err", err)
+	}
+}
+
+// verifyRollouts advances every active rollout.
+func (s *Service) verifyRollouts(ctx context.Context) {
+	all, err := s.Rollouts.List(ctx)
+	if err != nil {
+		s.Log.Warn("listing rollouts", "err", err)
+		return
+	}
+	for _, r := range all {
+		if r.Active() {
+			s.verify(ctx, r)
+		}
+	}
+}
+
+// verify judges one active rollout against the cluster's current state.
+func (s *Service) verify(ctx context.Context, r Rollout) {
+	now := s.now().UTC()
+	cl, ok := s.Clusters.Get(r.Cluster)
+	if !ok || cl.Store == nil {
+		s.updateRollout(ctx, r.ID, func(x *Rollout) { x.Message = "cluster " + r.Cluster + " unavailable" })
+		return
+	}
+	rs, err := cl.Store.ReleaseStatus(ctx, r.KindID, r.Namespace, r.Name)
+	if err != nil {
+		if now.After(r.Deadline()) {
+			s.fail(ctx, r, "cannot read its status: "+err.Error())
+		} else {
+			s.updateRollout(ctx, r.ID, func(x *Rollout) { x.Message = "cannot read status: " + err.Error() })
+		}
+		return
+	}
+
+	arrived := rs.Version == r.Version && (r.Digest == "" || rs.Digest == "" || rs.Digest == r.Digest)
+	if !arrived {
+		running := cmp.Or(rs.Version, "nothing")
+		switch {
+		case !r.ArrivedAt.IsZero() && rs.Version != r.PreviousVersion,
+			r.ArrivedAt.IsZero() && rs.Version != r.PreviousVersion && promote.CompareVersions(rs.Version, r.Version) > 0:
+			// Someone moved the cluster on to another version.
+			s.finish(ctx, r, PhaseSuperseded, ResultSucceeded, r.Cluster+" moved on to "+running+" before verification ended")
+		case now.After(r.Deadline()):
+			if r.Mode == ModeGitPR && r.ArrivedAt.IsZero() {
+				s.finish(ctx, r, PhaseSuperseded, ResultSucceeded, "the promotion pull request was not merged within "+FormatDuration(gitPRMergeWindow))
+				return
+			}
+			s.fail(ctx, r, fmt.Sprintf("%s did not apply %s within %s (it runs %s)", r.Cluster, r.Version, FormatDuration(r.Timeout), running))
+		default:
+			why := fmt.Sprintf("waiting for %s to apply %s (it runs %s)", r.Cluster, r.Version, running)
+			if r.Mode == ModeGitPR {
+				why = "waiting for the promotion pull request to be merged and applied"
+			}
+			s.updateRollout(ctx, r.ID, func(x *Rollout) { x.Message = why })
+		}
+		return
+	}
+
+	if r.ArrivedAt.IsZero() {
+		r.ArrivedAt = now
+		s.updateRollout(ctx, r.ID, func(x *Rollout) { x.ArrivedAt = now })
+	}
+	switch {
+	case rs.Healthy():
+		since := rs.HealthySince()
+		if since.Before(r.Started) {
+			since = r.Started
+		}
+		healthy := now.Sub(since)
+		if healthy >= r.HealthyFor {
+			s.finish(ctx, r, PhaseSucceeded, ResultSucceeded, fmt.Sprintf("%s healthy in %s for %s", r.Version, r.Cluster, FormatDuration(healthy)))
+			return
+		}
+		s.updateRollout(ctx, r.ID, func(x *Rollout) {
+			x.FailingSince = time.Time{}
+			x.Message = fmt.Sprintf("healthy for %s of %s", FormatDuration(healthy), FormatDuration(r.HealthyFor))
+		})
+	case rs.Failed():
+		failing := r.FailingSince
+		if failing.IsZero() {
+			failing = now
+		}
+		if now.Sub(failing) >= r.FailureGrace || now.After(r.Deadline()) {
+			s.fail(ctx, r, rs.Summary())
+			return
+		}
+		s.updateRollout(ctx, r.ID, func(x *Rollout) {
+			x.FailingSince = failing
+			x.Message = fmt.Sprintf("failing for %s (grace %s): %s", FormatDuration(now.Sub(failing)), FormatDuration(r.FailureGrace), rs.Summary())
+		})
+	default:
+		if now.After(r.Deadline()) {
+			s.fail(ctx, r, fmt.Sprintf("not healthy within %s: %s", FormatDuration(r.Timeout), rs.Summary()))
+			return
+		}
+		s.updateRollout(ctx, r.ID, func(x *Rollout) {
+			x.FailingSince = time.Time{}
+			x.Message = "rolling out: " + rs.Summary()
+		})
+	}
+}
+
+func (s *Service) updateRollout(ctx context.Context, id string, fn func(*Rollout)) {
+	if err := s.Rollouts.Update(ctx, id, fn); err != nil {
+		s.Log.Warn("updating rollout", "id", id, "err", err)
+	}
+}
+
+// finish ends a rollout that did not fail.
+func (s *Service) finish(ctx context.Context, r Rollout, phase, result, msg string) {
+	now := s.now().UTC()
+	s.updateRollout(ctx, r.ID, func(x *Rollout) { x.Phase, x.Message, x.Finished = phase, msg, now })
+	_ = s.History.Update(ctx, r.ID, func(d *Deployment) {
+		if d.Result == ResultPending {
+			d.Result, d.ResultAt, d.Message = result, now, msg
+		}
+	})
+	if phase != PhaseSucceeded {
+		return
+	}
+	// The service is restored: earlier failed deployments of the object
+	// in this cluster recovered now.
+	if ds, err := s.History.List(ctx); err == nil {
+		for _, d := range ds {
+			if d.Object() == r.Object() && d.Cluster == r.Cluster && d.Failed() && d.RestoredAt.IsZero() && d.ID != r.ID && !d.Time.After(r.Started) {
+				_ = s.History.Update(ctx, d.ID, func(x *Deployment) { x.RestoredAt = now })
+			}
+		}
+	}
+	what := "Verified"
+	if r.RollbackOf != "" {
+		what = "Verified rollback:"
+	}
+	s.audit("fluxcd-ui", nil, r.Cluster, "verify", r.Target(), fmt.Sprintf("%s %s", what, msg), audit.StatusOK, nil)
+	s.emit(Event{
+		Type: EventVerificationPassed, Severity: "info",
+		Title: fmt.Sprintf("%s %s verified in %s", r.Name, r.Version, r.Cluster), Text: msg,
+		Cluster: r.Cluster, Tier: r.Tier, Kind: r.Kind, Namespace: r.Namespace, Name: r.Name, Version: r.Version, By: r.By,
+	})
+}
+
+// fail ends a rollout that failed verification: the version is blocked
+// from automatic promotion and, where the stage says so, rolled back.
+func (s *Service) fail(ctx context.Context, r Rollout, why string) {
+	now := s.now().UTC()
+	if err := s.Rollouts.Block(ctx, r.Object(), Block{Version: r.Version, Cluster: r.Cluster, Reason: why}); err != nil {
+		s.Log.Warn("blocking version", "object", r.Object(), "version", r.Version, "err", err)
+	}
+	msg := fmt.Sprintf("%s failed verification in %s: %s", r.Version, r.Cluster, why)
+	s.audit("fluxcd-ui", nil, r.Cluster, "verify", r.Target(), msg, audit.StatusError, nil)
+	s.emit(Event{
+		Type: EventVerificationFailed, Severity: "error",
+		Title: fmt.Sprintf("%s %s failed verification in %s", r.Name, r.Version, r.Cluster), Text: why,
+		Cluster: r.Cluster, Tier: r.Tier, Kind: r.Kind, Namespace: r.Namespace, Name: r.Name, Version: r.Version, By: r.By,
+	})
+
+	phase, result := PhaseFailed, ResultFailed
+	if r.Rollback {
+		if detail, err := s.rollback(ctx, r); err != nil {
+			msg += "; rollback to " + r.PreviousVersion + " failed: " + err.Error()
+		} else {
+			phase, result = PhaseRolledBack, ResultRolledBack
+			msg += "; rolled back to " + r.PreviousVersion + ": " + detail
+		}
+	}
+	s.updateRollout(ctx, r.ID, func(x *Rollout) { x.Phase, x.Message, x.Finished = phase, msg, now })
+	_ = s.History.Update(ctx, r.ID, func(d *Deployment) { d.Result, d.ResultAt, d.Message = result, now, msg })
+}
+
+// rollback restores the version a cluster ran before r.
+func (s *Service) rollback(ctx context.Context, r Rollout) (string, error) {
+	plan, err := s.Exec.PlanVersion(ctx, r.KindID, r.Namespace, r.Name, r.Cluster, r.Cluster, r.PreviousVersion, r.PreviousDigest)
+	if err != nil {
+		return "", err
+	}
+	mode := r.Mode
+	if mode == ModeGitPR && plan.GitRepo == "" {
+		mode = ModeClusterPatch
+	}
+	by := "fluxcd-ui (rollback of " + r.Version + ")"
+	// A rollback restores service, so it is made even in a freeze.
+	detail, err := s.Exec.Execute(ctx, plan, mode, by, true)
+	if err != nil {
+		s.audit("fluxcd-ui", nil, r.Cluster, "rollback", r.Target(), r.Version+" -> "+r.PreviousVersion, audit.StatusError, err)
+		return "", err
+	}
+	s.audit("fluxcd-ui", nil, r.Cluster, "rollback", r.Target(), r.Version+" -> "+r.PreviousVersion+": "+detail, audit.StatusOK, nil)
+	s.emit(Event{
+		Type: EventRollback, Severity: "warning",
+		Title: fmt.Sprintf("Rolled %s back to %s in %s", r.Name, r.PreviousVersion, r.Cluster), Text: detail,
+		Cluster: r.Cluster, Tier: r.Tier, Kind: r.Kind, Namespace: r.Namespace, Name: r.Name, Version: r.PreviousVersion, By: by,
+	})
+	d := s.record(ctx, plan, mode, TriggerRollback, by)
+	s.startRollout(ctx, d, plan, r.ID)
+	return detail, nil
+}
+
+// autoPromote promotes every version that passed a pipeline stage into the
+// next stage that promotes automatically, or requests the promotion where
+// that stage needs approval.
+func (s *Service) autoPromote(ctx context.Context, m *promote.Matrix) {
+	if len(s.Policy.Pipelines) == 0 {
+		return
+	}
+	rollouts, err := s.Rollouts.List(ctx)
+	if err != nil {
+		return
+	}
+	deployments, err := s.History.List(ctx)
+	if err != nil {
+		return
+	}
+	requests, err := s.Requests.List(ctx)
+	if err != nil {
+		return
+	}
+	for _, row := range m.Rows {
+		cells := map[string]promote.Cell{}
+		for _, c := range row.Cells {
+			if c.Present {
+				cells[c.Cluster] = c
+			}
+		}
+		for _, target := range row.Cells {
+			if !target.Present {
+				continue
+			}
+			ann := s.annotations(ctx, row.KindID, row.Namespace, row.Name, target.Cluster)
+			ref, ok := s.Policy.Lookup(row.KindID, row.Kind, row.Namespace, row.Name, target.Cluster, ann)
+			if !ok || ref.Index == 0 {
+				continue
+			}
+			stage := ref.Stage()
+			auto := stage.AutoPromote
+			if v, err := strconv.ParseBool(strings.TrimSpace(ann[AnnotationAutoPromote])); err == nil {
+				auto = v
+			}
+			if !auto {
+				continue
+			}
+			// The source is the nearest earlier stage that runs the object.
+			var src promote.Cell
+			var srcStage Stage
+			for j := ref.Index - 1; j >= 0; j-- {
+				if c, ok := cells[ref.Pipeline.Stages[j].Cluster]; ok {
+					src, srcStage = c, ref.Pipeline.Stages[j]
+					break
+				}
+			}
+			if !src.Present || src.Version == "" || promote.ClassifyBump(target.Version, src.Version, target.Digest, src.Digest) == "" {
+				s.setStatus(row.Key, target.Cluster, StageStatus{Pipeline: ref.Pipeline.Name, Auto: true, Message: "up to date"})
+				continue
+			}
+			if target.Frozen && cluster.FreezeExempt(ann) {
+				target.Frozen = false
+			}
+			c := candidate{row: row, ref: ref, stage: stage, srcStage: srcStage, src: src, target: target}
+			msg := s.autoPromoteOne(ctx, c, rollouts, deployments, requests)
+			s.setStatus(row.Key, target.Cluster, StageStatus{Pipeline: ref.Pipeline.Name, Auto: true, Message: msg})
+		}
+	}
+}
+
+type candidate struct {
+	row         promote.MatrixRow
+	ref         StageRef
+	stage       Stage
+	srcStage    Stage
+	src, target promote.Cell
+}
+
+// autoPromoteOne promotes (or requests) one candidate when every gate
+// allows, and returns what it did or waits for.
+func (s *Service) autoPromoteOne(ctx context.Context, c candidate, rollouts []Rollout, deployments []Deployment, requests []Request) string {
+	obj, version, pipeline := c.row.Key, c.src.Version, c.ref.Pipeline.Name
+	by := pipelineBy(pipeline)
+
+	if b, blocked := s.Rollouts.BlockedVersion(ctx, obj, version); blocked {
+		return fmt.Sprintf("%s is blocked: it failed verification in %s (%s)", version, b.Cluster, b.Reason)
+	}
+	for _, r := range rollouts {
+		if r.Active() && r.Object() == obj && (r.Cluster == c.src.Cluster || r.Cluster == c.target.Cluster) {
+			return fmt.Sprintf("waiting for the rollout of %s in %s to be verified", r.Version, r.Cluster)
+		}
+	}
+	// A version is promoted automatically once: after a rollback or a
+	// manual change, people decide.
+	for _, d := range deployments {
+		if d.Object() == obj && d.Cluster == c.target.Cluster && d.Version == version && d.Trigger == TriggerAuto {
+			return fmt.Sprintf("%s was already promoted automatically (%s)", version, d.Time.Format(time.RFC3339))
+		}
+	}
+	if c.target.Frozen {
+		return fmt.Sprintf("%s is frozen; %s waits for the freeze to end", c.target.Cluster, version)
+	}
+
+	// Passing a stage: healthy in the source for the stage's soak, and at
+	// least as long as the source stage's own verification asks.
+	need := c.stage.Soak.Duration
+	if !c.srcStage.Verify.Disabled {
+		need = max(need, cmp.Or(c.srcStage.Verify.HealthyFor.Duration, defaultVerify.HealthyFor.Duration))
+	}
+	rs, healthy, err := s.sourceHealth(ctx, c.row.KindID, c.row.Namespace, c.row.Name, c.src.Cluster, version)
+	switch {
+	case err != nil:
+		return fmt.Sprintf("cannot judge %s in %s: %v", version, c.src.Cluster, err)
+	case !rs.Healthy():
+		return fmt.Sprintf("%s is not healthy in %s: %s", version, c.src.Cluster, rs.Summary())
+	case healthy < need:
+		return fmt.Sprintf("soaking: %s healthy in %s for %s of %s", version, c.src.Cluster, FormatDuration(healthy), FormatDuration(need))
+	}
+
+	key := obj + "|" + c.target.Cluster + "@" + version
+	s.ctl.mu.Lock()
+	retry := s.ctl.retryAt[key]
+	s.ctl.mu.Unlock()
+	if s.now().Before(retry) {
+		return "retrying at " + retry.Format(time.Kitchen)
+	}
+
+	plan, err := s.Exec.PlanVersion(ctx, c.row.KindID, c.row.Namespace, c.row.Name, c.src.Cluster, c.target.Cluster, version, c.src.Digest)
+	if err != nil {
+		return s.backoff(key, "cannot plan: "+err.Error())
+	}
+	if promote.ClassifyBump(plan.ToVersion, version, plan.ToDigest, c.src.Digest) == "" {
+		return "up to date"
+	}
+
+	if c.stage.Approval.Required {
+		for _, r := range requests {
+			if r.KindID == c.row.KindID && r.Namespace == c.row.Namespace && r.Name == c.row.Name && r.To == c.target.Cluster && r.Version == version {
+				return fmt.Sprintf("promotion of %s requested (%s)", version, r.Status)
+			}
+		}
+		g := s.Gate(ctx, plan)
+		req, created, err := s.Request(ctx, plan, c.stage.Mode, g, authz.Identity{User: by}, by)
+		if err != nil {
+			return s.backoff(key, "cannot request the promotion: "+err.Error())
+		}
+		if created {
+			s.emit(Event{
+				Type: EventRequest, Severity: "info",
+				Title:   fmt.Sprintf("%s %s passed %s and awaits approval for %s", c.row.Name, version, c.src.Cluster, c.target.Cluster),
+				Text:    fmt.Sprintf("Request %s needs %d approval(s)%s.", req.ID, req.MinApprovals, groupsNote(req.Groups)),
+				Cluster: c.target.Cluster, Tier: c.target.Tier, Kind: c.row.Kind, Namespace: c.row.Namespace, Name: c.row.Name, Version: version, By: by,
+			})
+		}
+		return fmt.Sprintf("promotion of %s requested (%s)", version, req.Status)
+	}
+
+	mode := cmp.Or(c.stage.Mode, ModeClusterPatch)
+	detail, err := s.Exec.Execute(ctx, plan, mode, by, false)
+	if err != nil {
+		s.audit(by, nil, c.target.Cluster, "auto-promote", c.row.Kind+" "+c.row.Namespace+"/"+c.row.Name, fmt.Sprintf("%s -> %s from %s", cmp.Or(plan.ToVersion, "none"), version, c.src.Cluster), audit.StatusError, err)
+		return s.backoff(key, "promotion failed: "+err.Error())
+	}
+	s.audit(by, nil, c.target.Cluster, "auto-promote", c.row.Kind+" "+c.row.Namespace+"/"+c.row.Name,
+		fmt.Sprintf("%s -> %s: passed %s (healthy %s): %s", cmp.Or(plan.ToVersion, "none"), version, c.src.Cluster, FormatDuration(healthy), detail), audit.StatusOK, nil)
+	s.emit(Event{
+		Type: EventAutoPromotion, Severity: "info",
+		Title:   fmt.Sprintf("Promoted %s %s to %s", c.row.Name, version, c.target.Cluster),
+		Text:    fmt.Sprintf("%s passed %s (healthy for %s). %s", version, c.src.Cluster, FormatDuration(healthy), detail),
+		Cluster: c.target.Cluster, Tier: c.target.Tier, Kind: c.row.Kind, Namespace: c.row.Namespace, Name: c.row.Name, Version: version, By: by,
+	})
+	s.Promoted(ctx, plan, mode, TriggerAuto, by)
+	return fmt.Sprintf("promoted %s from %s", version, c.src.Cluster)
+}
+
+// backoff delays the next automatic attempt at key and returns why.
+func (s *Service) backoff(key, why string) string {
+	s.ctl.mu.Lock()
+	defer s.ctl.mu.Unlock()
+	if s.ctl.retryAt == nil {
+		s.ctl.retryAt = map[string]time.Time{}
+	}
+	s.ctl.retryAt[key] = s.now().Add(5 * time.Minute)
+	s.Log.Warn("automatic promotion", "target", key, "err", why)
+	return why
+}
+
+func durationOf(d time.Duration) metav1.Duration { return metav1.Duration{Duration: d} }

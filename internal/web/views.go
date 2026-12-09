@@ -191,6 +191,7 @@ type promotionsPage struct {
 	CanFreeze  bool
 	Requests   []requestView
 	Pipelines  []release.Pipeline
+	Release    releaseSection
 }
 
 // requestView is a promotion request and what the viewer may do with it.
@@ -226,6 +227,8 @@ func (s *Server) handlePromotions(w http.ResponseWriter, r *http.Request) {
 	if rel := s.opts.Release; rel != nil {
 		pp.Pipelines = rel.Policy.Pipelines
 		pp.Requests = s.requestViews(r, rel)
+		rel.AnnotateMatrix(r.Context(), pp.Matrix)
+		pp.Release = s.releaseSection(r, rel)
 	}
 	s.render(w, http.StatusOK, "promotions-page", pp)
 }
@@ -496,7 +499,9 @@ func (s *Server) handleClusterFreeze(w http.ResponseWriter, r *http.Request) {
 	_ = r.ParseForm()
 	reason := r.FormValue("reason")
 	dur, _ := time.ParseDuration(r.FormValue("duration"))
-	fs, err := s.opts.Clusters.Freeze(r.Context(), name, reason, id.User, dur)
+	fs, err := s.opts.Clusters.FreezeWith(r.Context(), name, cluster.FreezeOptions{
+		Reason: reason, By: id.User, Duration: dur, Namespaces: splitList(r.FormValue("namespaces")),
+	})
 	if errors.Is(err, cluster.ErrAlreadyFrozen) {
 		s.render(w, http.StatusConflict, "toast", toast{Error: true, Message: fmt.Sprintf("Cluster %s is already frozen.", name)})
 		return
@@ -512,6 +517,9 @@ func (s *Server) handleClusterFreeze(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	detail := fmt.Sprintf("Frozen %s (%d resources suspended): %s", name, len(fs.Targets), fs.Reason)
+	if len(fs.Namespaces) > 0 {
+		detail = fmt.Sprintf("Frozen namespaces %s of %s (%d resources suspended): %s", strings.Join(fs.Namespaces, ", "), name, len(fs.Targets), fs.Reason)
+	}
 	s.recordAudit(r, name, "freeze", "cluster/"+name, detail, audit.StatusOK, nil)
 	w.Header().Set("HX-Refresh", "true")
 	s.render(w, http.StatusOK, "toast", toast{Message: detail})
@@ -536,7 +544,12 @@ func (s *Server) handleClusterUnfreeze(w http.ResponseWriter, r *http.Request) {
 		s.render(w, http.StatusForbidden, "toast", toast{Error: true, Message: err.Error()})
 		return
 	}
+	window := s.opts.Clusters.FreezeOf(name).Window
 	n, err := s.opts.Clusters.Unfreeze(r.Context(), name)
+	if err == nil && window != "" && s.opts.Release != nil {
+		// Lifted by hand: the window does not freeze it again this time.
+		s.opts.Release.WindowUnfrozen(r.Context(), name, window)
+	}
 	if err != nil {
 		s.recordAudit(r, name, "unfreeze", "cluster/"+name, "", audit.StatusError, err)
 		s.render(w, http.StatusInternalServerError, "toast", toast{Error: true, Message: "Unfreeze failed: " + err.Error()})

@@ -90,8 +90,9 @@ func BuildManager(broker *store.Broker, auditLog *audit.Log, log *slog.Logger) (
 		}
 		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(sp.objects...).Build()
 		st := store.New(c, broker, installed...)
+		clusterName := sp.cfg.Name
 		st.OnPatch(func(ctx context.Context, c client.Client, ref store.ObjectRef) {
-			simulateControllers(ctx, c, ref, digests)
+			simulateControllers(ctx, c, clusterName, ref, digests)
 			broker.Notify(store.TopicChanged, "ocirepositories", "helmreleases")
 		})
 		mgr.Add(sp.cfg, st, nil)
@@ -118,17 +119,25 @@ func BuildManager(broker *store.Broker, auditLog *audit.Log, log *slog.Logger) (
 	return mgr, nil
 }
 
-// Policy is the demo fleet's release policy: versions soak in dev before
-// reaching staging, and production promotions need an approval.
+// Policy is the demo fleet's release policy: a version that passed dev
+// (healthy for a minute) is promoted to staging automatically, and
+// production promotions need an approval after 30 minutes in staging.
 func Policy() *release.Policy {
 	p := &release.Policy{Pipelines: []release.Pipeline{{
-		Name: "apps",
+		Name:  "apps",
+		Match: release.Match{Kinds: []string{"OCIRepository"}},
 		Stages: []release.Stage{
 			{Cluster: "dev"},
-			{Cluster: "staging", Soak: metav1.Duration{Duration: time.Minute}},
+			{
+				Cluster: "staging", AutoPromote: true, Soak: metav1.Duration{Duration: time.Minute},
+				Verify: release.Verify{FailureGrace: metav1.Duration{Duration: 30 * time.Second}},
+			},
 			{Cluster: "prod", Soak: metav1.Duration{Duration: 30 * time.Minute}, Approval: release.Approval{Required: true, MinApprovals: 1}},
 		},
-	}}}
+	}}, FreezeWindows: []release.FreezeWindow{
+		{Name: "weekend", Reason: "No production changes over the weekend", Tiers: []string{"prod"}, Start: "Fri 16:00", End: "Mon 08:00", Timezone: "America/New_York"},
+		{Name: "year-end", Reason: "Year-end change freeze", Tiers: []string{"prod", "staging"}, Namespaces: []string{"apps"}, From: "2026-12-23 18:00", Until: "2027-01-04 08:00", Timezone: "America/New_York"},
+	}}
 	_ = p.Normalize()
 	return p
 }
@@ -289,7 +298,7 @@ func devFixtures() []client.Object {
 				Artifact:           &meta.Artifact{Revision: "main@sha1:7c4e91a2b3c4d5e6f7890123456789abcdef0123", LastUpdateTime: metav1.NewTime(time.Now().Add(-2 * time.Minute))},
 			},
 		},
-		kustom("flux-system", "infra-core", "OCIRepository", "platform-manifests", "./infra", "6.15.1@sha256:deadbeef", readyCond("Applied revision: 6.15.1", 4*time.Minute)),
+		kustom("flux-system", "infra-core", "OCIRepository", "platform-manifests", "./infra", "6.15.1@sha256:deadbeef1234567890ab", readyCond("Applied revision: 6.15.1", 4*time.Minute)),
 		kustom("flux-system", "platform-apps", "GitRepository", "fleet-infra", "./clusters/dev/apps", "main@sha1:7c4e91a", readyCond("Applied revision: main@7c4e91a", 2*time.Minute), meta.DependencyReference{Name: "infra-core"}),
 		helmRel("apps", "payments-api", "payments-api", "payments-api", "1.5.0", "1.5.0", readyCond("Helm upgrade succeeded", 3*time.Minute), helmv2.Snapshots{
 			{Version: 4, ChartName: "payments-api", ChartVersion: "1.5.0", AppVersion: "1.5.0", Status: "deployed", Action: "upgrade", LastDeployed: metav1.NewTime(time.Now().Add(-3 * time.Minute))},
@@ -309,7 +318,7 @@ func stagingFixtures() []client.Object {
 		ociRepo("flux-system", "platform-manifests", "oci://ghcr.io/jaredpricedev/manifests/platform", "6.x", "6.15.0@sha256:cafe1234567890abcdef", readyCond("stored artifact for 6.15.0", 2*time.Hour)),
 		// Intentional multi-hop failure chain for showcasing 1-click root-cause diagnosis & blast-radius topology:
 		ociRepo("flux-system", "billing-oci", "oci://ghcr.io/jaredpricedev/manifests/billing", "3.x", "", failCond("OCIArtifactFetchFailed", "failed to pull artifact: 401 unauthorized: ghcr pull secret expired", 90*time.Second)),
-		kustom("flux-system", "infra-core", "OCIRepository", "platform-manifests", "./infra", "6.15.0@sha256:cafe1234", readyCond("Applied revision: 6.15.0", 2*time.Hour)),
+		kustom("flux-system", "infra-core", "OCIRepository", "platform-manifests", "./infra", "6.15.0@sha256:cafe1234567890abcdef", readyCond("Applied revision: 6.15.0", 2*time.Hour)),
 		kustom("flux-system", "billing-infra", "OCIRepository", "billing-oci", "./infra", "", failCond("ArtifactFailed", "OCIRepository 'flux-system/billing-oci' is not ready", 85*time.Second)),
 		kustom("flux-system", "billing-app", "OCIRepository", "billing-oci", "./app", "", failCond("DependencyNotReady", "dependency 'flux-system/billing-infra' is not ready", 80*time.Second), meta.DependencyReference{Name: "billing-infra"}),
 		helmRel("apps", "payments-api", "payments-api", "payments-api", "1.4.2", "1.4.2", readyCond("Helm upgrade succeeded", 42*time.Minute), helmv2.Snapshots{
@@ -335,7 +344,7 @@ func prodFixtures() []client.Object {
 		ociRepo("flux-system", "payments-api", "oci://ghcr.io/jaredpricedev/charts/payments-api", "1.x", "1.4.0@sha256:00112233445566778899", readyCond("stored artifact for 1.4.0", 26*time.Hour)),
 		ociRepo("flux-system", "checkout-ui", "oci://ghcr.io/jaredpricedev/charts/checkout-ui", "2.x", "2.0.3@sha256:554433221100ffeeddcc", readyCond("stored artifact for 2.0.3", 14*time.Hour)),
 		ociRepo("flux-system", "platform-manifests", "oci://ghcr.io/jaredpricedev/manifests/platform", "6.x", "6.14.2@sha256:babe9876543210fedcba", readyCond("stored artifact for 6.14.2", 48*time.Hour)),
-		kustom("flux-system", "infra-core", "OCIRepository", "platform-manifests", "./infra", "6.14.2@sha256:babe9876", readyCond("Applied revision: 6.14.2", 48*time.Hour)),
+		kustom("flux-system", "infra-core", "OCIRepository", "platform-manifests", "./infra", "6.14.2@sha256:babe9876543210fedcba", readyCond("Applied revision: 6.14.2", 48*time.Hour)),
 		helmRel("apps", "payments-api", "payments-api", "payments-api", "1.4.0", "1.4.0", readyCond("Helm upgrade succeeded", 26*time.Hour), helmv2.Snapshots{
 			{Version: 7, ChartName: "payments-api", ChartVersion: "1.4.0", AppVersion: "1.4.0", Status: "deployed", Action: "upgrade", LastDeployed: metav1.NewTime(time.Now().Add(-26 * time.Hour))},
 			{Version: 6, ChartName: "payments-api", ChartVersion: "1.3.9", AppVersion: "1.3.9", Status: "superseded", Action: "upgrade", LastDeployed: metav1.NewTime(time.Now().Add(-72 * time.Hour))},
@@ -347,11 +356,17 @@ func prodFixtures() []client.Object {
 	return append(objs, sharedEcosystem("prod")...)
 }
 
+// BrokenVersions are the demo's bad releases: checkout-ui 2.1.0 works in
+// dev but crash-loops in staging, so its automatic promotion there fails
+// verification and is rolled back. Keys are "cluster/namespace/name" of the
+// OCIRepository, values the broken tag.
+var BrokenVersions = map[string]string{"staging/flux-system/checkout-ui": "2.1.0"}
+
 // simulateControllers plays source-controller and helm-controller for the
 // demo fleet: an OCIRepository moved to a new tag stores that tag's artifact,
 // and the HelmReleases charting from it upgrade to it. Without it, demo
 // promotions would never show up in the matrix.
-func simulateControllers(ctx context.Context, c client.Client, ref store.ObjectRef, digests map[string]string) {
+func simulateControllers(ctx context.Context, c client.Client, clusterName string, ref store.ObjectRef, digests map[string]string) {
 	if ref.Kind != sourcev1.OCIRepositoryKind {
 		return
 	}
@@ -375,7 +390,24 @@ func simulateControllers(ctx context.Context, c client.Client, ref store.ObjectR
 		return
 	}
 
+	// kustomize-controller applies the new revision.
+	var kss kustomizev1.KustomizationList
+	if c.List(ctx, &kss) == nil {
+		for i := range kss.Items {
+			ks := &kss.Items[i]
+			r := ks.Spec.SourceRef
+			if r.Kind != sourcev1.OCIRepositoryKind || r.Name != oci.Name || cmp.Or(r.Namespace, ks.Namespace) != oci.Namespace || ks.Spec.Suspend {
+				continue
+			}
+			ks.Status.LastAppliedRevision = oci.Status.Artifact.Revision
+			ks.Status.LastAttemptedRevision = oci.Status.Artifact.Revision
+			ks.Status.Conditions = readyCond("Applied revision: "+oci.Status.Artifact.Revision, 0)
+			_ = c.Update(ctx, ks)
+		}
+	}
+
 	chartVersion := strings.ReplaceAll(tag, "_", "+")
+	broken := BrokenVersions[clusterName+"/"+oci.Namespace+"/"+oci.Name] == tag
 	var hrs helmv2.HelmReleaseList
 	if c.List(ctx, &hrs) != nil {
 		return
@@ -391,12 +423,21 @@ func simulateControllers(ctx context.Context, c client.Client, ref store.ObjectR
 			hr.Status.History[j].Status = "superseded"
 			next = max(next, hr.Status.History[j].Version+1)
 		}
+		status := "deployed"
+		if broken {
+			status = "failed"
+		}
 		hr.Status.History = append(helmv2.Snapshots{{
 			Version: next, Name: hr.Name, Namespace: hr.Namespace, ChartName: hr.Name, ChartVersion: chartVersion,
-			AppVersion: chartVersion, Status: "deployed", Action: "upgrade", LastDeployed: now,
+			AppVersion: chartVersion, Status: status, Action: "upgrade", LastDeployed: now,
 		}}, hr.Status.History...)
 		hr.Status.LastAttemptedRevision = chartVersion
 		hr.Status.Conditions = readyCond("Helm upgrade succeeded for release "+hr.Namespace+"/"+hr.Name+" with chart "+chartVersion, 0)
+		if broken {
+			hr.Status.Conditions = failCond("UpgradeFailed", "Helm upgrade failed for release "+hr.Namespace+"/"+hr.Name+" with chart "+
+				chartVersion+": context deadline exceeded; Deployment/"+hr.Name+": pod "+hr.Name+"-7d9f8c6b5-x2kqp is in CrashLoopBackOff "+
+				"(back-off 40s restarting failed container): panic: missing required env CHECKOUT_PAYMENTS_URL", 0)
+		}
 		_ = c.Update(ctx, hr)
 	}
 }

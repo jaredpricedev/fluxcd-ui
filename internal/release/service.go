@@ -25,11 +25,15 @@ type Service struct {
 	Exec     *Executor
 	Requests *Requests
 	History  *History
+	Rollouts *Rollouts
 	Audit    *audit.Log
 	State    state.Store
 	Log      *slog.Logger
+	// OnEvent, when set, is told what the release controller does.
+	OnEvent func(Event)
 
 	now func() time.Time
+	ctl controllerState
 }
 
 // NewService returns release management for mgr, keeping its records in st.
@@ -49,6 +53,7 @@ func NewService(p *Policy, mgr *cluster.Manager, exec *Executor, st state.Store,
 		Exec:     exec,
 		Requests: NewRequests(st),
 		History:  NewHistory(st),
+		Rollouts: NewRollouts(st),
 		Audit:    auditLog,
 		State:    st,
 		Log:      log,
@@ -61,6 +66,7 @@ func (s *Service) SetClock(now func() time.Time) {
 	s.now = now
 	s.Requests.now = now
 	s.History.now = now
+	s.Rollouts.now = now
 }
 
 func (s *Service) audit(user string, groups []string, cluster, action, target, detail string, status audit.Status, err error) {
@@ -312,9 +318,16 @@ const (
 	TriggerRollback = "rollback"
 )
 
-// Promoted records a promotion that was made in the deployment history and
-// returns the deployment.
+// Promoted records a promotion that was made in the deployment history,
+// starts verifying it, and returns the deployment.
 func (s *Service) Promoted(ctx context.Context, plan *promote.Plan, mode, trigger, by string) Deployment {
+	d := s.record(ctx, plan, mode, trigger, by)
+	s.startRollout(ctx, d, plan, "")
+	return d
+}
+
+// record adds a deployment to the history.
+func (s *Service) record(ctx context.Context, plan *promote.Plan, mode, trigger, by string) Deployment {
 	d := Deployment{
 		KindID: plan.KindID, Kind: plan.Kind, Namespace: plan.Namespace, Name: plan.Name,
 		Cluster: plan.ToCluster, Tier: plan.ToTier,
