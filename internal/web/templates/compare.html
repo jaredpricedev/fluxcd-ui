@@ -1,0 +1,257 @@
+{{define "compare-page" -}}
+{{- template "page-head" .}}
+<body class="min-h-full bg-slate-50 text-slate-900 antialiased dark:bg-slate-950 dark:text-slate-100" hx-ext="sse" sse-connect="/events" data-cluster="{{.Cluster}}">
+  <header class="sticky top-0 z-20 border-b border-slate-200 bg-white/90 backdrop-blur dark:border-slate-800 dark:bg-slate-950/90">
+    {{- template "topbar" .}}
+  </header>
+  <main class="mx-auto max-w-screen-2xl space-y-5 px-4 py-6 sm:px-6">
+    <div class="flex flex-wrap items-start justify-between gap-4">
+      <div class="min-w-0">
+        <p class="text-xs text-slate-500"><a href="/promotions{{if .MultiCluster}}?cluster={{.Cluster}}{{end}}" class="hover:text-indigo-600 hover:underline dark:hover:text-indigo-400">Promotions</a> <span class="text-slate-400">/</span> Compare environments</p>
+        <h1 class="mt-1 flex flex-wrap items-center gap-2 text-lg font-semibold">
+          <span class="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-300">{{.Kind.GVK.Kind}}</span>
+          <span class="truncate"><span class="text-slate-400 dark:text-slate-500">{{.Namespace}}/</span>{{.Name}}</span>
+        </h1>
+        <p class="mt-0.5 text-sm text-slate-500">Why does it work in one environment and not in another? Versions, specs, values and images side by side.</p>
+      </div>
+      {{- if and .A .B}}
+      <form method="get" action="/compare" class="flex flex-wrap items-center gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs shadow-xs dark:border-slate-800 dark:bg-slate-900">
+        <input type="hidden" name="kind" value="{{.Kind.ID}}">
+        <input type="hidden" name="ns" value="{{.Namespace}}">
+        <input type="hidden" name="name" value="{{.Name}}">
+        {{- if .MultiCluster}}<input type="hidden" name="cluster" value="{{.Cluster}}">{{end}}
+        <label class="flex items-center gap-1.5">
+          <span class="inline-flex size-5 items-center justify-center rounded-md bg-red-500/15 text-[11px] font-bold text-red-700 dark:text-red-300">A</span>
+          <span class="sr-only">Cluster A</span>
+          <select name="a" data-autosubmit class="rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs dark:border-slate-700 dark:bg-slate-800">
+            {{- range .Envs}}
+            <option value="{{.Info.Name}}"{{if .IsA}} selected{{end}}{{if not .Present}} disabled{{end}}>{{.Info.Name}}{{if not .Present}} (not deployed){{end}}</option>
+            {{- end}}
+          </select>
+        </label>
+        <a href="/compare?kind={{.Kind.ID}}&ns={{.Namespace}}&name={{.Name}}&a={{.B.Info.Name}}&b={{.A.Info.Name}}{{if .MultiCluster}}&cluster={{.Cluster}}{{end}}" title="Swap A and B"
+           class="rounded-lg px-1.5 py-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200" aria-label="Swap A and B">⇄</a>
+        <label class="flex items-center gap-1.5">
+          <span class="inline-flex size-5 items-center justify-center rounded-md bg-emerald-500/15 text-[11px] font-bold text-emerald-700 dark:text-emerald-300">B</span>
+          <span class="sr-only">Cluster B</span>
+          <select name="b" data-autosubmit class="rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs dark:border-slate-700 dark:bg-slate-800">
+            {{- range .Envs}}
+            <option value="{{.Info.Name}}"{{if .IsB}} selected{{end}}{{if not .Present}} disabled{{end}}>{{.Info.Name}}{{if not .Present}} (not deployed){{end}}</option>
+            {{- end}}
+          </select>
+        </label>
+        <noscript><button type="submit" class="rounded-lg border border-slate-300 px-2 py-1">Compare</button></noscript>
+      </form>
+      {{- end}}
+    </div>
+
+    {{- if .Err}}
+    <div class="rounded-xl border border-amber-200 bg-amber-50/70 p-4 text-sm text-amber-800 dark:border-amber-500/30 dark:bg-amber-950/25 dark:text-amber-300">{{.Err}}</div>
+    {{- else}}
+
+    <section class="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-xs dark:border-slate-800 dark:bg-slate-900">
+      <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-4 py-3 dark:border-slate-800">
+        <h2 class="text-xs font-semibold tracking-wide text-slate-500 uppercase">Across all clusters</h2>
+        <p class="text-xs text-slate-500">Running in {{.Present}} of {{len .Envs}} clusters{{if .A}} · <span class="rounded bg-amber-100 px-1 text-amber-800 dark:bg-amber-500/15 dark:text-amber-300">highlighted</span> values differ from {{.A.Info.Name}}{{end}}</p>
+      </div>
+      <div class="overflow-x-auto">
+        <table class="w-full text-left text-sm">
+          <thead class="border-b border-slate-200 bg-slate-50 text-xs font-medium tracking-wide text-slate-500 uppercase dark:border-slate-800 dark:bg-slate-900/60">
+            <tr>
+              <th class="px-4 py-2.5">Cluster</th>
+              <th class="px-4 py-2.5">State</th>
+              <th class="px-4 py-2.5">{{if .IsHelm}}Chart version{{else}}Version{{end}}</th>
+              <th class="px-4 py-2.5">Digest</th>
+              {{- if .IsHelm}}
+              <th class="px-4 py-2.5">Chart</th>
+              <th class="px-4 py-2.5">App version</th>
+              {{- end}}
+              <th class="px-4 py-2.5 text-right">Updated</th>
+            </tr>
+          </thead>
+          <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
+            {{- range .Envs}}
+            <tr class="align-top {{if or .IsA .IsB}}bg-indigo-50/40 dark:bg-indigo-500/5{{end}}">
+              <td class="px-4 py-2.5 whitespace-nowrap">
+                <div class="flex items-center gap-2">
+                  {{- if .IsA}}<span class="inline-flex size-5 items-center justify-center rounded-md bg-red-500/15 text-[11px] font-bold text-red-700 dark:text-red-300" title="Compared as A">A</span>{{else if .IsB}}<span class="inline-flex size-5 items-center justify-center rounded-md bg-emerald-500/15 text-[11px] font-bold text-emerald-700 dark:text-emerald-300" title="Compared as B">B</span>{{else}}<span class="inline-block size-5"></span>{{end}}
+                  {{- if .Present}}
+                  <a href="/?cluster={{.Info.Name}}&inspect={{$.Kind.ID}}/{{$.Namespace}}/{{$.Name}}" class="font-medium hover:text-indigo-600 hover:underline dark:hover:text-indigo-400" title="Open in {{.Info.DisplayName}}">{{.Info.Name}}</a>
+                  {{- else}}
+                  <span class="font-medium text-slate-500">{{.Info.Name}}</span>
+                  {{- end}}
+                  <span class="rounded px-1.5 py-0.5 text-[10px] uppercase ring-1 ring-inset {{tierClass .Info.Tier}}">{{.Info.Tier}}</span>
+                </div>
+              </td>
+              {{- if .Present}}
+              <td class="px-4 py-2.5">
+                <span class="{{if .StateDiffers}}rounded-full ring-2 ring-amber-400/70{{end}}">{{template "pill" .State}}</span>
+                {{- with .Message}}<p class="mt-1 max-w-sm text-xs break-words text-slate-500 dark:text-slate-400" title="{{.}}">{{.}}</p>{{end}}
+              </td>
+              <td class="px-4 py-2.5 font-mono text-xs"><span class="{{if .VersionDiffers}}rounded bg-amber-100 px-1.5 py-0.5 font-semibold text-amber-800 dark:bg-amber-500/15 dark:text-amber-300{{else}}font-semibold{{end}}">{{or .Version "—"}}</span></td>
+              <td class="px-4 py-2.5 font-mono text-xs"><span class="{{if .DigestDiffers}}rounded bg-amber-100 px-1.5 py-0.5 text-amber-800 dark:bg-amber-500/15 dark:text-amber-300{{else}}text-slate-500{{end}}" title="{{.Digest}}">{{with .Digest}}{{shortRev .}}{{else}}—{{end}}</span></td>
+              {{- if $.IsHelm}}
+              <td class="px-4 py-2.5 font-mono text-xs"><span class="{{if .ChartDiffers}}rounded bg-amber-100 px-1.5 py-0.5 text-amber-800 dark:bg-amber-500/15 dark:text-amber-300{{end}}">{{or .Chart "—"}}</span></td>
+              <td class="px-4 py-2.5 font-mono text-xs"><span class="{{if .AppDiffers}}rounded bg-amber-100 px-1.5 py-0.5 text-amber-800 dark:bg-amber-500/15 dark:text-amber-300{{end}}">{{or .AppVersion "—"}}</span></td>
+              {{- end}}
+              <td class="px-4 py-2.5 text-right text-xs whitespace-nowrap text-slate-500 tabular-nums">{{if not .Updated.IsZero}}<time datetime="{{datetime .Updated}}" title="{{timestamp .Updated}}">{{ago .Updated}}</time>{{else}}—{{end}}</td>
+              {{- else}}
+              <td colspan="{{if $.IsHelm}}6{{else}}4{{end}}" class="px-4 py-2.5 text-xs text-slate-400">{{or .Err "Not deployed"}}</td>
+              {{- end}}
+            </tr>
+            {{- end}}
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    {{- if and .A .B}}
+    <section class="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-xs dark:border-slate-800 dark:bg-slate-900">
+      <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-4 py-3 dark:border-slate-800">
+        <h2 class="text-xs font-semibold tracking-wide text-slate-500 uppercase">Side by side</h2>
+        <p class="text-xs text-slate-500">{{if .Changed}}<span class="font-medium text-amber-700 dark:text-amber-400">{{.Changed}} differing</span>{{else}}No differences{{end}} between {{.A.Info.Name}} and {{.B.Info.Name}}</p>
+      </div>
+      <div class="overflow-x-auto">
+        <table class="w-full table-fixed text-left text-sm">
+          <colgroup><col class="w-44"><col><col></colgroup>
+          <thead class="border-b border-slate-200 bg-slate-50 text-xs font-medium tracking-wide text-slate-500 dark:border-slate-800 dark:bg-slate-900/60">
+            <tr>
+              <th class="px-4 py-2.5 uppercase">Field</th>
+              <th class="px-4 py-2.5"><span class="inline-flex items-center gap-1.5"><span class="inline-flex size-5 items-center justify-center rounded-md bg-red-500/15 text-[11px] font-bold text-red-700 dark:text-red-300">A</span><span class="text-slate-700 dark:text-slate-200">{{.A.Info.DisplayName}}</span></span></th>
+              <th class="px-4 py-2.5"><span class="inline-flex items-center gap-1.5"><span class="inline-flex size-5 items-center justify-center rounded-md bg-emerald-500/15 text-[11px] font-bold text-emerald-700 dark:text-emerald-300">B</span><span class="text-slate-700 dark:text-slate-200">{{.B.Info.DisplayName}}</span></span></th>
+            </tr>
+          </thead>
+          <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
+            {{- range .Fields}}
+            <tr class="align-top {{if .Differs}}bg-amber-50/70 dark:bg-amber-500/5{{end}}">
+              <td class="px-4 py-2 text-xs font-medium {{if .Differs}}border-l-2 border-amber-400 text-amber-800 dark:text-amber-300{{else}}border-l-2 border-transparent text-slate-500{{end}}">{{.Label}}</td>
+              <td class="px-4 py-2 text-xs break-words {{if .Mono}}font-mono{{end}}">{{or .A "—"}}</td>
+              <td class="px-4 py-2 text-xs break-words {{if .Mono}}font-mono{{end}} {{if .Differs}}font-semibold{{end}}">{{or .B "—"}}</td>
+            </tr>
+            {{- end}}
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-xs dark:border-slate-800 dark:bg-slate-900">
+      <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-4 py-3 dark:border-slate-800">
+        <h2 class="text-xs font-semibold tracking-wide text-slate-500 uppercase">Spec diff</h2>
+        <p class="flex items-center gap-3 font-mono text-xs">
+          {{- if .SpecDiff}}
+          <span class="text-red-700 dark:text-red-400">− {{.SpecDels}} {{.A.Info.Name}}</span>
+          <span class="text-emerald-700 dark:text-emerald-400">+ {{.SpecAdds}} {{.B.Info.Name}}</span>
+          {{- end}}
+        </p>
+      </div>
+      <div class="p-4 text-xs">
+        {{- if not .ShowSpec}}
+        <p class="text-slate-500">The YAML view is disabled (--yaml-view=false): specs are not shown.</p>
+        {{- else if .SpecErr}}
+        <p class="text-red-600 dark:text-red-400">{{.SpecErr}}</p>
+        {{- else if .SpecDiff}}
+        {{- template "compare-difflines" .SpecDiff}}
+        <p class="mt-2 text-[11px] text-slate-400">Status, managed fields, resource versions, UIDs, generations, owner references and reconcile-request annotations are left out.</p>
+        {{- else}}
+        <p class="text-slate-500">The specs are identical in {{.A.Info.Name}} and {{.B.Info.Name}} (status and server-managed metadata ignored).</p>
+        {{- end}}
+      </div>
+    </section>
+
+    {{- if .Values.Enabled}}
+    <section class="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-xs dark:border-slate-800 dark:bg-slate-900">
+      <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-4 py-3 dark:border-slate-800">
+        <h2 class="text-xs font-semibold tracking-wide text-slate-500 uppercase">Helm values diff</h2>
+        {{- if .Values.Allowed}}
+        <button type="button" hx-get="/compare?kind={{.Kind.ID}}&ns={{.Namespace}}&name={{.Name}}&a={{.A.Info.Name}}&b={{.B.Info.Name}}&part=values" hx-target="#compare-values" hx-swap="innerHTML" hx-disabled-elt="this"
+                class="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 shadow-xs hover:bg-slate-50 disabled:cursor-wait disabled:opacity-60 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700">
+          <svg viewBox="0 0 20 20" fill="currentColor" class="size-3.5 in-[.htmx-request]:animate-spin" aria-hidden="true"><path fill-rule="evenodd" d="M4.5 2A1.5 1.5 0 0 0 3 3.5v13A1.5 1.5 0 0 0 4.5 18h11a1.5 1.5 0 0 0 1.5-1.5V7.62a1.5 1.5 0 0 0-.44-1.06l-4.12-4.12A1.5 1.5 0 0 0 11.38 2H4.5Zm2.25 8.5a.75.75 0 0 0 0 1.5h6.5a.75.75 0 0 0 0-1.5h-6.5Zm0 3a.75.75 0 0 0 0 1.5h6.5a.75.75 0 0 0 0-1.5h-6.5Z" clip-rule="evenodd"/></svg>
+          Load values diff
+        </button>
+        {{- end}}
+      </div>
+      <div id="compare-values" class="p-4 text-xs">
+        {{- if .Values.Allowed}}
+        <p class="text-sm text-slate-500">Compare the values Flux passed to Helm in the current release of each cluster. Values can hold secrets: loading them is recorded in the audit trail.</p>
+        {{- else}}
+        <p class="text-sm text-slate-500">Values can hold secrets: you need the inspect permission on this HelmRelease in {{.Values.DeniedIn}} to compare them.</p>
+        {{- end}}
+      </div>
+    </section>
+    {{- end}}
+
+    {{- if .ShowImgs}}
+    <section class="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-xs dark:border-slate-800 dark:bg-slate-900">
+      <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-4 py-3 dark:border-slate-800">
+        <h2 class="text-xs font-semibold tracking-wide text-slate-500 uppercase">Container images</h2>
+        <p class="text-xs text-slate-500">Of the workloads this {{.Kind.GVK.Kind}} manages; digests from the running pods</p>
+      </div>
+      {{- with .ImagesErr}}<p class="px-4 pt-3 text-xs text-red-600 dark:text-red-400">{{.}}</p>{{end}}
+      {{- if .Images}}
+      <div class="overflow-x-auto">
+        <table class="w-full table-fixed text-left text-sm">
+          <colgroup><col class="w-56"><col><col></colgroup>
+          <thead class="border-b border-slate-200 bg-slate-50 text-xs font-medium tracking-wide text-slate-500 dark:border-slate-800 dark:bg-slate-900/60">
+            <tr>
+              <th class="px-4 py-2.5 uppercase">Workload / container</th>
+              <th class="px-4 py-2.5"><span class="inline-flex items-center gap-1.5"><span class="inline-flex size-5 items-center justify-center rounded-md bg-red-500/15 text-[11px] font-bold text-red-700 dark:text-red-300">A</span>{{.A.Info.Name}}</span></th>
+              <th class="px-4 py-2.5"><span class="inline-flex items-center gap-1.5"><span class="inline-flex size-5 items-center justify-center rounded-md bg-emerald-500/15 text-[11px] font-bold text-emerald-700 dark:text-emerald-300">B</span>{{.B.Info.Name}}</span></th>
+            </tr>
+          </thead>
+          <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
+            {{- range .Images}}
+            <tr class="align-top {{if .Differs}}bg-amber-50/70 dark:bg-amber-500/5{{end}}">
+              <td class="px-4 py-2 text-xs {{if .Differs}}border-l-2 border-amber-400{{else}}border-l-2 border-transparent{{end}}">
+                <p class="truncate font-mono text-slate-500" title="{{.Workload}}">{{.Workload}}</p>
+                <p class="font-medium">{{.Container}}{{if .Init}} <span class="rounded bg-slate-100 px-1 text-[10px] text-slate-500 dark:bg-slate-800">init</span>{{end}}</p>
+              </td>
+              <td class="px-4 py-2 font-mono text-xs break-all">{{template "compare-image" .A}}</td>
+              <td class="px-4 py-2 font-mono text-xs break-all {{if .Differs}}font-semibold{{end}}">{{template "compare-image" .B}}</td>
+            </tr>
+            {{- end}}
+          </tbody>
+        </table>
+      </div>
+      {{- else if not .ImagesErr}}
+      <p class="p-4 text-sm text-slate-500">No container images found: the workloads cannot be read here, or this {{.Kind.GVK.Kind}} manages no Deployments, StatefulSets or DaemonSets.</p>
+      {{- end}}
+    </section>
+    {{- end}}
+    {{- else}}
+    <div class="rounded-xl border border-slate-200 bg-white p-6 text-center text-sm text-slate-500 dark:border-slate-800 dark:bg-slate-900">
+      {{- if eq .Present 0}}This {{.Kind.GVK.Kind}} does not exist in any connected cluster.{{else}}This {{.Kind.GVK.Kind}} runs in a single cluster: there is nothing to compare it with.{{end}}
+    </div>
+    {{- end}}
+    {{- end}}
+  </main>
+{{- template "chrome-foot" .}}
+{{- end}}
+
+{{define "compare-image" -}}
+{{- if .Image}}
+<p>{{.Image}}</p>
+{{- range .Digests}}<p class="text-[11px] font-normal text-slate-400" title="{{.}}">{{shortRev .}}</p>{{end}}
+{{- else}}<span class="text-slate-400">—</span>{{end}}
+{{- end}}
+
+{{define "compare-difflines" -}}
+<pre class="max-h-[32rem] overflow-auto rounded-lg border border-slate-200 bg-slate-50/50 p-2 font-mono leading-5 dark:border-slate-800 dark:bg-slate-950">{{range .}}<span class="block {{if eq .Kind "add"}}bg-emerald-500/15 text-emerald-700 dark:text-emerald-300{{else if eq .Kind "del"}}bg-red-500/15 text-red-700 dark:text-red-300{{else if eq .Kind "hunk"}}text-slate-400{{end}}">{{if eq .Kind "add"}}+ {{else if eq .Kind "del"}}- {{else}}  {{end}}{{.Text}}</span>{{end}}</pre>
+{{- end}}
+
+{{define "compare-values" -}}
+{{- if .Err}}
+<p class="text-red-600 dark:text-red-400">{{.Err}}</p>
+{{- else if .Note}}
+<p class="text-sm text-slate-500">{{.Note}}</p>
+{{- else if .Loaded}}
+<p class="mb-2 flex flex-wrap items-center gap-3 font-mono text-[11px] text-slate-500">
+  <span class="text-red-700 dark:text-red-400">− {{.A}}: {{.AChart}} (v{{.ARev}})</span>
+  <span class="text-emerald-700 dark:text-emerald-400">+ {{.B}}: {{.BChart}} (v{{.BRev}})</span>
+</p>
+{{- if .Diff}}
+{{- template "compare-difflines" .Diff}}
+{{- else}}
+<p class="text-slate-500">The values are identical in {{.A}} and {{.B}}.</p>
+{{- end}}
+{{- end}}
+{{- end}}
