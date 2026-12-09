@@ -164,7 +164,7 @@ func (s *Store) consumerStatus(ctx context.Context, oci *sourcev1.OCIRepository,
 				if r == nil || r.Kind != sourcev1.OCIRepositoryKind || r.Name != oci.Name || cmp.Or(r.Namespace, hr.Namespace) != oci.Namespace {
 					continue
 				}
-				ver, _ := SplitVersion(rev)
+				ver, _ := SplitVersion(flux.OCIRevision(oci))
 				applied := sameVersion(hr.Status.LastAttemptedRevision, ver)
 				check("HelmRelease", hr.Namespace, hr.Name, hr, hk, applied)
 			}

@@ -389,6 +389,9 @@ func simulateControllers(ctx context.Context, c client.Client, clusterName strin
 	}
 	now := metav1.Now()
 	oci.Status.Artifact.Revision = tag + "@" + digest
+	if oci.Spec.Reference.Digest != "" {
+		oci.Status.Artifact.Revision = digest // as source-controller reports a pinned digest
+	}
 	oci.Status.Artifact.Digest = digest
 	oci.Status.Artifact.LastUpdateTime = now
 	oci.Status.Conditions = readyCond("stored artifact for digest '"+tag+"@"+digest[:min(15, len(digest))]+"'", 0)

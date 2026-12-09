@@ -38,7 +38,7 @@ func describeOCIRepository(o *sourcev1.OCIRepository) Detail {
 	d := newDetail(o, o.Spec.Suspend, o.Status.ObservedGeneration, o.Status.Conditions, o.Status.LastHandledReconcileAt)
 	ref := ociRef(o.Spec.Reference)
 	d.Cells = []Cell{{Text: o.Spec.URL}, {Text: ref}}
-	d.Revision = artifactRevision(o.Status.Artifact)
+	d.Revision = OCIRevision(o)
 	d.HasArtifact = o.Status.Artifact != nil
 
 	var f fields
@@ -295,6 +295,17 @@ func LatestSnapshot(history helmv2.Snapshots) *helmv2.Snapshot {
 		}
 	}
 	return latest
+}
+
+// OCIRevision is an OCIRepository's artifact revision as "<tag>@<digest>".
+// source-controller reports only the digest when spec.ref pins one (as a
+// promotion does); the tag next to it in spec.ref then names the version.
+func OCIRevision(o *sourcev1.OCIRepository) string {
+	rev := artifactRevision(o.Status.Artifact)
+	if r := o.Spec.Reference; r != nil && r.Tag != "" && strings.HasPrefix(rev, "sha256:") && (r.Digest == "" || r.Digest == rev) {
+		return r.Tag + "@" + rev
+	}
+	return rev
 }
 
 func artifactRevision(a *meta.Artifact) string {

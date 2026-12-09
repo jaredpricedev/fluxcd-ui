@@ -316,7 +316,9 @@ func ociRef(t *testing.T, mgr *cluster.Manager, clusterName, name string) (tag, 
 		tag, pinned = o.Spec.Reference.Tag, o.Spec.Reference.Digest
 	}
 	if o.Status.Artifact != nil {
-		_, artifact, _ = strings.Cut(o.Status.Artifact.Revision, "@")
+		// "<tag>@<digest>", or the digest alone when spec.ref pins one
+		rev := o.Status.Artifact.Revision
+		artifact = rev[strings.Index(rev, "@")+1:]
 	}
 	return tag, pinned, artifact
 }
