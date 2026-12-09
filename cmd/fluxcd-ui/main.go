@@ -17,6 +17,8 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/rest"
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -29,6 +31,7 @@ import (
 	"github.com/jaredpricedev/fluxcd-ui/internal/demo"
 	"github.com/jaredpricedev/fluxcd-ui/internal/oidc"
 	"github.com/jaredpricedev/fluxcd-ui/internal/promote"
+	"github.com/jaredpricedev/fluxcd-ui/internal/state"
 	"github.com/jaredpricedev/fluxcd-ui/internal/store"
 	"github.com/jaredpricedev/fluxcd-ui/internal/web"
 )
@@ -51,6 +54,11 @@ type appConfig struct {
 	operatorGroups  string
 	viewerGroups    string
 	operatorCanProd bool
+	stateNamespace  string
+	auditMax        int
+	auditLogLines   bool
+	auditWebhook    string
+	auditToken      string
 	oidcCfg         oidc.Config
 	ociCfg          promote.OCIConfig
 	gitCfg          promote.GitConfig
@@ -113,6 +121,12 @@ func main() {
 	flag.BoolVar(&cfg.webOpts.YAMLView, "yaml-view", true, "offer each object as YAML in its drawer")
 	flag.BoolVar(&cfg.webOpts.ReleaseContent, "helm-release-content", false, "offer the values and manifest of a HelmRelease's current Helm release")
 	flag.BoolVar(&cfg.webOpts.ManagedStatus, "managed-objects-status", true, "show the health of the objects a Kustomization or HelmRelease manages")
+	// Durable state and audit trail.
+	flag.StringVar(&cfg.stateNamespace, "state-namespace", os.Getenv("POD_NAMESPACE"), "namespace whose ConfigMaps keep the audit trail, promotion requests and rollouts (default: the pod's namespace; empty out of cluster keeps them in memory)")
+	flag.IntVar(&cfg.auditMax, "audit-max-entries", 1000, "audit entries kept (and shown on /audit)")
+	flag.BoolVar(&cfg.auditLogLines, "audit-log", false, "also write every audit entry as a structured log line, for log shippers")
+	flag.StringVar(&cfg.auditWebhook, "audit-webhook-url", "", "POST every audit entry as JSON to this URL (e.g. a SIEM HTTP collector)")
+	flag.StringVar(&cfg.auditToken, "audit-webhook-token", os.Getenv("AUDIT_WEBHOOK_TOKEN"), "bearer token for --audit-webhook-url (or AUDIT_WEBHOOK_TOKEN env)")
 	showVersion := flag.Bool("version", false, "print the version and exit")
 	flag.Parse() // also parses --kubeconfig, registered by controller-runtime
 
@@ -167,8 +181,14 @@ func run(cfg appConfig, log *slog.Logger) error {
 	defer stop()
 
 	broker := store.NewBroker(300 * time.Millisecond)
-	auditLog := audit.New(500, func() { broker.Notify("audit") })
+	auditLog := audit.New(cfg.auditMax, func() { broker.Notify("audit") })
 	cfg.webOpts.Audit = auditLog
+	if cfg.auditLogLines {
+		auditLog.AddSink(audit.LogSink(log.With("component", "audit")))
+	}
+	if cfg.auditWebhook != "" {
+		auditLog.AddSink(audit.WebhookSink(cfg.auditWebhook, cfg.auditToken, log))
+	}
 
 	if cfg.ociCfg.Username != "" || cfg.ociCfg.Password != "" {
 		cfg.webOpts.OCIPromoter = promote.NewOCIPromoter(cfg.ociCfg)
@@ -265,6 +285,13 @@ func run(cfg appConfig, log *slog.Logger) error {
 		}
 	}
 
+	st, err := openState(cfg, log)
+	if err != nil {
+		return err
+	}
+	auditLog.Attach(st)
+	go auditLog.Run(ctx, 3*time.Second, log)
+
 	switch cfg.authorization {
 	case "groups":
 		gr := authz.NewGroupRoles(authz.GroupRoleConfig{
@@ -345,6 +372,38 @@ func run(cfg appConfig, log *slog.Logger) error {
 	err = httpSrv.Shutdown(shutdownCtx)
 	mgr.Close()
 	return err
+}
+
+// openState returns where durable records are kept: ConfigMaps in
+// --state-namespace of the cluster fluxcd-ui runs in, or memory in demo mode
+// and when no namespace is known.
+func openState(cfg appConfig, log *slog.Logger) (state.Store, error) {
+	ns := cfg.stateNamespace
+	if ns == "" && !cfg.demoMode {
+		if raw, err := os.ReadFile("/var/run/secrets/kubernetes.io/serviceaccount/namespace"); err == nil {
+			ns = strings.TrimSpace(string(raw))
+		}
+	}
+	if cfg.demoMode || ns == "" {
+		if !cfg.demoMode {
+			log.Warn("no --state-namespace: the audit trail, promotion requests and rollouts are kept in memory only")
+		}
+		return state.NewMemory(), nil
+	}
+	restCfg, err := config.GetConfig()
+	if err != nil {
+		return nil, fmt.Errorf("loading kubeconfig for state: %w", err)
+	}
+	scheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		return nil, err
+	}
+	c, err := client.New(restCfg, client.Options{Scheme: scheme})
+	if err != nil {
+		return nil, fmt.Errorf("creating state client: %w", err)
+	}
+	log.Info("keeping durable state in ConfigMaps", "namespace", ns)
+	return state.NewConfigMaps(c, ns), nil
 }
 
 func splitCSV(s string) []string {

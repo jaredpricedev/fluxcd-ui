@@ -477,6 +477,7 @@ type auditPage struct {
 	navPage
 	Entries []audit.Entry
 	All     bool
+	Durable bool
 }
 
 func (s *Server) handleAudit(w http.ResponseWriter, r *http.Request) {
@@ -494,6 +495,7 @@ func (s *Server) handleAudit(w http.ResponseWriter, r *http.Request) {
 		navPage: nav,
 		Entries: entries,
 		All:     all,
+		Durable: s.opts.Audit.Durable(),
 	})
 }
 

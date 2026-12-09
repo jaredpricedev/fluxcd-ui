@@ -133,6 +133,20 @@ promotion:
     # Existing Secret with key "token" for opening promotion Pull Requests.
     existingSecret: ""
 
+# Audit trail of every action taken through the UI. It is kept in a
+# ConfigMap of the release namespace, so it survives restarts and is shared
+# by all replicas.
+audit:
+  maxEntries: 1000
+  # Also write each entry as a structured log line (for Loki, Elasticsearch,
+  # Splunk forwarders, ...).
+  logEntries: false
+  webhook:
+    # POST each entry as JSON to this URL, e.g. a SIEM HTTP event collector.
+    url: ""
+    # Existing Secret with key "token", sent as a bearer token.
+    existingSecret: ""
+
 logLevel: info
 logFormat: json
 extraArgs: []

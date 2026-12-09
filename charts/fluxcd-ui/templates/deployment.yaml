@@ -115,11 +115,34 @@ spec:
             {{- with .Values.promotion.git.baseURL }}
             - {{ printf "--git-base-url=%s" . | quote }}
             {{- end }}
+            - {{ printf "--audit-max-entries=%d" (int .Values.audit.maxEntries) | quote }}
+            {{- if .Values.audit.logEntries }}
+            - --audit-log
+            {{- end }}
+            {{- with .Values.audit.webhook.url }}
+            - {{ printf "--audit-webhook-url=%s" . | quote }}
+            {{- end }}
             {{- with .Values.extraArgs }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
-          {{- if or .Values.oidc.existingSecret .Values.promotion.oci.existingSecret .Values.promotion.git.existingSecret }}
           env:
+            # Durable state (audit trail, promotion requests, rollouts) is
+            # kept in ConfigMaps of the release namespace.
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            {{- with .Values.audit.webhook.existingSecret }}
+            - name: AUDIT_WEBHOOK_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ . }}
+                  key: token
+            {{- end }}
             {{- with .Values.oidc.existingSecret }}
             - name: OIDC_CLIENT_SECRET
               valueFrom:
@@ -153,7 +176,6 @@ spec:
                   name: {{ . }}
                   key: token
             {{- end }}
-          {{- end }}
           ports:
             - name: http
               containerPort: 8080
