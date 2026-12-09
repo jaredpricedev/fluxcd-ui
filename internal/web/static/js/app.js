@@ -68,7 +68,17 @@
   const closeAllSSE = () => managedSources.forEach((c) => c.detach());
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) closeAllSSE();
-    else managedSources.forEach((c) => c.attach());
+    else {
+      managedSources.forEach((c) => c.attach());
+      // Polled panels skipped their ticks while hidden: catch up now.
+      if (window.htmx) document.querySelectorAll('[data-poll-visible]').forEach((el) => window.htmx.trigger(el, 'visible:refresh'));
+    }
+  });
+  // Polled panels ([data-poll-visible]) pause while the tab is hidden. This
+  // can't be an hx-trigger filter ("every 30s [!document.hidden]"): filters
+  // are evaluated as JavaScript, which the CSP and allowEval:false forbid.
+  document.addEventListener('htmx:beforeRequest', (e) => {
+    if (document.hidden && e.detail.elt.hasAttribute('data-poll-visible')) e.preventDefault();
   });
   window.addEventListener('pagehide', closeAllSSE);
   window.addEventListener('beforeunload', closeAllSSE);

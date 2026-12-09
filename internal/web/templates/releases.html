@@ -179,7 +179,7 @@
     </section>
     {{- end}}
 
-    <div id="promotions-live" class="space-y-6" hx-get="/fragments/promotions" hx-trigger="sse:changed throttle:2s, every 15s [!document.hidden]" hx-swap="innerHTML" hx-disinherit="*">
+    <div id="promotions-live" class="space-y-6" hx-get="/fragments/promotions" hx-trigger="sse:changed throttle:2s, every 15s, visible:refresh" data-poll-visible hx-swap="innerHTML" hx-disinherit="*">
       {{- template "promotions-live" .}}
     </div>
 

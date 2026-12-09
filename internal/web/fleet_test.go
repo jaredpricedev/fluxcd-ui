@@ -5,6 +5,9 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -438,6 +441,26 @@ func TestSourceVersion(t *testing.T) {
 	} {
 		if got := sourceVersion(in); got != want {
 			t.Errorf("sourceVersion(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// htmx evaluates trigger filters ("every 30s [!document.hidden]") as
+// JavaScript, which allowEval:false and the CSP forbid: the trigger then
+// throws on every tick instead of firing. No template may use one.
+func TestNoEvalTriggerFilters(t *testing.T) {
+	files, err := filepath.Glob("templates/*.html")
+	if err != nil || len(files) == 0 {
+		t.Fatalf("templates: %v %v", files, err)
+	}
+	attr := regexp.MustCompile(`hx-trigger="[^"]*\[[^"]*"`)
+	for _, f := range files {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range attr.FindAllString(string(b), -1) {
+			t.Errorf("%s: %s needs eval", f, m)
 		}
 	}
 }
