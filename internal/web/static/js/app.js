@@ -190,15 +190,34 @@
       .catch(() => {});
   };
 
-  // --- SVG Topology Pan & Zoom (GPU-composited 1:1 coordinates + rAF) ---
+  // --- SVG Topology Pan, Zoom, Minimap & 0ms Hover Lineage ---
   let zoom = 1, panX = 0, panY = 0, dragging = false, moved = false;
   let dragStartX = 0, dragStartY = 0, downX = 0, downY = 0, rafId = 0;
+  let minimapScale = 1, minimapOffX = 0, minimapOffY = 0, minimapVpRect = null;
+
+  const updateMinimapViewport = () => {
+    if (!minimapVpRect) return;
+    const vp = document.getElementById('topology-viewport');
+    if (!vp) return;
+    const vw = vp.clientWidth || 800;
+    const vh = vp.clientHeight || 500;
+    const x = minimapOffX + (-panX / zoom) * minimapScale;
+    const y = minimapOffY + (-panY / zoom) * minimapScale;
+    const w = Math.max(8, (vw / zoom) * minimapScale);
+    const h = Math.max(6, (vh / zoom) * minimapScale);
+    minimapVpRect.setAttribute('x', x.toFixed(1));
+    minimapVpRect.setAttribute('y', y.toFixed(1));
+    minimapVpRect.setAttribute('width', w.toFixed(1));
+    minimapVpRect.setAttribute('height', h.toFixed(1));
+  };
+
   const flushTransform = () => {
     rafId = 0;
     const canvas = document.getElementById('topology-canvas');
     if (canvas) canvas.style.transform = `translate3d(${panX.toFixed(1)}px,${panY.toFixed(1)}px,0) scale(${zoom.toFixed(3)})`;
     const lbl = document.getElementById('topology-zoom-label');
     if (lbl) lbl.textContent = `${Math.round(zoom * 100)}%`;
+    updateMinimapViewport();
   };
   const applyTransform = () => {
     if (!rafId) rafId = requestAnimationFrame(flushTransform);
@@ -217,20 +236,247 @@
     panY = gh * zoom < vh ? (vh - gh * zoom) / 2 : pad;
     flushTransform();
   };
+
   const initTopology = () => {
-    const vp = document.getElementById('topology-viewport');
+    // 1. Live stack text filter + status tabs (used in both DAG sidebar & Stacks Health Map).
     const stackFilter = document.querySelector('[data-topology-stack-filter]');
-    if (stackFilter) {
-      stackFilter.addEventListener('input', () => {
-        const q = stackFilter.value.trim().toLowerCase();
-        document.querySelectorAll('[data-stack-item]').forEach((li) => {
-          const hay = (li.dataset.stackItem || '').toLowerCase();
-          li.classList.toggle('hidden', q !== '' && !hay.includes(q));
-        });
+    const stackTabs = Array.from(document.querySelectorAll('[data-stack-tab]'));
+    let activeStackTab = 'all';
+    const applyStackFilters = () => {
+      const q = (stackFilter?.value || '').trim().toLowerCase();
+      document.querySelectorAll('[data-stack-item]').forEach((el) => {
+        const hay = (el.dataset.stackItem || '').toLowerCase();
+        const hasErr = el.dataset.stackErrors === '1';
+        const hasHeld = el.dataset.stackHeld === '1';
+        let tabOk = true;
+        if (activeStackTab === 'errors') tabOk = hasErr;
+        else if (activeStackTab === 'held') tabOk = hasHeld;
+        else if (activeStackTab === 'healthy') tabOk = !hasErr;
+        el.classList.toggle('hidden', !tabOk || (q !== '' && !hay.includes(q)));
       });
-    }
+    };
+    stackFilter?.addEventListener('input', applyStackFilters);
+    stackTabs.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        activeStackTab = btn.dataset.stackTab || 'all';
+        stackTabs.forEach((b) => {
+          const on = b === btn;
+          b.classList.toggle('bg-indigo-600', on);
+          b.classList.toggle('text-white', on);
+          b.classList.toggle('bg-white', !on && b.classList.contains('border'));
+          b.classList.toggle('bg-slate-100', !on && !b.classList.contains('border'));
+          b.classList.toggle('text-slate-600', !on);
+          b.classList.toggle('dark:bg-slate-900', !on && b.classList.contains('border'));
+          b.classList.toggle('dark:bg-slate-800', !on && !b.classList.contains('border'));
+          b.classList.toggle('dark:text-slate-300', !on);
+        });
+        applyStackFilters();
+      });
+    });
+
+    const vp = document.getElementById('topology-viewport');
     if (!vp) return;
+
+    // 2. Build interactive SVG minimap.
+    const mmSvg = document.getElementById('topology-minimap-svg');
+    const gw = Number(vp.dataset.graphW) || 600;
+    const gh = Number(vp.dataset.graphH) || 400;
+    const nodeEls = Array.from(vp.querySelectorAll('[data-node-id]'));
+    const edgeEls = Array.from(vp.querySelectorAll('[data-edge-from]'));
+    if (mmSvg && nodeEls.length > 0) {
+      const svgNS = 'http://www.w3.org/2000/svg';
+      const mw = Number(mmSvg.getAttribute('width')) || 168;
+      const mh = Number(mmSvg.getAttribute('height')) || 104;
+      const pad = 4;
+      minimapScale = Math.min((mw - pad * 2) / gw, (mh - pad * 2) / gh);
+      minimapOffX = (mw - gw * minimapScale) / 2;
+      minimapOffY = (mh - gh * minimapScale) / 2;
+      const frag = document.createDocumentFragment();
+      nodeEls.forEach((g) => {
+        const r = document.createElementNS(svgNS, 'rect');
+        r.setAttribute('x', (minimapOffX + Number(g.dataset.nodeX) * minimapScale).toFixed(1));
+        r.setAttribute('y', (minimapOffY + Number(g.dataset.nodeY) * minimapScale).toFixed(1));
+        r.setAttribute('width', Math.max(2.5, Number(g.dataset.nodeW) * minimapScale).toFixed(1));
+        r.setAttribute('height', Math.max(2, Number(g.dataset.nodeH) * minimapScale).toFixed(1));
+        r.setAttribute('rx', '1');
+        r.setAttribute('fill', g.dataset.nodeColor || '#64748b');
+        r.setAttribute('fill-opacity', '0.8');
+        frag.appendChild(r);
+      });
+      minimapVpRect = document.createElementNS(svgNS, 'rect');
+      minimapVpRect.setAttribute('rx', '2');
+      minimapVpRect.setAttribute('fill', '#6366f1');
+      minimapVpRect.setAttribute('fill-opacity', '0.14');
+      minimapVpRect.setAttribute('stroke', '#6366f1');
+      minimapVpRect.setAttribute('stroke-width', '1.25');
+      frag.appendChild(minimapVpRect);
+      mmSvg.appendChild(frag);
+
+      let mmDragging = false;
+      const panFromMinimap = (e) => {
+        const rect = mmSvg.getBoundingClientRect();
+        const gx = (e.clientX - rect.left - minimapOffX) / minimapScale;
+        const gy = (e.clientY - rect.top - minimapOffY) / minimapScale;
+        const vw = vp.clientWidth || 800;
+        const vh = vp.clientHeight || 500;
+        panX = vw / 2 - gx * zoom;
+        panY = vh / 2 - gy * zoom;
+        applyTransform();
+      };
+      mmSvg.addEventListener('mousedown', (e) => {
+        e.stopPropagation();
+        mmDragging = true;
+        panFromMinimap(e);
+      });
+      window.addEventListener('mousemove', (e) => {
+        if (mmDragging) panFromMinimap(e);
+      });
+      window.addEventListener('mouseup', () => { mmDragging = false; });
+    }
+
     fitTopology(true);
+
+    // 3. 0ms Hover Lineage Tracer & What-If Blast-Radius Simulator.
+    let lineage = {};
+    try { lineage = JSON.parse(vp.dataset.lineage || '{}'); } catch { lineage = {}; }
+    const inspector = document.getElementById('topology-inspector');
+    const defaultInspectorNodes = inspector ? Array.from(inspector.childNodes).map((n) => n.cloneNode(true)) : [];
+    const nodeById = new Map();
+    const origNodeStroke = new Map();
+    const origNodeWidth = new Map();
+    nodeEls.forEach((g) => {
+      const id = g.dataset.nodeId;
+      nodeById.set(id, g);
+      const rect = g.querySelector('[data-node-rect]');
+      if (rect) {
+        origNodeStroke.set(id, rect.getAttribute('stroke') || '');
+        origNodeWidth.set(id, rect.getAttribute('stroke-width') || '1.25');
+      }
+    });
+    const origEdge = edgeEls.map((p) => ({
+      el: p,
+      from: p.dataset.edgeFrom,
+      to: p.dataset.edgeTo,
+      stroke: p.getAttribute('stroke') || '#64748b',
+      width: p.getAttribute('stroke-width') || '1.5',
+      opacity: p.getAttribute('stroke-opacity') || '0.55',
+    }));
+
+    let activeHoverId = '';
+    const bfs = (start, field) => {
+      const visited = new Set();
+      const q = [start];
+      while (q.length > 0) {
+        const cur = q.shift();
+        const meta = lineage[cur];
+        if (!meta || !meta[field]) continue;
+        for (const nxt of meta[field]) {
+          if (!visited.has(nxt)) {
+            visited.add(nxt);
+            q.push(nxt);
+          }
+        }
+      }
+      return visited;
+    };
+
+    const clearLineageHighlight = () => {
+      if (!activeHoverId) return;
+      activeHoverId = '';
+      nodeEls.forEach((g) => {
+        g.style.opacity = '';
+        const id = g.dataset.nodeId;
+        const rect = g.querySelector('[data-node-rect]');
+        if (rect) {
+          rect.setAttribute('stroke', origNodeStroke.get(id) || '');
+          rect.setAttribute('stroke-width', origNodeWidth.get(id) || '1.25');
+        }
+      });
+      origEdge.forEach((e) => {
+        e.el.setAttribute('stroke', e.stroke);
+        e.el.setAttribute('stroke-width', e.width);
+        e.el.setAttribute('stroke-opacity', e.opacity);
+      });
+      if (inspector) {
+        inspector.replaceChildren(...defaultInspectorNodes.map((n) => n.cloneNode(true)));
+      }
+    };
+
+    const highlightLineage = (id) => {
+      if (activeHoverId === id) return;
+      activeHoverId = id;
+      const meta = lineage[id];
+      if (!meta) return;
+      const ups = bfs(id, 'u');
+      const downs = bfs(id, 'd');
+      const downColor = meta.s === 'Failed' ? '#ef4444' : '#f59e0b';
+
+      nodeEls.forEach((g) => {
+        const nid = g.dataset.nodeId;
+        const rect = g.querySelector('[data-node-rect]');
+        if (nid === id) {
+          g.style.opacity = '1';
+          if (rect) { rect.setAttribute('stroke', '#6366f1'); rect.setAttribute('stroke-width', '2.75'); }
+        } else if (ups.has(nid)) {
+          g.style.opacity = '1';
+          if (rect) { rect.setAttribute('stroke', '#6366f1'); rect.setAttribute('stroke-width', '2.25'); }
+        } else if (downs.has(nid)) {
+          g.style.opacity = '1';
+          if (rect) { rect.setAttribute('stroke', downColor); rect.setAttribute('stroke-width', '2.25'); }
+        } else {
+          g.style.opacity = '0.16';
+          if (rect) {
+            rect.setAttribute('stroke', origNodeStroke.get(nid) || '');
+            rect.setAttribute('stroke-width', origNodeWidth.get(nid) || '1.25');
+          }
+        }
+      });
+
+      origEdge.forEach((e) => {
+        const isUpEdge = (ups.has(e.from) || e.from === id) && (ups.has(e.to) || e.to === id) && (e.to === id || ups.has(e.to));
+        const isDownEdge = (downs.has(e.from) || e.from === id) && downs.has(e.to);
+        if (isDownEdge) {
+          e.el.setAttribute('stroke', downColor);
+          e.el.setAttribute('stroke-width', '2.5');
+          e.el.setAttribute('stroke-opacity', '0.95');
+        } else if (isUpEdge) {
+          e.el.setAttribute('stroke', '#6366f1');
+          e.el.setAttribute('stroke-width', '2.5');
+          e.el.setAttribute('stroke-opacity', '0.95');
+        } else {
+          e.el.setAttribute('stroke', e.stroke);
+          e.el.setAttribute('stroke-width', e.width);
+          e.el.setAttribute('stroke-opacity', '0.1');
+        }
+      });
+
+      if (inspector) {
+        const title = document.createElement('span');
+        title.className = 'font-semibold text-slate-900 dark:text-slate-100';
+        title.textContent = `${meta.k} ${meta.l}`;
+        const upSpan = document.createElement('span');
+        upSpan.className = 'ml-2 text-indigo-600 dark:text-indigo-400';
+        upSpan.textContent = `← ${meta.un} upstream`;
+        const impactSpan = document.createElement('span');
+        impactSpan.className = meta.dn > 0
+          ? 'ml-2 font-semibold text-amber-700 dark:text-amber-400'
+          : 'ml-2 text-slate-400';
+        impactSpan.textContent = meta.dn > 0
+          ? `· Impact if broken: ${meta.dn} downstream`
+          : '· Leaf (0 downstream)';
+        inspector.replaceChildren(title, upSpan, impactSpan);
+      }
+    };
+
+    vp.addEventListener('mouseover', (e) => {
+      if (dragging) return;
+      const node = e.target.closest('[data-node-id]');
+      if (node) highlightLineage(node.dataset.nodeId);
+      else clearLineageHighlight();
+    });
+    vp.addEventListener('mouseleave', clearLineageHighlight);
+
+    // 4. Smooth GPU pan/zoom + click delegation.
     vp.addEventListener('wheel', (e) => {
       e.preventDefault();
       const rect = vp.getBoundingClientRect();
@@ -243,6 +489,7 @@
       applyTransform();
     }, { passive: false });
     vp.addEventListener('mousedown', (e) => {
+      if (e.target.closest('#topology-minimap')) return;
       dragging = true;
       moved = false;
       downX = e.clientX;
@@ -260,6 +507,12 @@
     window.addEventListener('mouseup', () => { dragging = false; });
     vp.addEventListener('click', (e) => {
       if (moved) return;
+      const focusEl = e.target.closest('[data-focus-url]');
+      if (focusEl) {
+        e.stopPropagation();
+        window.location.href = focusEl.dataset.focusUrl;
+        return;
+      }
       const node = e.target.closest('[data-node-url]');
       if (node && window.htmx) {
         window.htmx.ajax('GET', node.dataset.nodeUrl, { target: '#drawer', swap: 'innerHTML' });
@@ -369,11 +622,32 @@
       if (cmdk() && !cmdk().classList.contains('hidden')) closeCmdk();
       else if (document.getElementById('modal')?.childElementCount) closeModal();
       else closeDrawer();
-    } else if (e.key === '/' && !e.target.closest('input, select, textarea')) {
-      const q = document.getElementById('q');
-      if (q) {
-        e.preventDefault();
-        q.focus();
+    } else if (!e.target.closest('input, select, textarea') && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      if (e.key === '/') {
+        const q = document.querySelector('[data-topology-stack-filter]') || document.getElementById('q');
+        if (q) {
+          e.preventDefault();
+          q.focus();
+        }
+      } else if (document.getElementById('topology-viewport')) {
+        if (e.key === '+' || e.key === '=') {
+          e.preventDefault();
+          zoom = Math.min(2.5, zoom * 1.25);
+          applyTransform();
+        } else if (e.key === '-') {
+          e.preventDefault();
+          zoom = Math.max(0.1, zoom / 1.25);
+          applyTransform();
+        } else if (e.key === '0') {
+          e.preventDefault();
+          fitTopology(false);
+        } else if (e.key === '1') {
+          e.preventDefault();
+          zoom = 1; panX = 20; panY = 20;
+          applyTransform();
+        }
+      } else if (e.key === 'Enter' && e.target.matches('tr[hx-get]')) {
+        e.target.click();
       }
     } else if (e.key === 'Enter' && e.target.matches('tr[hx-get]')) {
       e.target.click();

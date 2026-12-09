@@ -162,3 +162,82 @@ func TestTopologySharedHubDoesNotMergeUnrelatedApps(t *testing.T) {
 		t.Fatalf("focus svc-25 = nodes:%d edges:%d, want 2, 1", len(gf.Nodes), len(gf.Edges))
 	}
 }
+
+func TestTopologyEnrichmentAndOwnership(t *testing.T) {
+	scheme, err := flux.NewScheme()
+	if err != nil {
+		t.Fatal(err)
+	}
+	objs := []client.Object{
+		&sourcev1.OCIRepository{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace:   "flux-system",
+				Name:        "root-oci",
+				Annotations: map[string]string{GateHoldAnnotation: `{"state":"held"}`},
+			},
+			Spec: sourcev1.OCIRepositorySpec{Suspend: true},
+		},
+		&kustomizev1.Kustomization{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "flux-system", Name: "root-ks"},
+			Spec: kustomizev1.KustomizationSpec{
+				SourceRef: kustomizev1.CrossNamespaceSourceReference{Kind: "OCIRepository", Name: "root-oci"},
+			},
+		},
+		&sourcev1.OCIRepository{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "flux-system",
+				Name:      "child-oci",
+				Labels: map[string]string{
+					"kustomize.toolkit.fluxcd.io/name":      "root-ks",
+					"kustomize.toolkit.fluxcd.io/namespace": "flux-system",
+				},
+			},
+		},
+		&kustomizev1.Kustomization{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "flux-system", Name: "child-ks"},
+			Spec: kustomizev1.KustomizationSpec{
+				SourceRef: kustomizev1.CrossNamespaceSourceReference{Kind: "OCIRepository", Name: "child-oci"},
+			},
+		},
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).Build()
+	st := New(c, NewBroker(time.Millisecond), "ocirepositories", "kustomizations")
+
+	// Without IncludeOwnership: 2 separate stacks, no "applies" edge.
+	gNoOwn := st.TopologyFiltered(context.Background(), TopologyFilter{ShowAll: true})
+	if len(gNoOwn.Groups) != 2 {
+		t.Fatalf("without owners: groups = %d, want 2", len(gNoOwn.Groups))
+	}
+	if gNoOwn.HeldCount != 1 {
+		t.Fatalf("HeldCount = %d, want 1", gNoOwn.HeldCount)
+	}
+
+	// With IncludeOwnership: root-ks applies child-oci, uniting the chain (4 nodes, 3 edges).
+	gOwn := st.TopologyFiltered(context.Background(), TopologyFilter{ShowAll: true, IncludeOwnership: true})
+	if len(gOwn.Groups) != 1 || len(gOwn.Edges) != 3 {
+		t.Fatalf("with owners: groups=%d edges=%d, want 1, 3", len(gOwn.Groups), len(gOwn.Edges))
+	}
+	var hasApplies bool
+	for _, e := range gOwn.Edges {
+		if e.Kind == "applies" && e.FromID == "kustomizations/flux-system/root-ks" && e.ToID == "ocirepositories/flux-system/child-oci" {
+			hasApplies = true
+		}
+	}
+	if !hasApplies {
+		t.Fatalf("expected applies edge root-ks -> child-oci, got %+v", gOwn.Edges)
+	}
+	for _, n := range gOwn.Nodes {
+		if n.Name == "root-oci" && n.DownstreamCount != 3 {
+			t.Fatalf("root-oci DownstreamCount = %d, want 3", n.DownstreamCount)
+		}
+		if n.Name == "child-ks" && n.UpstreamCount != 3 {
+			t.Fatalf("child-ks UpstreamCount = %d, want 3", n.UpstreamCount)
+		}
+	}
+	if gOwn.Groups[0].KindSummary != "2 OCI · 2 KS" {
+		t.Fatalf("KindSummary = %q, want %q", gOwn.Groups[0].KindSummary, "2 OCI · 2 KS")
+	}
+	if !strings.Contains(gOwn.LineageJSON, `"ocirepositories/flux-system/root-oci"`) {
+		t.Fatalf("LineageJSON missing root-oci: %s", gOwn.LineageJSON)
+	}
+}

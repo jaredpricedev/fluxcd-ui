@@ -76,12 +76,18 @@ func TestMultiClusterViewsAndPromotions(t *testing.T) {
 	}
 	assertContains(t, body, "staging", "prod", "admin", "/auth/logout", "Needs Attention", "billing-oci", "Diagnose")
 
-	// 2. Topology renders SVG DAG with blast radius.
-	res, body = doAsOIDC(srv, http.MethodGet, "/topology?cluster=staging", "", admin)
+	// 2. Topology renders SVG DAG with blast radius, minimap, lineage data, and Stacks Map.
+	res, body = doAsOIDC(srv, http.MethodGet, "/topology?cluster=staging&owners=1", "", admin)
 	if res.StatusCode != http.StatusOK {
 		t.Fatalf("topology status = %d", res.StatusCode)
 	}
-	assertContains(t, body, `id="topology-svg"`, "billing-app", "billing-oci", "Blast radius only")
+	assertContains(t, body, `id="topology-svg"`, `id="topology-minimap-svg"`, `id="topology-inspector"`, "data-lineage=", "billing-app", "billing-oci", "Blast radius only", "Applies edges")
+
+	res, body = doAsOIDC(srv, http.MethodGet, "/topology?cluster=staging&view=map", "", admin)
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("topology map status = %d", res.StatusCode)
+	}
+	assertContains(t, body, "Stacks Map", "data-stack-tab", "billing-app")
 
 	// 3. Promotions matrix compares dev -> staging -> prod SemVer.
 	res, body = doAsOIDC(srv, http.MethodGet, "/promotions", "", admin)

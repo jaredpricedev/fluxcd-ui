@@ -170,6 +170,8 @@ type topologyPage struct {
 	Focus       string
 	OnlyFailing bool
 	ShowAll     bool
+	Owners      bool
+	ViewMode    string // "dag" (default) or "map" (Stacks Health Map)
 }
 
 func (s *Server) handleTopology(w http.ResponseWriter, r *http.Request) {
@@ -180,6 +182,11 @@ func (s *Server) handleTopology(w http.ResponseWriter, r *http.Request) {
 	focus := strings.TrimSpace(q.Get("focus"))
 	onlyFailing := q.Get("failing") == "1"
 	showAll := q.Get("all") == "1"
+	owners := q.Get("owners") == "1"
+	viewMode := strings.TrimSpace(q.Get("view"))
+	if viewMode != "map" {
+		viewMode = "dag"
+	}
 
 	tp := topologyPage{
 		navPage:     s.buildNav(r, "topology"),
@@ -188,14 +195,17 @@ func (s *Server) handleTopology(w http.ResponseWriter, r *http.Request) {
 		Focus:       focus,
 		OnlyFailing: onlyFailing,
 		ShowAll:     showAll,
+		Owners:      owners,
+		ViewMode:    viewMode,
 	}
 	if tb, ok := be.(topologyFilteredBackend); ok {
 		tp.Graph = tb.TopologyFiltered(r.Context(), store.TopologyFilter{
-			Namespace:   ns,
-			Query:       query,
-			Focus:       focus,
-			OnlyFailing: onlyFailing,
-			ShowAll:     showAll,
+			Namespace:        ns,
+			Query:            query,
+			Focus:            focus,
+			OnlyFailing:      onlyFailing,
+			ShowAll:          showAll,
+			IncludeOwnership: owners,
 		})
 	} else if tb, ok := be.(topologyBackend); ok {
 		tp.Graph = tb.Topology(r.Context(), ns, onlyFailing)

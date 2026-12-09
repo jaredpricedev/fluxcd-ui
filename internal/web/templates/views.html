@@ -3,15 +3,24 @@
 {{- $cqs := ""}}{{if .MultiCluster}}{{$cqs = printf "?cluster=%s" .Cluster}}{{end}}
 {{- $camp := ""}}{{if .MultiCluster}}{{$camp = printf "&cluster=%s" .Cluster}}{{end}}
 {{- $nsamp := ""}}{{if .Namespace}}{{$nsamp = printf "&ns=%s" .Namespace}}{{end}}
+{{- $ownamp := ""}}{{if .Owners}}{{$ownamp = "&owners=1"}}{{end}}
 <body class="min-h-full bg-slate-50 text-slate-900 antialiased dark:bg-slate-950 dark:text-slate-100" hx-ext="sse" sse-connect="/events" data-cluster="{{.Cluster}}">
   <header class="sticky top-0 z-20 border-b border-slate-200 bg-white/90 backdrop-blur dark:border-slate-800 dark:bg-slate-950/90">
     {{- template "topbar" .}}
   </header>
-  <main class="mx-auto max-w-screen-2xl space-y-4 px-4 py-5 sm:px-6">
+  <main class="mx-auto max-w-screen-2xl space-y-3 px-4 py-4 sm:px-6">
     <div class="flex flex-wrap items-center justify-between gap-3">
       <div>
-        <h1 class="text-lg font-semibold">GitOps Lineage &amp; Blast-Radius Topology</h1>
-        <p class="text-xs text-slate-500">
+        <div class="flex flex-wrap items-center gap-2.5">
+          <h1 class="text-lg font-semibold">GitOps Lineage &amp; Blast-Radius Topology</h1>
+          <div class="inline-flex rounded-lg border border-slate-200 bg-slate-100/80 p-0.5 text-xs dark:border-slate-700 dark:bg-slate-900">
+            <a href="/topology?view=dag{{$camp}}{{$nsamp}}{{$ownamp}}{{if .Focus}}&focus={{.Focus}}{{end}}{{if .Query}}&q={{.Query}}{{end}}{{if .OnlyFailing}}&failing=1{{end}}{{if .ShowAll}}&all=1{{end}}"
+               class="rounded-md px-2.5 py-1 font-medium transition-colors {{if ne .ViewMode "map"}}bg-white text-indigo-700 shadow-xs dark:bg-slate-800 dark:text-indigo-300{{else}}text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200{{end}}">DAG View</a>
+            <a href="/topology?view=map{{$camp}}{{$nsamp}}{{$ownamp}}"
+               class="rounded-md px-2.5 py-1 font-medium transition-colors {{if eq .ViewMode "map"}}bg-white text-indigo-700 shadow-xs dark:bg-slate-800 dark:text-indigo-300{{else}}text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200{{end}}">Stacks Map{{with .Graph}} ({{len .Groups}}){{end}}</a>
+          </div>
+        </div>
+        <p class="mt-0.5 text-xs text-slate-500">
           {{- with .Graph}}
           Showing <span class="font-medium text-slate-700 dark:text-slate-300">{{len .Nodes}}</span> of {{.TotalNodes}} objects across {{len .Groups}} stacks{{with .FocusedLabel}} · <span class="font-mono text-indigo-600 dark:text-indigo-400">{{.}}</span>{{end}}.
           {{- else}}
@@ -21,7 +30,10 @@
       </div>
       <form method="get" action="/topology" class="flex flex-wrap items-center gap-2 text-xs">
         {{- if .MultiCluster}}<input type="hidden" name="cluster" value="{{.Cluster}}">{{end}}
-        <input type="search" name="q" value="{{.Query}}" placeholder="Search lineage…" class="w-44 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs placeholder:text-slate-400 focus:border-indigo-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900">
+        {{- if eq .ViewMode "map"}}<input type="hidden" name="view" value="map">{{end}}
+        {{- if .Focus}}<input type="hidden" name="focus" value="{{.Focus}}">{{end}}
+        {{- if .ShowAll}}<input type="hidden" name="all" value="1">{{end}}
+        <input type="search" name="q" value="{{.Query}}" placeholder="Search lineage…" class="w-40 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs placeholder:text-slate-400 focus:border-indigo-500 focus:outline-none dark:border-slate-700 dark:bg-slate-900">
         <select name="ns" data-autosubmit class="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-900">
           <option value="">All namespaces</option>
           {{- range .Namespaces}}
@@ -32,51 +44,153 @@
           <input type="checkbox" name="failing" value="1" data-autosubmit{{if .OnlyFailing}} checked{{end}}>
           <span>Blast radius only{{with .Graph}}{{if gt .Blasted 0}} ({{.Blasted}}){{end}}{{end}}</span>
         </label>
+        <label class="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 dark:border-slate-700 dark:bg-slate-900" title="Show parent Kustomization and Flux Operator applies edges">
+          <input type="checkbox" name="owners" value="1" data-autosubmit{{if .Owners}} checked{{end}}>
+          <span>Applies edges</span>
+        </label>
+        {{- if ne .ViewMode "map"}}
         <div class="flex items-center rounded-lg border border-slate-300 bg-white dark:border-slate-700 dark:bg-slate-900">
-          <button type="button" data-zoom="out" class="px-2 py-1.5 hover:bg-slate-100 dark:hover:bg-slate-800" title="Zoom out">−</button>
-          <button type="button" data-zoom="actual" class="border-l border-slate-200 px-2 py-1.5 hover:bg-slate-100 dark:border-slate-700 dark:hover:bg-slate-800" title="100% readable scale">100%</button>
-          <button type="button" data-zoom="reset" class="border-x border-slate-200 px-2 py-1.5 hover:bg-slate-100 dark:border-slate-700 dark:hover:bg-slate-800" title="Fit graph to screen">Fit</button>
-          <button type="button" data-zoom="in" class="px-2 py-1.5 hover:bg-slate-100 dark:hover:bg-slate-800" title="Zoom in">+</button>
+          <button type="button" data-zoom="out" class="px-2 py-1.5 hover:bg-slate-100 dark:hover:bg-slate-800" title="Zoom out (-)">−</button>
+          <button type="button" data-zoom="actual" class="border-l border-slate-200 px-2 py-1.5 hover:bg-slate-100 dark:border-slate-700 dark:hover:bg-slate-800" title="100% readable scale (1)">100%</button>
+          <button type="button" data-zoom="reset" class="border-x border-slate-200 px-2 py-1.5 hover:bg-slate-100 dark:border-slate-700 dark:hover:bg-slate-800" title="Fit graph to screen (0)">Fit</button>
+          <button type="button" data-zoom="in" class="px-2 py-1.5 hover:bg-slate-100 dark:hover:bg-slate-800" title="Zoom in (+)">+</button>
         </div>
+        {{- end}}
       </form>
     </div>
 
-    {{- if and .Graph .Graph.AutoFocused}}
+    {{- if and .Graph (gt .Graph.TotalNodes 0)}}
+    <div class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs shadow-xs dark:border-slate-800 dark:bg-slate-900">
+      <div class="flex flex-wrap items-center gap-2">
+        <span class="inline-flex items-center gap-1.5 rounded-full bg-emerald-50 px-2.5 py-0.5 font-medium text-emerald-700 ring-1 ring-emerald-600/20 ring-inset dark:bg-emerald-500/10 dark:text-emerald-300">
+          <span class="size-1.5 rounded-full bg-emerald-500"></span>{{.Graph.ReadyCount}} Ready
+        </span>
+        {{- if gt .Graph.Failing 0}}
+        <a href="/topology?failing=1{{$camp}}{{$nsamp}}{{$ownamp}}" class="inline-flex items-center gap-1.5 rounded-full bg-red-50 px-2.5 py-0.5 font-semibold text-red-700 ring-1 ring-red-600/20 ring-inset hover:bg-red-100 dark:bg-red-500/15 dark:text-red-300">
+          <span class="size-1.5 rounded-full bg-red-500"></span>{{.Graph.Failing}} Failing
+        </a>
+        {{- else}}
+        <span class="inline-flex items-center gap-1.5 rounded-full bg-slate-100 px-2.5 py-0.5 text-slate-500 dark:bg-slate-800 dark:text-slate-400">0 Failing</span>
+        {{- end}}
+        {{- if gt .Graph.Blasted 0}}
+        <a href="/topology?failing=1{{$camp}}{{$nsamp}}{{$ownamp}}" class="inline-flex items-center gap-1.5 rounded-full bg-amber-50 px-2.5 py-0.5 font-medium text-amber-800 ring-1 ring-amber-600/20 ring-inset hover:bg-amber-100 dark:bg-amber-500/15 dark:text-amber-300">
+          {{.Graph.Blasted}} in blast radius
+        </a>
+        {{- end}}
+        {{- if gt .Graph.HeldCount 0}}
+        <span class="inline-flex items-center gap-1 rounded-full bg-violet-50 px-2.5 py-0.5 font-medium text-violet-700 ring-1 ring-violet-600/20 ring-inset dark:bg-violet-500/15 dark:text-violet-300">🔒 {{.Graph.HeldCount}} Gate held</span>
+        {{- end}}
+        {{- if gt .Graph.SuspendedCount 0}}
+        <span class="inline-flex items-center gap-1 rounded-full bg-slate-100 px-2.5 py-0.5 text-slate-600 dark:bg-slate-800 dark:text-slate-300">{{.Graph.SuspendedCount}} Suspended</span>
+        {{- end}}
+      </div>
+      {{- if ne .ViewMode "map"}}
+      <div class="hidden flex-wrap items-center gap-3 text-[11px] text-slate-500 sm:flex">
+        <span class="inline-flex items-center gap-1.5"><span class="inline-block h-0.5 w-4 bg-slate-500"></span>source</span>
+        <span class="inline-flex items-center gap-1.5"><span class="inline-block h-0.5 w-4 border-t-2 border-dashed border-slate-500"></span>dependsOn</span>
+        {{- if .Owners}}
+        <span class="inline-flex items-center gap-1.5"><span class="inline-block h-0.5 w-4 border-t-2 border-dotted border-violet-500"></span>applies</span>
+        {{- end}}
+        <span class="inline-flex items-center gap-1.5"><span class="inline-block h-2 w-2 rounded-sm bg-indigo-500"></span>upstream</span>
+        <span class="inline-flex items-center gap-1.5"><span class="inline-block h-2 w-2 rounded-sm bg-amber-500"></span>what-if impact</span>
+      </div>
+      {{- end}}
+    </div>
+
+    {{- if eq .ViewMode "map"}}
+    <section class="space-y-3">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex flex-wrap items-center gap-1.5 text-xs">
+          <button type="button" data-stack-tab="all" class="rounded-lg bg-indigo-600 px-2.5 py-1 font-medium text-white">All ({{len .Graph.Groups}})</button>
+          <button type="button" data-stack-tab="errors" class="rounded-lg border border-slate-200 bg-white px-2.5 py-1 font-medium text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300">Errors</button>
+          <button type="button" data-stack-tab="held" class="rounded-lg border border-slate-200 bg-white px-2.5 py-1 font-medium text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300">Gate held</button>
+          <button type="button" data-stack-tab="healthy" class="rounded-lg border border-slate-200 bg-white px-2.5 py-1 font-medium text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300">Healthy</button>
+        </div>
+        <input type="search" data-topology-stack-filter placeholder="Filter {{len .Graph.Groups}} stacks by name or namespace… (/)" class="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs placeholder:text-slate-400 focus:border-indigo-500 focus:outline-none sm:w-80 dark:border-slate-700 dark:bg-slate-900">
+      </div>
+      <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4" data-topology-stack-list>
+        {{- range .Graph.Groups}}
+        <a href="/topology?focus={{.ID}}{{$camp}}{{$nsamp}}{{$ownamp}}"
+           data-stack-item="{{.Label}} {{.Namespace}} {{.KindSummary}} {{.SearchTerms}}"
+           data-stack-errors="{{if or (gt .Failing 0) (gt .Blasted 0)}}1{{else}}0{{end}}"
+           data-stack-held="{{if gt .Held 0}}1{{else}}0{{end}}"
+           class="group flex flex-col justify-between rounded-xl border border-l-4 bg-white p-3.5 shadow-xs transition hover:-translate-y-0.5 hover:shadow-md dark:bg-slate-900 {{if gt .Failing 0}}border-slate-200 border-l-red-500 dark:border-slate-800 dark:border-l-red-500{{else if gt .Blasted 0}}border-slate-200 border-l-amber-500 dark:border-slate-800 dark:border-l-amber-500{{else if gt .Held 0}}border-slate-200 border-l-violet-500 dark:border-slate-800 dark:border-l-violet-500{{else}}border-slate-200 border-l-emerald-500 dark:border-slate-800 dark:border-l-emerald-500{{end}}">
+          <div class="space-y-1.5">
+            <div class="flex items-start justify-between gap-2">
+              <h2 class="truncate text-sm font-semibold text-slate-900 group-hover:text-indigo-600 dark:text-slate-100 dark:group-hover:text-indigo-400" title="{{.Label}}">{{.Label}}</h2>
+              <span class="shrink-0 rounded-md bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-300">{{.Nodes}} obj</span>
+            </div>
+            <div class="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500">
+              {{- with .Namespace}}<span class="font-mono">{{.}}</span>{{end}}
+              {{- if .SharedHub}}<span class="rounded bg-indigo-50 px-1.5 py-0.5 text-[10px] font-medium text-indigo-700 dark:bg-indigo-500/15 dark:text-indigo-300">shared source</span>{{end}}
+            </div>
+          </div>
+          <div class="mt-3 flex flex-wrap items-center justify-between gap-1.5 border-t border-slate-100 pt-2 text-[11px] dark:border-slate-800">
+            <span class="truncate font-mono text-[10px] text-slate-500">{{.KindSummary}}</span>
+            <span class="flex shrink-0 items-center gap-1 font-mono text-[10px]">
+              {{- if gt .Failing 0}}<span class="rounded bg-red-100 px-1.5 py-0.5 font-semibold text-red-700 dark:bg-red-500/20 dark:text-red-300">{{.Failing}} err</span>{{end}}
+              {{- if gt .Held 0}}<span class="rounded bg-violet-100 px-1.5 py-0.5 text-violet-700 dark:bg-violet-500/20 dark:text-violet-300">🔒 {{.Held}}</span>{{end}}
+              {{- if gt .Frozen 0}}<span class="rounded bg-amber-100 px-1.5 py-0.5 text-amber-800 dark:bg-amber-500/20 dark:text-amber-300">❄ {{.Frozen}}</span>{{end}}
+            </span>
+          </div>
+        </a>
+        {{- end}}
+      </div>
+    </section>
+
+    {{- else}}
+    {{- if .Graph.AutoFocused}}
     <div class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-indigo-200 bg-indigo-50/70 px-4 py-2 text-xs text-indigo-900 dark:border-indigo-500/30 dark:bg-indigo-500/10 dark:text-indigo-200">
-      <span>Large cluster ({{.Graph.TotalNodes}} objects): focused on <strong>{{.Graph.FocusedLabel}}</strong> so the graph stays readable. Pick any stack on the left or search above.</span>
-      <a href="/topology?all=1{{$camp}}{{$nsamp}}" class="font-semibold underline hover:no-underline">Show all {{.Graph.TotalNodes}} objects</a>
+      <span>Large cluster ({{.Graph.TotalNodes}} objects): auto-focused on <strong>{{.Graph.FocusedLabel}}</strong> so the DAG renders at 60fps. Pick any stack on the left, open the <strong>Stacks Map</strong>, or search above.</span>
+      <div class="flex items-center gap-3">
+        <a href="/topology?view=map{{$camp}}{{$nsamp}}{{$ownamp}}" class="font-semibold underline hover:no-underline">Open Stacks Map</a>
+        <a href="/topology?all=1{{$camp}}{{$nsamp}}{{$ownamp}}" class="font-semibold underline hover:no-underline">Show all {{.Graph.TotalNodes}} objects</a>
+      </div>
     </div>
     {{- end}}
 
-    {{- if and .Graph (gt .Graph.TotalNodes 0)}}
-    <div class="flex flex-col gap-4 lg:flex-row">
+    <div class="flex flex-col gap-3 lg:flex-row">
       {{- if gt (len .Graph.Groups) 1}}
       <aside class="flex w-full shrink-0 flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-xs lg:h-[74vh] lg:w-72 dark:border-slate-800 dark:bg-slate-900">
-        <div class="border-b border-slate-200 p-3 dark:border-slate-800">
-          <div class="mb-2 flex items-center justify-between text-xs">
+        <div class="space-y-2 border-b border-slate-200 p-3 dark:border-slate-800">
+          <div class="flex items-center justify-between text-xs">
             <span class="font-semibold text-slate-700 dark:text-slate-200">Stacks ({{len .Graph.Groups}})</span>
             <div class="flex items-center gap-2">
+              <a href="/topology?view=map{{$camp}}{{$nsamp}}{{$ownamp}}" class="font-medium text-slate-500 hover:text-indigo-600 dark:text-slate-400">Map</a>
               {{- if gt .Graph.Blasted 0}}
-              <a href="/topology?failing=1{{$camp}}{{$nsamp}}" class="font-medium text-red-600 hover:underline dark:text-red-400">Blast ({{.Graph.Blasted}})</a>
+              <a href="/topology?failing=1{{$camp}}{{$nsamp}}{{$ownamp}}" class="font-medium text-red-600 hover:underline dark:text-red-400">Blast ({{.Graph.Blasted}})</a>
               {{- end}}
-              <a href="/topology?all=1{{$camp}}{{$nsamp}}" class="font-medium text-indigo-600 hover:underline dark:text-indigo-400">All</a>
+              <a href="/topology?all=1{{$camp}}{{$nsamp}}{{$ownamp}}" class="font-medium text-indigo-600 hover:underline dark:text-indigo-400">All</a>
             </div>
           </div>
-          <input type="search" data-topology-stack-filter placeholder="Filter stacks…" class="w-full rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs placeholder:text-slate-400 focus:border-indigo-500 focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:focus:bg-slate-900">
+          <input type="search" data-topology-stack-filter placeholder="Filter stacks… (/)" class="w-full rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs placeholder:text-slate-400 focus:border-indigo-500 focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:focus:bg-slate-900">
+          <div class="flex items-center gap-1 text-[11px]">
+            <button type="button" data-stack-tab="all" class="rounded-md bg-indigo-600 px-2 py-0.5 font-medium text-white">All</button>
+            <button type="button" data-stack-tab="errors" class="rounded-md bg-slate-100 px-2 py-0.5 font-medium text-slate-600 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-300">Errors</button>
+            <button type="button" data-stack-tab="held" class="rounded-md bg-slate-100 px-2 py-0.5 font-medium text-slate-600 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-300">Held</button>
+          </div>
         </div>
         <ul class="max-h-60 divide-y divide-slate-100 overflow-y-auto text-xs lg:max-h-none lg:flex-1 dark:divide-slate-800/80" data-topology-stack-list>
           {{- range .Graph.Groups}}
-          <li data-stack-item="{{.Label}} {{.Namespace}}">
-            <a href="/topology?focus={{.ID}}{{$camp}}{{$nsamp}}"
-               class="flex items-center justify-between gap-2 px-3 py-2 transition-colors {{if .Selected}}bg-indigo-50 font-semibold text-indigo-800 dark:bg-indigo-500/15 dark:text-indigo-200{{else}}hover:bg-slate-50 dark:hover:bg-slate-800/50{{end}}">
-              <span class="flex min-w-0 items-center gap-2">
-                <span class="size-2 shrink-0 rounded-full {{if gt .Failing 0}}bg-red-500{{else if gt .Blasted 0}}bg-amber-500{{else}}bg-emerald-500{{end}}"></span>
-                <span class="truncate" title="{{.Label}}">{{.Label}}</span>
-              </span>
-              <span class="flex shrink-0 items-center gap-1 font-mono text-[10px]">
-                {{- if gt .Failing 0}}<span class="rounded bg-red-100 px-1 py-0.5 text-red-700 dark:bg-red-500/20 dark:text-red-300">{{.Failing}} err</span>{{end}}
-                <span class="rounded bg-slate-100 px-1.5 py-0.5 text-slate-500 dark:bg-slate-800 dark:text-slate-400">{{.Nodes}}</span>
-              </span>
+          <li data-stack-item="{{.Label}} {{.Namespace}} {{.KindSummary}} {{.SearchTerms}}"
+              data-stack-errors="{{if or (gt .Failing 0) (gt .Blasted 0)}}1{{else}}0{{end}}"
+              data-stack-held="{{if gt .Held 0}}1{{else}}0{{end}}">
+            <a href="/topology?focus={{.ID}}{{$camp}}{{$nsamp}}{{$ownamp}}"
+               class="block px-3 py-2 transition-colors {{if .Selected}}bg-indigo-50 text-indigo-900 dark:bg-indigo-500/15 dark:text-indigo-100{{else}}hover:bg-slate-50 dark:hover:bg-slate-800/50{{end}}">
+              <div class="flex items-center justify-between gap-2">
+                <span class="flex min-w-0 items-center gap-2">
+                  <span class="size-2 shrink-0 rounded-full {{if gt .Failing 0}}bg-red-500{{else if gt .Blasted 0}}bg-amber-500{{else if gt .Held 0}}bg-violet-500{{else}}bg-emerald-500{{end}}"></span>
+                  <span class="truncate {{if .Selected}}font-semibold{{else}}font-medium{{end}}" title="{{.Label}}">{{.Label}}</span>
+                </span>
+                <span class="flex shrink-0 items-center gap-1 font-mono text-[10px]">
+                  {{- if gt .Failing 0}}<span class="rounded bg-red-100 px-1 py-0.5 font-semibold text-red-700 dark:bg-red-500/20 dark:text-red-300">{{.Failing}} err</span>{{end}}
+                  {{- if gt .Held 0}}<span class="rounded bg-violet-100 px-1 py-0.5 text-violet-700 dark:bg-violet-500/20 dark:text-violet-300">🔒</span>{{end}}
+                  <span class="rounded bg-slate-100 px-1.5 py-0.5 text-slate-500 dark:bg-slate-800 dark:text-slate-400">{{.Nodes}}</span>
+                </span>
+              </div>
+              {{- with .KindSummary}}
+              <p class="mt-0.5 truncate pl-4 font-mono text-[10px] text-slate-400">{{.}}</p>
+              {{- end}}
             </a>
           </li>
           {{- end}}
@@ -86,10 +200,13 @@
 
       <div class="min-w-0 flex-1">
         {{- if gt (len .Graph.Nodes) 0}}
-        <div id="topology-viewport" data-graph-w="{{.Graph.Width}}" data-graph-h="{{.Graph.Height}}"
+        <div id="topology-viewport"
+             data-graph-w="{{.Graph.Width}}"
+             data-graph-h="{{.Graph.Height}}"
+             data-lineage="{{.Graph.LineageJSON}}"
              class="relative h-[74vh] w-full cursor-grab overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-xs active:cursor-grabbing dark:border-slate-800 dark:bg-slate-900">
           <div id="topology-canvas" class="origin-top-left will-change-transform">
-            {{- $markers := le (len .Graph.Edges) 80}}
+            {{- $markers := le (len .Graph.Edges) 90}}
             <svg id="topology-svg" width="{{.Graph.Width}}" height="{{.Graph.Height}}" class="block select-none">
               {{- if $markers}}
               <defs>
@@ -99,42 +216,91 @@
                 <marker id="arrow-blast" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
                   <path d="M 0 1 L 10 5 L 0 9 z" fill="#ef4444"/>
                 </marker>
+                <marker id="arrow-applies" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 1 L 10 5 L 0 9 z" fill="#8b5cf6"/>
+                </marker>
               </defs>
               {{- end}}
               <g id="topology-stage">
+                {{- range .Graph.Columns}}
+                <g class="pointer-events-none">
+                  <rect x="{{.X}}" y="12" width="{{.W}}" height="22" rx="6" class="fill-slate-100/90 dark:fill-slate-800/80"/>
+                  <text x="{{add .X 10}}" y="26" class="fill-slate-500 text-[10px] font-semibold tracking-wider uppercase dark:fill-slate-400">{{.Label}}</text>
+                </g>
+                {{- end}}
                 {{- range .Graph.RenderedGroups}}
                 <g>
                   <rect x="{{.X}}" y="{{.Y}}" width="{{.W}}" height="{{.H}}" rx="14"
                         class="fill-slate-50/70 stroke-slate-200 dark:fill-slate-950/50 dark:stroke-slate-800" stroke-width="1"/>
-                  <text x="{{add .X 14}}" y="{{add .Y 21}}" class="fill-slate-500 text-[11px] font-semibold">{{.Label}} ({{.Nodes}})</text>
+                  <text x="{{add .X 14}}" y="{{add .Y 22}}" class="fill-slate-600 text-[11px] font-semibold dark:fill-slate-300">{{.Label}} ({{.Nodes}}){{with .KindSummary}} · {{.}}{{end}}</text>
                 </g>
                 {{- end}}
                 {{- range .Graph.Edges}}
                 <path d="{{.Path}}" fill="none"
-                      stroke="{{if .Blasted}}#ef4444{{else}}#64748b{{end}}"
+                      data-edge-from="{{.FromID}}"
+                      data-edge-to="{{.ToID}}"
+                      data-edge-kind="{{.Kind}}"
+                      data-edge-blasted="{{if .Blasted}}1{{else}}0{{end}}"
+                      stroke="{{if .Blasted}}#ef4444{{else if eq .Kind "applies"}}#8b5cf6{{else}}#64748b{{end}}"
                       stroke-width="{{if .Blasted}}2.25{{else}}1.5{{end}}"
-                      stroke-opacity="{{if .Blasted}}0.9{{else}}0.5{{end}}"
-                      {{if eq .Kind "dependsOn"}}stroke-dasharray="5 4"{{end}}
-                      {{- if $markers}} marker-end="url(#{{if .Blasted}}arrow-blast{{else}}arrow-ok{{end}})"{{end}}/>
+                      stroke-opacity="{{if .Blasted}}0.9{{else}}0.55{{end}}"
+                      {{if eq .Kind "dependsOn"}}stroke-dasharray="5 4"{{else if eq .Kind "applies"}}stroke-dasharray="2 4"{{end}}
+                      {{- if $markers}} marker-end="url(#{{if .Blasted}}arrow-blast{{else if eq .Kind "applies"}}arrow-applies{{else}}arrow-ok{{end}})"{{end}}/>
                 {{- end}}
                 {{- range .Graph.Nodes}}
-                <g transform="translate({{.X}},{{.Y}})" class="cursor-pointer" data-node-url="/objects/{{.KindID}}/{{.Namespace}}/{{.Name}}{{$cqs}}">
-                  <title>{{.Kind}} {{.Namespace}}/{{.Name}} ({{.State}}){{with .Revision}} · {{.}}{{end}}{{with .Message}} — {{.}}{{end}}</title>
-                  <rect width="{{.W}}" height="{{.H}}" rx="12"
+                <g transform="translate({{.X}},{{.Y}})"
+                   class="cursor-pointer"
+                   data-node-id="{{.ID}}"
+                   data-node-url="/objects/{{.KindID}}/{{.Namespace}}/{{.Name}}{{$cqs}}"
+                   data-node-x="{{.X}}"
+                   data-node-y="{{.Y}}"
+                   data-node-w="{{.W}}"
+                   data-node-h="{{.H}}"
+                   data-node-color="{{nodeStroke .State .Blasted}}">
+                  <title>{{.Kind}} {{.Namespace}}/{{.Name}} ({{.State}}){{with .Revision}} · {{.}}{{end}}{{with .AppliedBy}} · applied by {{.}}{{end}}{{with .Message}} — {{.}}{{end}}</title>
+                  <rect width="{{.W}}" height="{{.H}}" rx="10"
+                        data-node-rect
                         class="fill-white dark:fill-slate-950"
                         stroke="{{if .Focused}}#6366f1{{else}}{{nodeStroke .State .Blasted}}{{end}}"
                         stroke-width="{{if or .Blasted .Focused}}2.25{{else}}1.25{{end}}"/>
-                  <circle cx="15" cy="20" r="4" fill="{{nodeStroke .State .Blasted}}"/>
-                  <text x="26" y="23" class="fill-slate-500 text-[10px] font-semibold uppercase">{{.Kind}}</text>
-                  <text x="{{add .W -12}}" y="23" text-anchor="end" class="fill-slate-400 font-mono text-[10px]">{{.Revision}}</text>
+                  <rect x="0" y="0" width="5" height="{{.H}}" rx="3" fill="{{nodeStroke .State .Blasted}}"/>
+                  <rect x="12" y="9" width="38" height="16" rx="4" class="fill-slate-100 dark:fill-slate-800"/>
+                  <text x="31" y="20" text-anchor="middle" class="fill-slate-600 font-mono text-[9px] font-bold dark:fill-slate-300">{{.KindShort}}</text>
+                  {{- if .GateHeld}}
+                  <text x="55" y="20" class="text-[10px]">🔒</text>
+                  {{- else if .Frozen}}
+                  <text x="55" y="20" class="text-[10px]">❄</text>
+                  {{- end}}
+                  <text x="{{add .W -30}}" y="20" text-anchor="end" class="fill-slate-400 font-mono text-[10px]">{{.Revision}}</text>
+                  <g data-focus-url="/topology?focus={{.ID}}{{$camp}}{{$nsamp}}{{$ownamp}}" class="cursor-pointer">
+                    <title>Focus this stack</title>
+                    <rect x="{{add .W -25}}" y="7" width="18" height="18" rx="4" class="fill-transparent hover:fill-indigo-100 dark:hover:fill-indigo-500/20"/>
+                    <text x="{{add .W -16}}" y="20" text-anchor="middle" class="fill-slate-400 text-[12px] hover:fill-indigo-600 dark:hover:fill-indigo-400">⌖</text>
+                  </g>
                   <text x="14" y="42" class="fill-slate-900 text-[12px] font-semibold dark:fill-slate-100">{{.Label}}</text>
-                  <text x="14" y="55" class="fill-slate-500 text-[10px]">{{.State}}{{if and .Blasted (ne .State "Failed")}} · blocked by upstream{{end}}</text>
+                  {{- if .ErrorSnippet}}
+                  <text x="14" y="60" class="{{if eq .State "Failed"}}fill-red-600 dark:fill-red-400{{else}}fill-amber-700 dark:fill-amber-400{{end}} text-[10px]">{{.ErrorSnippet}}</text>
+                  {{- else}}
+                  <text x="14" y="60" class="fill-slate-500 text-[10px]">{{.State}}{{if and .Blasted (ne .State "Failed")}} · blocked by upstream{{end}}</text>
+                  {{- end}}
+                  {{- if gt .DownstreamCount 0}}
+                  <rect x="{{add .W -40}}" y="50" width="30" height="15" rx="4" class="{{if .Blasted}}fill-red-100 dark:fill-red-500/20{{else}}fill-slate-100 dark:fill-slate-800{{end}}"/>
+                  <text x="{{add .W -25}}" y="61" text-anchor="middle" class="font-mono text-[9px] font-semibold {{if .Blasted}}fill-red-700 dark:fill-red-300{{else}}fill-slate-600 dark:fill-slate-300{{end}}">→{{.DownstreamCount}}</text>
+                  {{- end}}
                 </g>
                 {{- end}}
               </g>
             </svg>
           </div>
-          <div class="pointer-events-none absolute right-3 bottom-3 rounded-lg bg-white/90 px-2.5 py-1 font-mono text-[11px] text-slate-500 ring-1 ring-slate-200 dark:bg-slate-900/90 dark:ring-slate-700" id="topology-zoom-label">100%</div>
+          <div id="topology-inspector" class="pointer-events-none absolute bottom-3 left-3 max-w-lg rounded-xl bg-white/95 px-3 py-1.5 text-xs text-slate-600 shadow-xs ring-1 ring-slate-200 backdrop-blur dark:bg-slate-900/95 dark:text-slate-300 dark:ring-slate-700">
+            Hover a node to trace lineage &amp; what-if blast radius · Click to inspect · Keys: <span class="font-mono">+ − 0 1 /</span>
+          </div>
+          <div class="absolute right-3 bottom-3 flex flex-col items-end gap-1.5">
+            <div id="topology-minimap" class="hidden cursor-crosshair overflow-hidden rounded-xl bg-white/95 p-1 shadow-xs ring-1 ring-slate-200 backdrop-blur sm:block dark:bg-slate-900/95 dark:ring-slate-700" title="Click or drag to pan">
+              <svg id="topology-minimap-svg" width="168" height="104" class="block select-none"></svg>
+            </div>
+            <div class="pointer-events-none rounded-lg bg-white/90 px-2.5 py-1 font-mono text-[11px] text-slate-500 ring-1 ring-slate-200 dark:bg-slate-900/90 dark:ring-slate-700" id="topology-zoom-label">100%</div>
+          </div>
         </div>
         {{- else}}
         <div class="rounded-xl border border-slate-200 bg-white p-10 text-center text-sm text-slate-500 dark:border-slate-800 dark:bg-slate-900">
@@ -143,6 +309,7 @@
         {{- end}}
       </div>
     </div>
+    {{- end}}
     {{- else}}
     <div class="rounded-xl border border-slate-200 bg-white p-10 text-center text-sm text-slate-500 dark:border-slate-800 dark:bg-slate-900">
       No matching Flux objects to graph.
