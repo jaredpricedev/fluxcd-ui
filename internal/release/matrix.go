@@ -96,7 +96,7 @@ func (s *Service) AnnotateMatrix(ctx context.Context, m *promote.Matrix) {
 					}
 				}
 			}
-			if st, ok := s.StageStatus(row.Key, c.Cluster); ok && c.AutoPromote && c.Behind {
+			if st, ok := s.StageStatusCtx(ctx, row.Key, c.Cluster); ok && c.AutoPromote && c.Behind {
 				c.StageNote = st.Message
 			}
 		}

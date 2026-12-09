@@ -3,7 +3,9 @@ package release
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
+	"maps"
 	"strconv"
 	"strings"
 	"sync"
@@ -15,6 +17,7 @@ import (
 	"github.com/jaredpricedev/fluxcd-ui/internal/authz"
 	"github.com/jaredpricedev/fluxcd-ui/internal/cluster"
 	"github.com/jaredpricedev/fluxcd-ui/internal/promote"
+	"github.com/jaredpricedev/fluxcd-ui/internal/state"
 )
 
 // Event is something the release controller did that people may want to be
@@ -63,22 +66,30 @@ var defaultVerify = Verify{
 // pipelineBy is who the controller acts as for a pipeline.
 func pipelineBy(name string) string { return "pipeline:" + name }
 
+const (
+	stageStatusKey        = "release/stage-status"
+	stageStatusRefresh    = 5 * time.Second
+	leaderStaleThreshold  = 45 * time.Second
+)
+
 // StageStatus is what the controller last decided about promoting an
 // object into a pipeline stage: shown next to the cell in the matrix.
 type StageStatus struct {
-	Pipeline string
-	Auto     bool
-	Message  string
-	Time     time.Time
+	Pipeline string    `json:"pipeline,omitempty"`
+	Auto     bool      `json:"auto,omitempty"`
+	Message  string    `json:"message,omitempty"`
+	Time     time.Time `json:"time,omitzero"`
 }
 
 type controllerState struct {
-	mu       sync.Mutex
-	status   map[string]StageStatus // object|cluster
-	retryAt  map[string]time.Time   // object|cluster@version: failed auto-promotions back off
-	health   map[string]observedHealth
-	warned   map[string]bool // object|cluster@version@digest: warned that it cannot be promoted // object|cluster: health of sources as observed
-	lastTick time.Time
+	mu            sync.Mutex
+	status        map[string]StageStatus // object|cluster
+	statusLoaded  time.Time              // follower cache timestamp
+	statusChanged bool                   // leader has unsaved status changes
+	retryAt       map[string]time.Time   // object|cluster@version@digest: failed auto-promotions back off
+	health        map[string]observedHealth
+	warned        map[string]bool // object|cluster@version@digest: warned that it cannot be promoted
+	lastTick      time.Time
 }
 
 func stageKey(obj, clusterName string) string { return obj + "|" + clusterName }
@@ -86,20 +97,119 @@ func stageKey(obj, clusterName string) string { return obj + "|" + clusterName }
 // StageStatus returns what the controller last decided for an object's
 // stage in clusterName.
 func (s *Service) StageStatus(obj, clusterName string) (StageStatus, bool) {
+	return s.StageStatusCtx(context.Background(), obj, clusterName)
+}
+
+// StageStatusCtx returns what the controller last decided for an object's
+// stage in clusterName. Follower replicas load the leader's persisted snapshot
+// from State (cached briefly) so the promotions matrix shows live stage notes
+// regardless of which replica serves the request.
+func (s *Service) StageStatusCtx(ctx context.Context, obj, clusterName string) (StageStatus, bool) {
+	s.refreshFollowerStatus(ctx)
 	s.ctl.mu.Lock()
 	defer s.ctl.mu.Unlock()
 	st, ok := s.ctl.status[stageKey(obj, clusterName)]
 	return st, ok
 }
 
+func (s *Service) refreshFollowerStatus(ctx context.Context) {
+	if s.State == nil {
+		return
+	}
+	now := s.now()
+	s.ctl.mu.Lock()
+	leading := !s.ctl.lastTick.IsZero() && now.Sub(s.ctl.lastTick) < leaderStaleThreshold
+	fresh := !s.ctl.statusLoaded.IsZero() && now.Sub(s.ctl.statusLoaded) < stageStatusRefresh
+	s.ctl.mu.Unlock()
+	if leading || fresh {
+		return
+	}
+	var doc map[string]StageStatus
+	_, err := state.GetJSON(ctx, s.State, stageStatusKey, &doc)
+	if err != nil && !errors.Is(err, state.ErrNotFound) {
+		return
+	}
+	s.ctl.mu.Lock()
+	if s.ctl.lastTick.IsZero() || s.now().Sub(s.ctl.lastTick) >= leaderStaleThreshold {
+		if doc == nil {
+			doc = map[string]StageStatus{}
+		}
+		s.ctl.status = doc
+		s.ctl.statusLoaded = now
+	}
+	s.ctl.mu.Unlock()
+}
+
 func (s *Service) setStatus(obj, clusterName string, st StageStatus) {
 	st.Time = s.now()
+	k := stageKey(obj, clusterName)
 	s.ctl.mu.Lock()
 	defer s.ctl.mu.Unlock()
 	if s.ctl.status == nil {
 		s.ctl.status = map[string]StageStatus{}
 	}
-	s.ctl.status[stageKey(obj, clusterName)] = st
+	prev, ok := s.ctl.status[k]
+	if !ok || prev.Pipeline != st.Pipeline || prev.Auto != st.Auto || prev.Message != st.Message {
+		s.ctl.statusChanged = true
+	}
+	s.ctl.status[k] = st
+}
+
+func (s *Service) saveStageStatus(ctx context.Context) {
+	if s.State == nil {
+		return
+	}
+	s.ctl.mu.Lock()
+	if !s.ctl.statusChanged {
+		s.ctl.mu.Unlock()
+		return
+	}
+	snap := maps.Clone(s.ctl.status)
+	s.ctl.mu.Unlock()
+	if snap == nil {
+		snap = map[string]StageStatus{}
+	}
+	err := state.UpdateJSON(ctx, s.State, stageStatusKey, func(doc *map[string]StageStatus, _ bool) (bool, error) {
+		*doc = snap
+		return true, nil
+	})
+	if err != nil {
+		s.Log.Warn("saving stage status", "err", err)
+		return
+	}
+	s.ctl.mu.Lock()
+	s.ctl.statusChanged = false
+	s.ctl.mu.Unlock()
+}
+
+// pruneControllerState evicts deleted objects and expired backoffs so
+// long-lived leader pods keep bounded memory.
+func (s *Service) pruneControllerState(activeStages, activeObjects, activeCandidates map[string]bool) {
+	now := s.now()
+	s.ctl.mu.Lock()
+	defer s.ctl.mu.Unlock()
+	for k := range s.ctl.status {
+		if !activeStages[k] {
+			delete(s.ctl.status, k)
+			s.ctl.statusChanged = true
+		}
+	}
+	for k := range s.ctl.health {
+		if !activeObjects[k] {
+			delete(s.ctl.health, k)
+		}
+	}
+	for k, until := range s.ctl.retryAt {
+		stage, _, _ := strings.Cut(k, "@")
+		if !now.Before(until) || !activeStages[stage] {
+			delete(s.ctl.retryAt, k)
+		}
+	}
+	for k := range s.ctl.warned {
+		if !activeCandidates[k] {
+			delete(s.ctl.warned, k)
+		}
+	}
 }
 
 // Reconcile is one pass of the release controller: it expires and makes
@@ -113,6 +223,7 @@ func (s *Service) Reconcile(ctx context.Context) {
 	s.observe(ctx, m)
 	s.verifyRollouts(ctx)
 	s.autoPromote(ctx, m)
+	s.saveStageStatus(ctx)
 	s.ctl.mu.Lock()
 	s.ctl.lastTick = s.now()
 	s.ctl.mu.Unlock()
@@ -399,11 +510,15 @@ func (s *Service) autoPromote(ctx context.Context, m *promote.Matrix) {
 	if err != nil {
 		return
 	}
+	activeStages := map[string]bool{}
+	activeObjects := map[string]bool{}
+	activeCandidates := map[string]bool{}
 	for _, row := range m.Rows {
 		cells := map[string]promote.Cell{}
 		for _, c := range row.Cells {
 			if c.Present {
 				cells[c.Cluster] = c
+				activeObjects[stageKey(row.Key, c.Cluster)] = true
 			}
 		}
 		for _, target := range row.Cells {
@@ -423,6 +538,7 @@ func (s *Service) autoPromote(ctx context.Context, m *promote.Matrix) {
 			if !auto {
 				continue
 			}
+			activeStages[stageKey(row.Key, target.Cluster)] = true
 			// The source is the nearest earlier stage that runs the object.
 			var src promote.Cell
 			var srcStage Stage
@@ -439,11 +555,13 @@ func (s *Service) autoPromote(ctx context.Context, m *promote.Matrix) {
 			if target.Frozen && cluster.FreezeExempt(ann) {
 				target.Frozen = false
 			}
+			activeCandidates[row.Key+"|"+target.Cluster+"@"+src.Version+"@"+src.Digest] = true
 			c := candidate{row: row, ref: ref, stage: stage, srcStage: srcStage, src: src, target: target}
 			msg := s.autoPromoteOne(ctx, c, rollouts, deployments, requests)
 			s.setStatus(row.Key, target.Cluster, StageStatus{Pipeline: ref.Pipeline.Name, Auto: true, Message: msg})
 		}
 	}
+	s.pruneControllerState(activeStages, activeObjects, activeCandidates)
 }
 
 type candidate struct {

@@ -65,3 +65,39 @@ func TestGateJudgesTheRequestedDigest(t *testing.T) {
 		t.Fatal("without a requested digest, the version decides")
 	}
 }
+
+func TestPruneControllerState(t *testing.T) {
+	now := time.Date(2026, 12, 9, 4, 0, 0, 0, time.UTC)
+	s := &Service{now: func() time.Time { return now }}
+	s.ctl.status = map[string]StageStatus{
+		"ocirepositories/apps/keep|staging":   {Pipeline: "apps", Auto: true, Message: "ok"},
+		"ocirepositories/apps/gone|staging":   {Pipeline: "apps", Auto: true, Message: "stale"},
+	}
+	s.ctl.health = map[string]observedHealth{
+		"ocirepositories/apps/keep|dev":  {artifact: "1.0.0", since: now},
+		"ocirepositories/apps/gone|dev":  {artifact: "1.0.0", since: now},
+	}
+	s.ctl.retryAt = map[string]time.Time{
+		"ocirepositories/apps/keep|staging@1.0.0@": now.Add(time.Minute),  // active, future
+		"ocirepositories/apps/keep|staging@0.9.0@": now.Add(-time.Minute), // expired
+		"ocirepositories/apps/gone|staging@1.0.0@": now.Add(time.Minute),  // deleted object
+	}
+	s.ctl.warned = map[string]bool{
+		"ocirepositories/apps/keep|staging@1.0.0@": true,
+		"ocirepositories/apps/gone|staging@1.0.0@": true,
+	}
+
+	s.pruneControllerState(
+		map[string]bool{"ocirepositories/apps/keep|staging": true},
+		map[string]bool{"ocirepositories/apps/keep|dev": true},
+		map[string]bool{"ocirepositories/apps/keep|staging@1.0.0@": true},
+	)
+
+	if len(s.ctl.status) != 1 || len(s.ctl.health) != 1 || len(s.ctl.retryAt) != 1 || len(s.ctl.warned) != 1 {
+		t.Fatalf("unpruned entries left behind: status=%d health=%d retryAt=%d warned=%d",
+			len(s.ctl.status), len(s.ctl.health), len(s.ctl.retryAt), len(s.ctl.warned))
+	}
+	if !s.ctl.statusChanged {
+		t.Fatal("expected statusChanged to be set when a stale stage status was pruned")
+	}
+}

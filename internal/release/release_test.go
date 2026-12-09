@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 	"github.com/jaredpricedev/fluxcd-ui/internal/cluster"
 	"github.com/jaredpricedev/fluxcd-ui/internal/demo"
 	"github.com/jaredpricedev/fluxcd-ui/internal/flux"
+	"github.com/jaredpricedev/fluxcd-ui/internal/promote"
 	"github.com/jaredpricedev/fluxcd-ui/internal/release"
 	"github.com/jaredpricedev/fluxcd-ui/internal/state"
 	"github.com/jaredpricedev/fluxcd-ui/internal/store"
@@ -202,5 +204,122 @@ func TestPolicyLookup(t *testing.T) {
 	bad := &release.Policy{Pipelines: []release.Pipeline{{Name: "x", Stages: []release.Stage{{Cluster: "a"}, {Cluster: "a", Mode: "teleport"}}}}}
 	if err := bad.Normalize(); err == nil {
 		t.Fatal("duplicate cluster and unknown mode must be rejected")
+	}
+}
+
+// Concurrent TryExecute calls (e.g. Approve() racing with leader Tick()) must
+// claim the request atomically and execute the promotion exactly once.
+func TestConcurrentTryExecuteClaimsOnce(t *testing.T) {
+	ctx := context.Background()
+	svc, _, _ := newService(t, prodPolicy(1, 0))
+	now := time.Now()
+	svc.SetClock(func() time.Time { return now })
+
+	plan, err := svc.Exec.Plan(ctx, "ocirepositories", "flux-system", "payments-api", "staging", "prod")
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := svc.Gate(ctx, plan)
+	alex := authz.Identity{User: "alex", Groups: []string{"k8s-engineers"}}
+	jared := authz.Identity{User: "jared", Groups: []string{"k8s-admins"}}
+	req, _, err := svc.Request(ctx, plan, release.ModeClusterPatch, g, alex, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	approved, err := svc.Requests.Approve(ctx, req.ID, jared, "lgtm")
+	if err != nil || approved.Status != release.RequestApproved {
+		t.Fatalf("Approve = %s, %v", approved.Status, err)
+	}
+
+	// Launch several concurrent TryExecute calls against the same approved request.
+	const workers = 6
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for range workers {
+		wg.Go(func() {
+			<-start
+			_, _, _ = svc.TryExecute(ctx, approved)
+		})
+	}
+	close(start)
+	wg.Wait()
+
+	deps, err := svc.History.List(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(deps) != 1 {
+		t.Fatalf("concurrent TryExecute recorded %d deployments, want exactly 1", len(deps))
+	}
+	got, err := svc.Requests.Get(ctx, req.ID)
+	if err != nil || got.Status != release.RequestExecuted || got.ClaimID != "" {
+		t.Fatalf("final request = %+v, err=%v", got, err)
+	}
+
+	// Stale claim expires after TTL so a crashed pod cannot strand a request.
+	req2, _, err := svc.Requests.Create(ctx, release.Request{
+		RequestedBy: "alex", KindID: "ocirepositories", Kind: "OCIRepository",
+		Namespace: "flux-system", Name: "payments-api", From: "staging", To: "prod",
+		Version: "1.5.0", Mode: release.ModeClusterPatch, MinApprovals: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Requests.Approve(ctx, req2.ID, jared, ""); err != nil {
+		t.Fatal(err)
+	}
+	_, _, claimed, err := svc.Requests.Claim(ctx, req2.ID)
+	if err != nil || !claimed {
+		t.Fatalf("first Claim = %v, %v", claimed, err)
+	}
+	// Second immediate claim must be rejected while active.
+	if _, _, again, err := svc.Requests.Claim(ctx, req2.ID); err != nil || again {
+		t.Fatalf("second Claim while active = %v, %v; want false", again, err)
+	}
+	// Advance clock past claim TTL: claim can now be reclaimed.
+	now = now.Add(3 * time.Minute)
+	if _, _, reclaimed, err := svc.Requests.Claim(ctx, req2.ID); err != nil || !reclaimed {
+		t.Fatalf("reclaim after TTL = %v, %v; want true", reclaimed, err)
+	}
+}
+
+// A follower replica that never runs Reconcile must still display the leader's
+// stage notes on the promotion matrix via the shared state store.
+func TestFollowerReadsLeaderStageStatus(t *testing.T) {
+	ctx := context.Background()
+	p := &release.Policy{Pipelines: []release.Pipeline{{
+		Name: "apps",
+		Stages: []release.Stage{
+			{Cluster: "dev"},
+			{Cluster: "staging", AutoPromote: true, Soak: dur(24 * time.Hour)},
+		},
+	}}}
+	if err := p.Normalize(); err != nil {
+		t.Fatal(err)
+	}
+	log := slog.New(slog.DiscardHandler)
+	mgr, err := demo.BuildManager(store.NewBroker(time.Millisecond), nil, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shared := state.NewMemory()
+	leader := release.NewService(p, mgr, &release.Executor{Clusters: mgr}, shared, nil, log)
+	follower := release.NewService(p, mgr, &release.Executor{Clusters: mgr}, shared, nil, log)
+
+	leader.Reconcile(ctx)
+
+	m := promote.BuildMatrix(ctx, mgr, false, false)
+	follower.AnnotateMatrix(ctx, m)
+
+	foundNote := false
+	for _, row := range m.Rows {
+		for _, cell := range row.Cells {
+			if cell.Cluster == "staging" && cell.Behind && strings.Contains(cell.StageNote, "soaking") {
+				foundNote = true
+			}
+		}
+	}
+	if !foundNote {
+		t.Fatal("follower replica did not surface leader's soaking StageNote in AnnotateMatrix")
 	}
 }

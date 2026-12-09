@@ -369,10 +369,28 @@ func (s *Service) TryExecute(ctx context.Context, req Request) (Request, string,
 		return req, "Approved; " + why + ".", nil
 	}
 
+	claimed, claimID, ok, err := s.Requests.Claim(ctx, req.ID)
+	if err != nil {
+		return req, "", err
+	}
+	if !ok {
+		switch claimed.Status {
+		case RequestExecuted:
+			return claimed, cmp.Or(claimed.Result, "Approved; already executed."), nil
+		case RequestFailed:
+			return claimed, "", fmt.Errorf("promotion failed: %s", cmp.Or(claimed.Result, "failed"))
+		case RequestApproved:
+			return claimed, "Approved; promotion is already being executed.", nil
+		default:
+			return claimed, "", fmt.Errorf("request is %s", claimed.Status)
+		}
+	}
+	req = claimed
+
 	by := fmt.Sprintf("%s (approved by %s)", req.RequestedBy, strings.Join(req.ApprovedBy(), ", "))
 	detail, execErr := s.Exec.Execute(ctx, plan, req.Mode, by, false)
 	if execErr != nil {
-		req, err = s.Requests.Finish(ctx, req.ID, execErr.Error(), true)
+		req, err = s.Requests.finishClaimed(ctx, req.ID, claimID, execErr.Error(), true)
 		s.audit(by, nil, req.To, "promote", req.Target(), "Approved request "+req.ID, audit.StatusError, execErr)
 		s.emit(Event{
 			Type: EventPromotionFailed, Severity: "error",
@@ -381,11 +399,11 @@ func (s *Service) TryExecute(ctx context.Context, req Request) (Request, string,
 		})
 		return req, "", errors.Join(fmt.Errorf("promotion failed: %w", execErr), err)
 	}
-	req, err = s.Requests.Finish(ctx, req.ID, detail, false)
+	req, err = s.Requests.finishClaimed(ctx, req.ID, claimID, detail, false)
 	s.audit(by, nil, req.To, "promote", req.Target(), "Approved request "+req.ID+": "+detail, audit.StatusOK, nil)
 	s.emit(Event{
 		Type: EventPromotion, Severity: "info",
-		Title: fmt.Sprintf("Promoted %s %s to %s", req.Name, req.Shown(), req.To), Text: "Approved request " + req.ID + ": " + detail,
+		Title: fmt.Sprintf("Promoted %s %s to %s", req.Name, req.Shown(), req.To), Text: "Approved request " + req.ID + ": "+detail,
 		Cluster: req.To, Tier: req.ToTier, Kind: req.Kind, Namespace: req.Namespace, Name: req.Name, Version: req.Version, By: by,
 	})
 	s.Promoted(ctx, plan, req.Mode, TriggerApproval, by)

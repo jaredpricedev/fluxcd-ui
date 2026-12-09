@@ -139,7 +139,6 @@ type Manager struct {
 	order    []string
 	clusters map[string]*Cluster
 	freezes  map[string]FreezeState
-	restored map[string]bool // freeze state read back from the cluster
 	broker   *store.Broker
 	log      *slog.Logger
 }
@@ -152,7 +151,6 @@ func NewManager(broker *store.Broker, log *slog.Logger) *Manager {
 	return &Manager{
 		clusters: map[string]*Cluster{},
 		freezes:  map[string]FreezeState{},
-		restored: map[string]bool{},
 		broker:   broker,
 		log:      log,
 	}
@@ -288,10 +286,10 @@ func (m *Manager) Connect(cfg ClusterConfig, userAgent string) error {
 	return nil
 }
 
-// Start launches all cluster informers and the freeze auto-expiry loop.
+// Start launches all cluster informers until ctx is cancelled. Call
+// WatchFreezes separately (under leader election in multi-replica setups) to
+// expire timed freezes.
 func (m *Manager) Start(ctx context.Context) error {
-	go m.freezeLoop(ctx)
-
 	m.mu.RLock()
 	list := make([]*Cluster, 0, len(m.order))
 	for _, name := range m.order {
@@ -328,7 +326,7 @@ func (m *Manager) Close() {
 
 // Clusters returns metadata for all clusters in promotion order.
 func (m *Manager) Clusters() []Info {
-	m.restore(context.Background())
+	m.syncAllFreezes(context.Background())
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	out := make([]Info, 0, len(m.order))
@@ -468,7 +466,6 @@ kinds:
 	if freezeErr == nil || len(fs.Targets) > 0 {
 		m.mu.Lock()
 		m.freezes[cl.Config.Name] = fs
-		m.restored[cl.Config.Name] = true
 		m.mu.Unlock()
 	}
 	if m.broker != nil {
@@ -486,7 +483,6 @@ func (m *Manager) Unfreeze(ctx context.Context, clusterName string) (int, error)
 		return 0, fmt.Errorf("cluster %q not available", clusterName)
 	}
 	name := cl.Config.Name
-	m.restore(ctx)
 	fs := m.FreezeOf(name)
 
 	// The annotations are the source of truth: an object an operator resumed
@@ -541,44 +537,68 @@ func (m *Manager) Unfreeze(ctx context.Context, clusterName string) (int, error)
 	return resumed, errors.Join(errs...)
 }
 
-// FreezeOf returns the current freeze state for clusterName.
+// FreezeOf returns the current freeze state for clusterName, synced live from
+// the cluster's informer cache so freezes or unfreezes made by other replicas
+// are visible immediately.
 func (m *Manager) FreezeOf(clusterName string) FreezeState {
-	m.restore(context.Background())
+	m.syncFreezeCluster(context.Background(), clusterName)
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return m.freezes[clusterName]
 }
 
-// restore rebuilds the freeze state of each cluster from the freeze
-// annotations on its objects, once its caches have synced. It reads only the
-// informer cache, so it is cheap, and does nothing once every cluster is
-// restored.
-func (m *Manager) restore(ctx context.Context) {
+// syncAllFreezes refreshes every cluster's freeze state from its informer cache.
+func (m *Manager) syncAllFreezes(ctx context.Context) {
 	m.mu.RLock()
-	var pending []*Cluster
+	list := make([]*Cluster, 0, len(m.order))
 	for _, name := range m.order {
-		if cl := m.clusters[name]; cl.Store != nil && !m.restored[name] {
-			pending = append(pending, cl)
+		if cl := m.clusters[name]; cl.Store != nil {
+			list = append(list, cl)
 		}
 	}
 	m.mu.RUnlock()
+	for _, cl := range list {
+		m.syncFreeze(ctx, cl)
+	}
+}
 
-	for _, cl := range pending {
-		objs, synced, err := cl.Store.FrozenObjects(ctx)
-		if err != nil || !synced {
-			continue
-		}
+// syncFreezeCluster refreshes one cluster's freeze state from its informer cache.
+func (m *Manager) syncFreezeCluster(ctx context.Context, clusterName string) {
+	cl, ok := m.Get(clusterName)
+	if !ok || cl.Store == nil {
+		return
+	}
+	m.syncFreeze(ctx, cl)
+}
+
+// syncFreeze rebuilds a cluster's freeze state from the freeze annotations in
+// its informer cache (in-memory, no API calls). When another replica freezes or
+// unfreezes the cluster, this replica observes the change immediately.
+func (m *Manager) syncFreeze(ctx context.Context, cl *Cluster) {
+	objs, synced, err := cl.Store.FrozenObjects(ctx)
+	if err != nil || !synced {
+		return
+	}
+	name := cl.Config.Name
+	if len(objs) > 0 {
 		fs := freezeFromObjects(objs)
 		m.mu.Lock()
-		if !m.restored[cl.Config.Name] {
-			m.restored[cl.Config.Name] = true
-			if fs.Active && !m.freezes[cl.Config.Name].Active {
-				m.freezes[cl.Config.Name] = fs
-				m.log.Info("restored freeze from cluster", "cluster", cl.Config.Name, "objects", len(fs.Targets), "reason", fs.Reason)
-			}
-		}
+		prev := m.freezes[name]
+		m.freezes[name] = fs
 		m.mu.Unlock()
+		if !prev.Active {
+			m.log.Info("restored freeze from cluster", "cluster", name, "objects", len(fs.Targets), "reason", fs.Reason)
+		}
+		return
 	}
+	m.mu.Lock()
+	if prev, ok := m.freezes[name]; ok && prev.Active && len(prev.Targets) > 0 {
+		// All annotated targets were unfrozen (by another replica or manually).
+		// Zero-target freezes (clusters with no freezable objects) stay active
+		// until Unfreeze or expiry.
+		delete(m.freezes, name)
+	}
+	m.mu.Unlock()
 }
 
 // freezeFromObjects rebuilds a FreezeState from the annotated objects.
@@ -604,9 +624,9 @@ func freezeFromObjects(objs []store.FrozenObject) FreezeState {
 	return fs
 }
 
-// WatchFreezes restores freezes from the clusters and expires timed freeze
-// windows until ctx is cancelled. Start runs it; call it directly only for a
-// Manager whose stores are not started by Start, as in demo mode.
+// WatchFreezes refreshes freeze state from the clusters and expires timed
+// freeze windows until ctx is cancelled. In multi-replica deployments, run this
+// under leader election so only one replica unfreezes expired windows.
 func (m *Manager) WatchFreezes(ctx context.Context) { m.freezeLoop(ctx) }
 
 func (m *Manager) freezeLoop(ctx context.Context) {
@@ -617,7 +637,7 @@ func (m *Manager) freezeLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case now := <-ticker.C:
-			m.restore(ctx)
+			m.syncAllFreezes(ctx)
 			var expired []string
 			m.mu.RLock()
 			for name, fs := range m.freezes {

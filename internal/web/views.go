@@ -218,7 +218,7 @@ func (s *Server) handlePromotions(w http.ResponseWriter, r *http.Request) {
 	ociReady := s.opts.OCIPromoter != nil && s.opts.OCIPromoter.Ready()
 	gitReady := s.opts.GitPromoter != nil && s.opts.GitPromoter.Ready()
 
-	ref := store.ObjectRef{Kind: "OCIRepository", Namespace: "flux-system", Name: "*"}
+	ref := store.ObjectRef{Kind: "OCIRepository", Namespace: "flux-system"}
 	pp := promotionsPage{
 		navPage:    nav,
 		Matrix:     promote.BuildMatrix(r.Context(), mgr, ociReady, gitReady),
@@ -248,8 +248,8 @@ type promotePreviewData struct {
 }
 
 func (s *Server) handlePromotePreview(w http.ResponseWriter, r *http.Request) {
-	if s.opts.Clusters == nil {
-		s.render(w, http.StatusBadRequest, "promote-modal", promotePreviewData{Err: errors.New("multi-cluster manager not configured")})
+	if s.opts.Clusters == nil || s.opts.Release == nil {
+		s.render(w, http.StatusBadRequest, "promote-modal", promotePreviewData{Err: errors.New("release promotion service not configured")})
 		return
 	}
 	q := r.URL.Query()
@@ -284,8 +284,8 @@ func (s *Server) handlePromoteExecute(w http.ResponseWriter, r *http.Request) {
 		s.render(w, http.StatusForbidden, "toast", toast{Error: true, Message: "Actions are disabled (start fluxcd-ui with --enable-actions)."})
 		return
 	}
-	if s.opts.Clusters == nil {
-		s.render(w, http.StatusBadRequest, "toast", toast{Error: true, Message: "Multi-cluster manager not configured."})
+	if s.opts.Clusters == nil || s.opts.Release == nil {
+		s.render(w, http.StatusBadRequest, "toast", toast{Error: true, Message: "Release promotion service not configured."})
 		return
 	}
 	if err := r.ParseForm(); err != nil {
@@ -509,8 +509,12 @@ func (s *Server) handleClusterFreeze(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := s.identity(r)
+	if s.requireUserHeader(id) {
+		s.render(w, http.StatusUnauthorized, "toast", toast{Error: true, Message: "Not authenticated."})
+		return
+	}
 	authCtx := authz.WithClusterTier(r.Context(), cl.Config.Tier)
-	ref := store.ObjectRef{Kind: "Kustomization", Namespace: "*", Name: name}
+	ref := store.ObjectRef{Kind: "Kustomization", Namespace: "", Name: name}
 	if err := s.authorize(authCtx, id, authz.VerbFreeze, ref); err != nil {
 		s.recordAudit(r, name, "freeze", "cluster/"+name, "", audit.StatusDenied, err)
 		s.render(w, http.StatusForbidden, "toast", toast{Error: true, Message: err.Error()})
@@ -558,8 +562,12 @@ func (s *Server) handleClusterUnfreeze(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := s.identity(r)
+	if s.requireUserHeader(id) {
+		s.render(w, http.StatusUnauthorized, "toast", toast{Error: true, Message: "Not authenticated."})
+		return
+	}
 	authCtx := authz.WithClusterTier(r.Context(), cl.Config.Tier)
-	ref := store.ObjectRef{Kind: "Kustomization", Namespace: "*", Name: name}
+	ref := store.ObjectRef{Kind: "Kustomization", Namespace: "", Name: name}
 	if err := s.authorize(authCtx, id, authz.VerbFreeze, ref); err != nil {
 		s.recordAudit(r, name, "unfreeze", "cluster/"+name, "", audit.StatusDenied, err)
 		s.render(w, http.StatusForbidden, "toast", toast{Error: true, Message: err.Error()})
@@ -696,6 +704,10 @@ func (s *Server) handleWorkloadRestart(w http.ResponseWriter, r *http.Request) {
 	}
 	wkind, wns, wname := r.PathValue("wkind"), r.PathValue("wns"), r.PathValue("wname")
 	id := s.identity(r)
+	if s.requireUserHeader(id) {
+		s.render(w, http.StatusUnauthorized, "toast", toast{Error: true, Message: "Not authenticated."})
+		return
+	}
 	authCtx := authz.WithClusterTier(r.Context(), info.Tier)
 	ref := store.ObjectRef{Kind: wkind, Namespace: wns, Name: wname}
 	if err := s.authorize(authCtx, id, authz.VerbRestart, ref); err != nil {

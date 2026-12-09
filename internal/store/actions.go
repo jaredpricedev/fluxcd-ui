@@ -300,7 +300,11 @@ var kindGVKs = func() map[string]schema.GroupVersionKind {
 }()
 
 var kindResources = func() map[string]schema.GroupResource {
-	m := map[string]schema.GroupResource{}
+	m := map[string]schema.GroupResource{
+		"Deployment":  {Group: "apps", Resource: "deployments"},
+		"StatefulSet": {Group: "apps", Resource: "statefulsets"},
+		"DaemonSet":   {Group: "apps", Resource: "daemonsets"},
+	}
 	for _, k := range flux.Kinds {
 		m[k.GVK.Kind] = schema.GroupResource{Group: k.GVK.Group, Resource: k.ID}
 	}

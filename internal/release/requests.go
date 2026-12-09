@@ -79,8 +79,22 @@ type Request struct {
 
 	// Waiting explains why an approved request is not made yet.
 	Waiting    string    `json:"waiting,omitempty"`
+	ClaimID    string    `json:"claimID,omitempty"`
+	ClaimedAt  time.Time `json:"claimedAt,omitzero"`
 	ExecutedAt time.Time `json:"executedAt,omitzero"`
 	Result     string    `json:"result,omitempty"`
+}
+
+// executionClaimTTL bounds how long an execution claim blocks other replicas
+// if the claiming pod crashes before calling Finish.
+const executionClaimTTL = 2 * time.Minute
+
+// ErrRequestExecuting is returned when an operation conflicts with an
+// in-flight execution of an approved request.
+var ErrRequestExecuting = errors.New("promotion request is currently executing")
+
+func (r *Request) activeClaim(now time.Time) bool {
+	return r.ClaimID != "" && !r.ClaimedAt.IsZero() && now.Sub(r.ClaimedAt) < executionClaimTTL
 }
 
 // Target names the object and stage, for display and audit.
@@ -250,6 +264,9 @@ func (rs *Requests) Reject(ctx context.Context, reqID string, id authz.Identity,
 		if err := r.CanDecide(id); err != nil && !(id.User == r.RequestedBy && r.Status.Open()) {
 			return err
 		}
+		if r.activeClaim(rs.now()) {
+			return ErrRequestExecuting
+		}
 		r.Status = RequestRejected
 		r.Decided = &Decision{User: id.User, Groups: id.Groups, Time: rs.now().UTC(), Comment: comment}
 		return nil
@@ -261,6 +278,9 @@ func (rs *Requests) Cancel(ctx context.Context, reqID string, id authz.Identity)
 	return rs.update(ctx, reqID, func(r *Request) error {
 		if !r.Status.Open() {
 			return fmt.Errorf("request is %s", r.Status)
+		}
+		if r.activeClaim(rs.now()) {
+			return ErrRequestExecuting
 		}
 		if id.User != r.RequestedBy {
 			return errors.New("only the requester may cancel a request")
@@ -274,7 +294,7 @@ func (rs *Requests) Cancel(ctx context.Context, reqID string, id authz.Identity)
 // SetWaiting records why an approved request is not made yet.
 func (rs *Requests) SetWaiting(ctx context.Context, reqID, why string) error {
 	_, err := rs.update(ctx, reqID, func(r *Request) error {
-		if r.Waiting == why {
+		if r.Status != RequestApproved || r.activeClaim(rs.now()) || r.Waiting == why {
 			return errUnchanged
 		}
 		r.Waiting = why
@@ -288,16 +308,52 @@ func (rs *Requests) SetWaiting(ctx context.Context, reqID, why string) error {
 
 var errUnchanged = errors.New("unchanged")
 
+// Claim atomically claims an approved request for execution using optimistic
+// concurrency on the underlying state store. Only one concurrent caller across
+// goroutines or replicas receives claimed=true; others receive claimed=false
+// along with the latest Request snapshot.
+func (rs *Requests) Claim(ctx context.Context, reqID string) (Request, string, bool, error) {
+	var out Request
+	var claimID string
+	now := rs.now()
+	err := state.UpdateJSON(ctx, rs.st, requestKey(reqID), func(r *Request, exists bool) (bool, error) {
+		if !exists {
+			return false, ErrNoRequest
+		}
+		out = *r
+		if r.Status != RequestApproved || r.activeClaim(now) {
+			claimID = ""
+			return false, nil
+		}
+		claimID = newID()
+		r.ClaimID = claimID
+		r.ClaimedAt = now.UTC()
+		r.Waiting = ""
+		out = *r
+		return true, nil
+	})
+	return out, claimID, claimID != "", err
+}
+
 // Finish records the outcome of making an approved request.
 func (rs *Requests) Finish(ctx context.Context, reqID, result string, failed bool) (Request, error) {
+	return rs.finishClaimed(ctx, reqID, "", result, failed)
+}
+
+func (rs *Requests) finishClaimed(ctx context.Context, reqID, claimID, result string, failed bool) (Request, error) {
 	return rs.update(ctx, reqID, func(r *Request) error {
 		if r.Status != RequestApproved {
 			return fmt.Errorf("request is %s", r.Status)
+		}
+		if claimID != "" && r.ClaimID != "" && r.ClaimID != claimID {
+			return ErrRequestExecuting
 		}
 		r.Status = RequestExecuted
 		if failed {
 			r.Status = RequestFailed
 		}
+		r.ClaimID = ""
+		r.ClaimedAt = time.Time{}
 		r.ExecutedAt = rs.now().UTC()
 		r.Result = result
 		r.Waiting = ""
@@ -314,11 +370,11 @@ func (rs *Requests) Expire(ctx context.Context) ([]Request, error) {
 	now := rs.now()
 	var out []Request
 	for _, r := range all {
-		if !r.Status.Open() || r.ExpiresAt.IsZero() || now.Before(r.ExpiresAt) {
+		if !r.Status.Open() || r.ExpiresAt.IsZero() || now.Before(r.ExpiresAt) || r.activeClaim(now) {
 			continue
 		}
 		if x, err := rs.update(ctx, r.ID, func(x *Request) error {
-			if !x.Status.Open() {
+			if !x.Status.Open() || x.activeClaim(now) {
 				return errUnchanged
 			}
 			x.Status = RequestExpired

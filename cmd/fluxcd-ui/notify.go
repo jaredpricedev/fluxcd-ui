@@ -79,10 +79,10 @@ func newNotifier(c notifyConfig, oidcPublicURL string, log *slog.Logger) (*notif
 	return n, nil
 }
 
-// startNotifyWatcher watches the fleet for failing objects, when enabled.
-func startNotifyWatcher(ctx context.Context, c notifyConfig, mgr *cluster.Manager, n *notify.Notifier, log *slog.Logger) {
+// runNotifyWatcher watches the fleet for failing objects until ctx is done.
+func runNotifyWatcher(ctx context.Context, c notifyConfig, mgr *cluster.Manager, n *notify.Notifier, log *slog.Logger) {
 	if n == nil || !c.diagnoses || mgr == nil {
 		return
 	}
-	go notify.NewWatcher(mgr, n, notify.WatcherOptions{Log: log}).Run(ctx)
+	notify.NewWatcher(mgr, n, notify.WatcherOptions{Log: log}).Run(ctx)
 }

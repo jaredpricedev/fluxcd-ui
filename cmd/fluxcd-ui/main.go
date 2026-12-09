@@ -14,6 +14,7 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -340,14 +341,7 @@ func run(cfg appConfig, log *slog.Logger) error {
 			log.Warn("seeding the demo deployment history", "err", err)
 		}
 	}
-	// The release controller changes clusters (automatic promotions,
-	// rollbacks, freeze windows, approved requests): only with actions.
-	if cfg.webOpts.Actions {
-		go runAsLeader(ctx, cfg, log, func(ctx context.Context) {
-			rel.Reconcile(ctx)
-			runEvery(ctx, 15*time.Second, rel.Reconcile)
-		})
-	} else if len(policy.Pipelines) > 0 || len(policy.FreezeWindows) > 0 {
+	if !cfg.webOpts.Actions && (len(policy.Pipelines) > 0 || len(policy.FreezeWindows) > 0) {
 		log.Info("actions are disabled: pipelines and freeze windows are shown but not run (start with --enable-actions)")
 	}
 
@@ -404,16 +398,37 @@ func run(cfg appConfig, log *slog.Logger) error {
 			}
 		}()
 	}
-	if cfg.demoMode {
-		go mgr.WatchFreezes(ctx)
-	} else {
+	if !cfg.demoMode {
 		go func() {
 			if err := mgr.Start(ctx); err != nil {
 				errs <- fmt.Errorf("running cluster caches: %w", err)
 			}
 		}()
 	}
-	startNotifyWatcher(ctx, cfg.notifyCfg, mgr, notifier, log)
+	// Singleton background loops (release controller, freeze expiry, failure
+	// notification watcher) run under the leader Lease so multi-replica
+	// deployments never duplicate promotions, unfreezes or alerts.
+	watchDiagnoses := notifier != nil && cfg.notifyCfg.diagnoses && mgr != nil
+	if cfg.webOpts.Actions || watchDiagnoses {
+		go runAsLeader(ctx, cfg, log, func(leaderCtx context.Context) {
+			var wg sync.WaitGroup
+			if cfg.webOpts.Actions {
+				wg.Go(func() {
+					rel.Reconcile(leaderCtx)
+					runEvery(leaderCtx, 15*time.Second, rel.Reconcile)
+				})
+				wg.Go(func() {
+					mgr.WatchFreezes(leaderCtx)
+				})
+			}
+			if watchDiagnoses {
+				wg.Go(func() {
+					runNotifyWatcher(leaderCtx, cfg.notifyCfg, mgr, notifier, log)
+				})
+			}
+			wg.Wait()
+		})
+	}
 
 	httpSrv := &http.Server{
 		Addr:              cfg.addr,
@@ -498,48 +513,54 @@ func stateNamespace(cfg appConfig) string {
 }
 
 // runAsLeader runs fn while this replica holds the release controller's
-// Lease, so that only one replica promotes, verifies and rolls back. With
-// no state namespace (demo, out of cluster) it simply runs fn.
+// Lease, so that only one replica promotes, verifies, expires freezes, rolls
+// back, and sends failure alerts. With no state namespace (demo, out of
+// cluster) it simply runs fn.
 func runAsLeader(ctx context.Context, cfg appConfig, log *slog.Logger, fn func(context.Context)) {
 	ns := stateNamespace(cfg)
 	if ns == "" {
-		log.Warn("no state namespace: the release controller runs in this process without leader election; " +
+		log.Warn("no state namespace: singleton controllers run in this process without leader election; " +
 			"if fluxcd-ui also runs in a cluster it manages, start this one with --state-namespace set to that release's namespace")
 		fn(ctx)
 		return
 	}
-	restCfg, err := config.GetConfig()
-	if err == nil {
+	for ctx.Err() == nil {
+		restCfg, err := config.GetConfig()
 		var cs *kubernetes.Clientset
-		if cs, err = kubernetes.NewForConfig(restCfg); err == nil {
-			id := os.Getenv("POD_NAME")
-			if id == "" {
-				id, _ = os.Hostname()
-			}
-			id += "_" + strconv.FormatInt(time.Now().UnixNano(), 36)
-			lock := &resourcelock.LeaseLock{
-				LeaseMeta:  metav1.ObjectMeta{Namespace: ns, Name: "fluxcd-ui-release-controller"},
-				Client:     cs.CoordinationV1(),
-				LockConfig: resourcelock.ResourceLockConfig{Identity: id},
-			}
-			for ctx.Err() == nil {
-				leaderelection.RunOrDie(ctx, leaderelection.LeaderElectionConfig{
-					Lock: lock, ReleaseOnCancel: true,
-					LeaseDuration: 30 * time.Second, RenewDeadline: 20 * time.Second, RetryPeriod: 5 * time.Second,
-					Callbacks: leaderelection.LeaderCallbacks{
-						OnStartedLeading: func(ctx context.Context) {
-							log.Info("leading the release controller", "identity", id)
-							fn(ctx)
-						},
-						OnStoppedLeading: func() { log.Info("stopped leading the release controller", "identity", id) },
-					},
-				})
-			}
-			return
+		if err == nil {
+			cs, err = kubernetes.NewForConfig(restCfg)
 		}
+		if err != nil {
+			log.Error("leader election unavailable; retrying before starting controllers", "namespace", ns, "err", err)
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(5 * time.Second):
+				continue
+			}
+		}
+		id := os.Getenv("POD_NAME")
+		if id == "" {
+			id, _ = os.Hostname()
+		}
+		id += "_" + strconv.FormatInt(time.Now().UnixNano(), 36)
+		lock := &resourcelock.LeaseLock{
+			LeaseMeta:  metav1.ObjectMeta{Namespace: ns, Name: "fluxcd-ui-release-controller"},
+			Client:     cs.CoordinationV1(),
+			LockConfig: resourcelock.ResourceLockConfig{Identity: id},
+		}
+		leaderelection.RunOrDie(ctx, leaderelection.LeaderElectionConfig{
+			Lock: lock, ReleaseOnCancel: true,
+			LeaseDuration: 30 * time.Second, RenewDeadline: 20 * time.Second, RetryPeriod: 5 * time.Second,
+			Callbacks: leaderelection.LeaderCallbacks{
+				OnStartedLeading: func(ctx context.Context) {
+					log.Info("leading singleton controllers", "identity", id)
+					fn(ctx)
+				},
+				OnStoppedLeading: func() { log.Info("stopped leading singleton controllers", "identity", id) },
+			},
+		})
 	}
-	log.Error("leader election unavailable; running the release controller in this replica", "err", err)
-	fn(ctx)
 }
 
 // openState returns where durable records are kept: ConfigMaps in

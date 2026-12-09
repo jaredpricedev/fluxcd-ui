@@ -160,3 +160,46 @@ func TestExplicitSuspendLeavesFreeze(t *testing.T) {
 		t.Fatal("unfreeze resumed an object the operator suspended explicitly")
 	}
 }
+
+// In multi-replica deployments, freezes and unfreezes performed on one replica
+// must be visible immediately to other replicas via the shared informer cache.
+func TestFreezeSyncsAcrossReplicas(t *testing.T) {
+	_, st, broker := newFreezeFixture(t, &kustomizev1.Kustomization{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "flux-system", Name: "apps"},
+	})
+	ctx := context.Background()
+
+	replicaA := NewManager(broker, nil)
+	replicaA.Add(ClusterConfig{Name: "prod", Tier: "prod"}, st, nil)
+	replicaB := NewManager(broker, nil)
+	replicaB.Add(ClusterConfig{Name: "prod", Tier: "prod"}, st, nil)
+
+	// Both replicas observe the initial unfrozen state (warms caches).
+	if replicaA.FreezeOf("prod").Active || replicaB.FreezeOf("prod").Active {
+		t.Fatal("expected initially unfrozen")
+	}
+
+	// Replica B freezes prod (e.g. from an HTTP request or scheduled window).
+	if _, err := replicaB.FreezeWith(ctx, "prod", FreezeOptions{
+		Reason: "weekend window", By: "schedule:weekend", Window: "weekend", Duration: time.Hour,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Replica A must immediately see the active freeze and its window metadata.
+	gotA := replicaA.FreezeOf("prod")
+	if !gotA.Active || gotA.Window != "weekend" || gotA.Reason != "weekend window" {
+		t.Fatalf("replica A did not see replica B freeze: %+v", gotA)
+	}
+	if !replicaA.Clusters()[0].Freeze.Active {
+		t.Fatal("replica A Clusters() did not report active freeze")
+	}
+
+	// Replica A unfreezes prod; replica B must immediately clear its freeze state.
+	if n, err := replicaA.Unfreeze(ctx, "prod"); err != nil || n != 1 {
+		t.Fatalf("replica A unfreeze = %d, %v", n, err)
+	}
+	if gotB := replicaB.FreezeOf("prod"); gotB.Active {
+		t.Fatalf("replica B still reports frozen after replica A unfroze: %+v", gotB)
+	}
+}
