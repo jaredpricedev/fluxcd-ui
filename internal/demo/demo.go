@@ -16,6 +16,7 @@ import (
 	"github.com/fluxcd/pkg/apis/meta"
 	sourcev1 "github.com/fluxcd/source-controller/api/v1"
 	corev1 "k8s.io/api/core/v1"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -87,6 +88,7 @@ func BuildManager(broker *store.Broker, auditLog *audit.Log, log *slog.Logger) (
 		if err := corev1.AddToScheme(scheme); err != nil {
 			return nil, err
 		}
+		setDemoValues(sp.cfg.Name, sp.objects)
 		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(sp.objects...).Build()
 		st := store.New(c, broker, installed...)
 		st.OnPatch(func(ctx context.Context, c client.Client, ref store.ObjectRef) {
@@ -378,5 +380,26 @@ func simulateControllers(ctx context.Context, c client.Client, ref store.ObjectR
 		hr.Status.LastAttemptedRevision = chartVersion
 		hr.Status.Conditions = readyCond("Helm upgrade succeeded for release "+hr.Namespace+"/"+hr.Name+" with chart "+chartVersion, 0)
 		_ = c.Update(ctx, hr)
+	}
+}
+
+// demoValues are the spec.values of the payments-api HelmRelease per
+// cluster: environments drift in more than their versions, which the
+// environment comparison view shows.
+var demoValues = map[string]string{
+	"dev":     `{"replicaCount":1,"featureFlags":{"newCheckout":true},"resources":{"limits":{"memory":"512Mi"}}}`,
+	"staging": `{"replicaCount":2,"featureFlags":{"newCheckout":true},"resources":{"limits":{"memory":"512Mi"}}}`,
+	"prod":    `{"replicaCount":4,"featureFlags":{"newCheckout":false},"resources":{"limits":{"memory":"256Mi"}},"podDisruptionBudget":{"minAvailable":3}}`,
+}
+
+func setDemoValues(clusterName string, objs []client.Object) {
+	v, ok := demoValues[clusterName]
+	if !ok {
+		return
+	}
+	for _, o := range objs {
+		if hr, ok := o.(*helmv2.HelmRelease); ok && hr.Namespace == "apps" && hr.Name == "payments-api" {
+			hr.Spec.Values = &apiextensionsv1.JSON{Raw: []byte(v)}
+		}
 	}
 }

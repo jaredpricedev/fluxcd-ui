@@ -382,19 +382,21 @@ func specChangePending(d flux.Detail) bool {
 // maxDiagnosedWorkloads bounds the API calls a diagnosis makes.
 const maxDiagnosedWorkloads = 10
 
-// workloadProblems inspects the pods of the Deployments, StatefulSets and
+// workloadRef names a Deployment, StatefulSet or DaemonSet.
+type workloadRef struct{ kind, ns, name string }
+
+// managedWorkloads returns, up to limit, the Deployments, StatefulSets and
 // DaemonSets an object manages: those in its inventory and, for a
-// HelmRelease whose install failed before recording one, those labelled as
-// belonging to it.
-func (s *Store) workloadProblems(ctx context.Context, obj client.Object, detail flux.Detail) []DiagnosticCheck {
+// HelmRelease, those labelled as belonging to it (an install that failed
+// before recording an inventory leaves only the labels).
+func (s *Store) managedWorkloads(ctx context.Context, obj client.Object, detail flux.Detail, limit int) []workloadRef {
 	if s.clientset == nil {
 		return nil
 	}
-	type ref struct{ kind, ns, name string }
-	seen := map[ref]bool{}
-	var refs []ref
-	add := func(r ref) {
-		if !seen[r] && len(refs) < maxDiagnosedWorkloads {
+	seen := map[workloadRef]bool{}
+	var refs []workloadRef
+	add := func(r workloadRef) {
+		if !seen[r] && len(refs) < limit {
 			seen[r] = true
 			refs = append(refs, r)
 		}
@@ -402,7 +404,7 @@ func (s *Store) workloadProblems(ctx context.Context, obj client.Object, detail 
 	for _, g := range detail.Inventory {
 		for _, e := range g.Entries {
 			if e.Group == "apps" && (e.Kind == "Deployment" || e.Kind == "StatefulSet" || e.Kind == "DaemonSet") {
-				add(ref{e.Kind, e.Namespace, e.Name})
+				add(workloadRef{e.Kind, e.Namespace, e.Name})
 			}
 		}
 	}
@@ -411,20 +413,32 @@ func (s *Store) workloadProblems(ctx context.Context, obj client.Object, detail 
 		sel := metav1.ListOptions{LabelSelector: "helm.toolkit.fluxcd.io/name=" + hr.Name + ",helm.toolkit.fluxcd.io/namespace=" + hr.Namespace}
 		if l, err := s.clientset.AppsV1().Deployments(ns).List(ctx, sel); err == nil {
 			for _, d := range l.Items {
-				add(ref{"Deployment", d.Namespace, d.Name})
+				add(workloadRef{"Deployment", d.Namespace, d.Name})
 			}
 		}
 		if l, err := s.clientset.AppsV1().StatefulSets(ns).List(ctx, sel); err == nil {
 			for _, d := range l.Items {
-				add(ref{"StatefulSet", d.Namespace, d.Name})
+				add(workloadRef{"StatefulSet", d.Namespace, d.Name})
 			}
 		}
 		if l, err := s.clientset.AppsV1().DaemonSets(ns).List(ctx, sel); err == nil {
 			for _, d := range l.Items {
-				add(ref{"DaemonSet", d.Namespace, d.Name})
+				add(workloadRef{"DaemonSet", d.Namespace, d.Name})
 			}
 		}
 	}
+	return refs
+}
+
+// workloadProblems inspects the pods of the Deployments, StatefulSets and
+// DaemonSets an object manages: those in its inventory and, for a
+// HelmRelease whose install failed before recording one, those labelled as
+// belonging to it.
+func (s *Store) workloadProblems(ctx context.Context, obj client.Object, detail flux.Detail) []DiagnosticCheck {
+	if s.clientset == nil {
+		return nil
+	}
+	refs := s.managedWorkloads(ctx, obj, detail, maxDiagnosedWorkloads)
 
 	var checks []DiagnosticCheck
 	reported := map[string]bool{} // one finding per workload and reason
