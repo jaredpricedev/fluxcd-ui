@@ -95,6 +95,70 @@ Promotions into a frozen cluster are refused. A user allowed the `override-freez
 
 When a HelmRelease takes its chart from `spec.chartRef` → `OCIRepository`, a cluster-patch promotion re-points that OCIRepository's tag (SemVer `+` becomes `_`, as in OCI tags) instead of setting `spec.chart.spec.version`. If the target object carries `kustomize.toolkit.fluxcd.io/*` labels, the preview warns that Flux will revert a direct patch, and recommends the GitOps PR mode.
 
+## Notifications
+
+fluxcd-ui can tell a channel about what happens through it, and about objects that start failing:
+
+| Event | When |
+| --- | --- |
+| `freeze`, `unfreeze` | a cluster is frozen or unfrozen |
+| `promotion`, `promotion-failed` | a manual promotion succeeded or failed |
+| `request`, `approval`, `rejection` | a promotion request was opened, approved or rejected |
+| `auto-promotion`, `verification-passed`, `verification-failed`, `rollback` | pipeline automation |
+| `diagnosis`, `recovered` | a Kustomization or HelmRelease of any connected cluster has been failing for two polls in a row (about a minute), with its 1-click diagnosis headline, and when it is Ready again |
+
+Failures are reported once per failure episode, suspended objects are skipped, and objects already failing when fluxcd-ui starts are not reported until they recovered and fail again. Each notification links into the UI when `notifications.publicURL` (or `oidc.publicURL`) is set. Delivery runs in the background with three attempts per destination; webhook URLs are secrets and are never logged.
+
+```yaml
+# values.yaml
+notifications:
+  publicURL: https://flux.example.com
+  events: []        # all; or e.g. ["promotion-failed", "approval", "diagnosis"]
+  diagnoses: true   # watch for failing Kustomizations/HelmReleases
+  slack:
+    existingSecret: fluxcd-ui-slack   # key: webhook-url
+  teams:
+    existingSecret: fluxcd-ui-teams   # key: webhook-url
+  webhook:
+    url: https://events.example.com/fluxcd-ui
+    existingSecret: fluxcd-ui-webhook # key: token (sent as a bearer token)
+  flux:
+    enabled: true
+```
+
+- **Slack:** create an [incoming webhook](https://api.slack.com/messaging/webhooks) for the channel, then `kubectl -n fluxcd-ui create secret generic fluxcd-ui-slack --from-literal=webhook-url=https://hooks.slack.com/services/...`.
+- **Microsoft Teams:** in the channel, add the Workflows template *Post to a channel when a webhook request is received* and store its URL as `webhook-url`. fluxcd-ui posts an Adaptive Card, which legacy Office 365 connector URLs accept too.
+- **Webhook:** every event is POSTed as JSON: `{"source": "fluxcd-ui", "type", "severity", "title", "text", "cluster", "tier", "kind", "namespace", "name", "version", "by", "link", "fields", "time"}`.
+- **Flux:** events about a Flux object (not cluster freezes) are sent to the notification-controller's event receiver (`--notify-flux-url`, by default `http://notification-controller.flux-system.svc.cluster.local./`) as Flux events with `reportingController: fluxcd-ui`, so your existing Providers and Alerts route them. Flux's default `allow-webhooks` NetworkPolicy already admits this traffic from other namespaces.
+
+An Alert selects them like any Flux event, by the object they are about:
+
+```yaml
+apiVersion: notification.toolkit.fluxcd.io/v1beta3
+kind: Alert
+metadata:
+  name: releases
+  namespace: flux-system
+spec:
+  providerRef:
+    name: slack-platform
+  eventSeverity: info        # "error" for promotion-failed, verification-failed and diagnosis only
+  eventSources:
+    - kind: HelmRelease
+      name: "*"
+      namespace: apps        # defaults to the Alert's namespace
+    - kind: OCIRepository
+      name: "*"
+  # Alerts cannot filter on reportingController; match fluxcd-ui's messages instead:
+  inclusionList:
+    - "^Promot.*"
+    - ".* (approved|rejected) the promotion .*"
+```
+
+Flux events have no `warning` severity (warnings are sent as `info`), and the notification-controller drops an identical event repeated within five minutes. fluxcd-ui sets the metadata keys `cluster`, `tier`, `version`, `by`, `link` and `type` (prefixed with the object's API group, which the notification-controller strips). In multi-cluster mode the events go to the notification-controller of the cluster fluxcd-ui runs in; the `cluster` metadata names the cluster the object lives in.
+
+The flags are `--notify-slack-webhook-url`, `--notify-teams-webhook-url`, `--notify-webhook-url`, `--notify-webhook-token` (or the `NOTIFY_SLACK_WEBHOOK_URL`, `NOTIFY_TEAMS_WEBHOOK_URL`, `NOTIFY_WEBHOOK_URL` and `NOTIFY_WEBHOOK_TOKEN` environment variables), `--notify-flux-url`, `--notify-events`, `--notify-diagnoses` and `--public-url`.
+
 ## Building & Testing
 
 ```sh

@@ -65,6 +65,7 @@ type appConfig struct {
 	ociCfg          promote.OCIConfig
 	gitCfg          promote.GitConfig
 	webOpts         web.Options
+	notifyCfg       notifyConfig
 }
 
 func main() {
@@ -132,6 +133,7 @@ func main() {
 	flag.BoolVar(&cfg.auditLogLines, "audit-log", false, "also write every audit entry as a structured log line, for log shippers")
 	flag.StringVar(&cfg.auditWebhook, "audit-webhook-url", "", "POST every audit entry as JSON to this URL (e.g. a SIEM HTTP collector)")
 	flag.StringVar(&cfg.auditToken, "audit-webhook-token", os.Getenv("AUDIT_WEBHOOK_TOKEN"), "bearer token for --audit-webhook-url (or AUDIT_WEBHOOK_TOKEN env)")
+	registerNotifyFlags(&cfg.notifyCfg)
 	showVersion := flag.Bool("version", false, "print the version and exit")
 	flag.Parse() // also parses --kubeconfig, registered by controller-runtime
 
@@ -194,6 +196,11 @@ func run(cfg appConfig, log *slog.Logger) error {
 	if cfg.auditWebhook != "" {
 		auditLog.AddSink(audit.WebhookSink(cfg.auditWebhook, cfg.auditToken, log))
 	}
+	notifier, err := newNotifier(cfg.notifyCfg, cfg.oidcCfg.PublicURL, log)
+	if err != nil {
+		return err
+	}
+	cfg.webOpts.Notifier = notifier
 
 	if cfg.ociCfg.Username != "" || cfg.ociCfg.Password != "" {
 		cfg.webOpts.OCIPromoter = promote.NewOCIPromoter(cfg.ociCfg)
@@ -363,6 +370,7 @@ func run(cfg appConfig, log *slog.Logger) error {
 			}
 		}()
 	}
+	startNotifyWatcher(ctx, cfg.notifyCfg, mgr, notifier, log)
 
 	httpSrv := &http.Server{
 		Addr:              cfg.addr,
@@ -388,6 +396,7 @@ func run(cfg appConfig, log *slog.Logger) error {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	err = httpSrv.Shutdown(shutdownCtx)
+	notifier.Close(shutdownCtx)
 	mgr.Close()
 	return err
 }

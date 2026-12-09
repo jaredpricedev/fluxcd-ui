@@ -173,6 +173,39 @@ audit:
     # Existing Secret with key "token", sent as a bearer token.
     existingSecret: ""
 
+# Notifications of freezes, promotions, approvals and failing objects to
+# Slack, Microsoft Teams, a generic webhook and Flux's notification-controller
+# (see the README).
+notifications:
+  # Event types to send; empty sends all of them: freeze, unfreeze,
+  # promotion, promotion-failed, request, approval, rejection,
+  # auto-promotion, verification-passed, verification-failed, rollback,
+  # diagnosis, recovered.
+  events: []
+  # Watch Kustomizations and HelmReleases and notify when one starts failing
+  # (diagnosis) or recovers.
+  diagnoses: true
+  # External URL of fluxcd-ui for links in notifications (defaults to
+  # oidc.publicURL).
+  publicURL: ""
+  slack:
+    # Existing Secret with key "webhook-url": a Slack incoming webhook URL.
+    existingSecret: ""
+  teams:
+    # Existing Secret with key "webhook-url": a Teams Workflows (or Office
+    # 365 connector) webhook URL.
+    existingSecret: ""
+  webhook:
+    # POST each notification as JSON to this URL.
+    url: ""
+    # Existing Secret with key "token", sent as a bearer token.
+    existingSecret: ""
+  flux:
+    # Forward notifications about Flux objects to the notification-controller,
+    # so that Flux Alerts and Providers route them.
+    enabled: false
+    url: "http://notification-controller.flux-system.svc.cluster.local./"
+
 logLevel: info
 logFormat: json
 extraArgs: []

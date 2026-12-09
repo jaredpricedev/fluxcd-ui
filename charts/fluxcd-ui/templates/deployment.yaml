@@ -125,6 +125,21 @@ spec:
             {{- with .Values.audit.webhook.url }}
             - {{ printf "--audit-webhook-url=%s" . | quote }}
             {{- end }}
+            {{- with .Values.notifications }}
+            {{- with .events }}
+            - {{ printf "--notify-events=%s" (join "," .) | quote }}
+            {{- end }}
+            - {{ printf "--notify-diagnoses=%t" .diagnoses | quote }}
+            {{- with .publicURL }}
+            - {{ printf "--public-url=%s" . | quote }}
+            {{- end }}
+            {{- with .webhook.url }}
+            - {{ printf "--notify-webhook-url=%s" . | quote }}
+            {{- end }}
+            {{- if .flux.enabled }}
+            - {{ printf "--notify-flux-url=%s" .flux.url | quote }}
+            {{- end }}
+            {{- end }}
             {{- with .Values.extraArgs }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -141,6 +156,27 @@ spec:
                   fieldPath: metadata.name
             {{- with .Values.audit.webhook.existingSecret }}
             - name: AUDIT_WEBHOOK_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ . }}
+                  key: token
+            {{- end }}
+            {{- with .Values.notifications.slack.existingSecret }}
+            - name: NOTIFY_SLACK_WEBHOOK_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ . }}
+                  key: webhook-url
+            {{- end }}
+            {{- with .Values.notifications.teams.existingSecret }}
+            - name: NOTIFY_TEAMS_WEBHOOK_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ . }}
+                  key: webhook-url
+            {{- end }}
+            {{- with .Values.notifications.webhook.existingSecret }}
+            - name: NOTIFY_WEBHOOK_TOKEN
               valueFrom:
                 secretKeyRef:
                   name: {{ . }}
