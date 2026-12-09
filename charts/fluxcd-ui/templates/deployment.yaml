@@ -34,6 +34,11 @@ spec:
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args:
             - --addr=:8080
+            {{- if .Values.metrics.enabled }}
+            - {{ printf "--metrics-addr=:%d" (int .Values.metrics.port) | quote }}
+            {{- else }}
+            - --metrics-addr=
+            {{- end }}
             - {{ printf "--log-level=%s" .Values.logLevel | quote }}
             - {{ printf "--log-format=%s" .Values.logFormat | quote }}
             - {{ printf "--flux-namespace=%s" .Values.fluxNamespace | quote }}
@@ -219,6 +224,11 @@ spec:
             - name: http
               containerPort: 8080
               protocol: TCP
+            {{- if .Values.metrics.enabled }}
+            - name: metrics
+              containerPort: {{ .Values.metrics.port }}
+              protocol: TCP
+            {{- end }}
           livenessProbe:
             httpGet:
               path: /healthz

@@ -34,6 +34,7 @@ import (
 	"github.com/jaredpricedev/fluxcd-ui/internal/authz"
 	"github.com/jaredpricedev/fluxcd-ui/internal/cluster"
 	"github.com/jaredpricedev/fluxcd-ui/internal/demo"
+	"github.com/jaredpricedev/fluxcd-ui/internal/metrics"
 	"github.com/jaredpricedev/fluxcd-ui/internal/notify"
 	"github.com/jaredpricedev/fluxcd-ui/internal/oidc"
 	"github.com/jaredpricedev/fluxcd-ui/internal/promote"
@@ -47,6 +48,7 @@ var version = "dev"
 
 type appConfig struct {
 	addr            string
+	metricsAddr     string
 	fluxNamespace   string
 	clusterName     string
 	clusterTier     string
@@ -77,6 +79,7 @@ type appConfig struct {
 func main() {
 	var cfg appConfig
 	flag.StringVar(&cfg.addr, "addr", ":8080", "HTTP listen address")
+	flag.StringVar(&cfg.metricsAddr, "metrics-addr", ":9090", "listen address of the Prometheus /metrics endpoint (empty disables it)")
 	logLevel := flag.String("log-level", "info", "log level: debug, info, warn or error")
 	logFormat := flag.String("log-format", "text", "log format: text or json")
 	flag.BoolVar(&cfg.webOpts.Actions, "enable-actions", false, "allow suspending, resuming, reconciling, promoting, and freezing objects")
@@ -332,6 +335,11 @@ func run(cfg appConfig, log *slog.Logger) error {
 	if len(policy.Pipelines) > 0 {
 		log.Info("release pipelines configured", "pipelines", len(policy.Pipelines))
 	}
+	if cfg.demoMode {
+		if err := demo.SeedHistory(ctx, rel.History); err != nil {
+			log.Warn("seeding the demo deployment history", "err", err)
+		}
+	}
 	go runAsLeader(ctx, cfg, log, func(ctx context.Context) {
 		rel.Reconcile(ctx)
 		runEvery(ctx, 15*time.Second, rel.Reconcile)
@@ -380,7 +388,16 @@ func run(cfg appConfig, log *slog.Logger) error {
 		handler = oidcProv.Middleware(srv)
 	}
 
-	errs := make(chan error, 2)
+	errs := make(chan error, 3)
+	if cfg.metricsAddr != "" {
+		m := metrics.New(version, mgr, rel, log.With("component", "metrics"))
+		handler = m.Instrument(handler, routeOf(srv))
+		go func() {
+			if err := m.Serve(ctx, cfg.metricsAddr, log); err != nil {
+				errs <- fmt.Errorf("serving metrics: %w", err)
+			}
+		}()
+	}
 	if cfg.demoMode {
 		go mgr.WatchFreezes(ctx)
 	} else {
@@ -419,6 +436,18 @@ func run(cfg appConfig, log *slog.Logger) error {
 	notifier.Close(shutdownCtx)
 	mgr.Close()
 	return err
+}
+
+// routeOf names the route of a request for the HTTP metrics: the UI's
+// route pattern, or one of the OIDC endpoints the middleware serves.
+func routeOf(srv *web.Server) func(*http.Request) string {
+	return func(r *http.Request) string {
+		switch r.URL.Path {
+		case "/auth/login", "/auth/callback", "/auth/logout":
+			return r.URL.Path
+		}
+		return srv.Route(r)
+	}
 }
 
 // loadPolicy reads pipelines and freeze windows; demo mode has its own.

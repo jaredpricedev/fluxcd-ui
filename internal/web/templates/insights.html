@@ -1,0 +1,209 @@
+{{define "insights-page" -}}
+{{- template "page-head" .}}
+<body class="min-h-full bg-slate-50 text-slate-900 antialiased dark:bg-slate-950 dark:text-slate-100" data-cluster="{{.Cluster}}">
+  <header class="sticky top-0 z-20 border-b border-slate-200 bg-white/90 backdrop-blur dark:border-slate-800 dark:bg-slate-950/90">
+    {{- template "topbar" .}}
+  </header>
+  <main class="mx-auto max-w-screen-2xl space-y-5 px-4 py-6 sm:px-6">
+    <div class="flex flex-wrap items-end justify-between gap-4">
+      <div>
+        <h1 class="text-lg font-semibold">Delivery Insights</h1>
+        <p class="mt-0.5 max-w-3xl text-sm text-slate-500 dark:text-slate-400">The four DORA metrics of the deployments made through fluxcd-ui, per environment tier: how often changes ship, how fast they get there, how often they fail, and how quickly service is restored.</p>
+      </div>
+      {{- if .Available}}
+      <form action="/insights" method="get" class="flex flex-wrap items-center gap-2 text-sm">
+        {{- if .MultiCluster}}<input type="hidden" name="cluster" value="{{.Cluster}}">{{end}}
+        {{- with .Tiers}}
+        <label class="flex items-center gap-2">
+          <span class="text-xs font-medium text-slate-500 dark:text-slate-400">Tier</span>
+          <select name="tier" data-autosubmit class="rounded-lg border border-slate-300 bg-white py-1.5 pl-3 pr-8 text-sm shadow-xs focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/30 dark:border-slate-700 dark:bg-slate-900">
+            {{- range .}}
+            <option value="{{.Value}}"{{if .Selected}} selected{{end}}>{{.Label}}</option>
+            {{- end}}
+          </select>
+        </label>
+        {{- end}}
+        <label class="flex items-center gap-2">
+          <span class="text-xs font-medium text-slate-500 dark:text-slate-400">Window</span>
+          <select name="window" data-autosubmit class="rounded-lg border border-slate-300 bg-white py-1.5 pl-3 pr-8 text-sm shadow-xs focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/30 dark:border-slate-700 dark:bg-slate-900">
+            {{- range .Windows}}
+            <option value="{{.Value}}"{{if .Selected}} selected{{end}}>{{.Label}}</option>
+            {{- end}}
+          </select>
+        </label>
+        <noscript><button type="submit" class="rounded-lg border border-slate-300 px-3 py-1.5 text-sm dark:border-slate-700">Apply</button></noscript>
+      </form>
+      {{- end}}
+    </div>
+
+    {{- if not .Available}}
+    {{template "insights-empty" "Release management is not running, so no deployments are recorded."}}
+    {{- else if .Err}}
+    <div class="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800 dark:border-red-500/30 dark:bg-red-500/10 dark:text-red-200">Reading the deployment history failed: {{.Err}}</div>
+    {{- else if not .HasHistory}}
+    {{template "insights-empty" "No deployments recorded yet. Every promotion made through fluxcd-ui (by hand, on an approved request, automatically, or as a rollback) is recorded and measured here."}}
+    {{- else}}
+
+    <section class="grid gap-4 sm:grid-cols-2 xl:grid-cols-4" aria-label="DORA metrics for {{.Tier}}">
+      {{- range .Tiles}}
+      {{- $t := .}}
+      <div class="flex flex-col rounded-xl border border-slate-200 bg-white p-4 shadow-xs dark:border-slate-800 dark:bg-slate-900">
+        <div class="flex items-start justify-between gap-2">
+          <h2 class="text-sm font-medium text-slate-600 dark:text-slate-300">{{.Label}}</h2>
+          {{- if .Level}}
+          <span class="shrink-0 rounded-full px-2 py-0.5 text-xs font-semibold ring-1 ring-inset {{.LevelCl}}" title="DORA performance level">{{.Level}}</span>
+          {{- else}}
+          <span class="shrink-0 rounded-full bg-slate-100 px-2 py-0.5 text-xs font-medium text-slate-500 ring-1 ring-slate-500/15 ring-inset dark:bg-slate-800 dark:text-slate-400">No data</span>
+          {{- end}}
+        </div>
+        <p class="mt-2 flex items-baseline gap-1.5">
+          <span class="text-3xl font-semibold tracking-tight">{{.Value}}</span>
+          {{- with .Unit}}<span class="text-sm text-slate-500 dark:text-slate-400">{{.}}</span>{{end}}
+        </p>
+        {{- with .Delta}}<p class="mt-1 text-xs font-medium {{$t.DeltaCl}}">{{.}}</p>{{end}}
+        <p class="mt-1.5 text-xs text-slate-500 dark:text-slate-400">{{.Detail}}</p>
+        <p class="mt-auto border-t border-slate-100 pt-2 text-[11px] text-slate-500 dark:border-slate-800 dark:text-slate-400"><span class="sr-only">Levels: </span>{{.Bands}}</p>
+      </div>
+      {{- end}}
+    </section>
+
+    <div class="grid grid-cols-1 gap-4 lg:grid-cols-3">
+      <figure class="min-w-0 rounded-xl border border-slate-200 bg-white p-4 shadow-xs lg:col-span-2 dark:border-slate-800 dark:bg-slate-900">
+        <figcaption class="flex flex-wrap items-start justify-between gap-x-4 gap-y-2">
+          <div>
+            <h2 class="text-sm font-semibold">Deployments per {{.Chart.BucketLabel}}</h2>
+            <p class="text-xs text-slate-500 dark:text-slate-400">Into {{.Tier}}, {{.DORA.Deployments}} in the {{.WindowLabel}}{{if .DORA.Rollbacks}} (plus {{.DORA.Rollbacks}} rollback{{if gt .DORA.Rollbacks 1}}s{{end}}){{end}}</p>
+          </div>
+          <ul class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-600 dark:text-slate-300" aria-label="Legend">
+            <li class="flex items-center gap-1.5"><svg viewBox="0 0 10 10" class="size-2.5" aria-hidden="true"><rect width="10" height="10" rx="2" class="fill-[#257de0] dark:fill-[#338ced]"/></svg>Succeeded</li>
+            <li class="flex items-center gap-1.5"><svg viewBox="0 0 10 10" class="size-2.5" aria-hidden="true"><rect width="10" height="10" rx="2" class="fill-[#dc3c3d]"/></svg>Failed</li>
+            {{- if .Chart.HasPending}}
+            <li class="flex items-center gap-1.5"><svg viewBox="0 0 10 10" class="size-2.5" aria-hidden="true"><rect width="10" height="10" rx="2" class="fill-[#fbb315]"/></svg>Being verified</li>
+            {{- end}}
+          </ul>
+        </figcaption>
+        {{- $c := .Chart}}
+        <div class="mt-3 overflow-x-auto">
+        <svg viewBox="0 0 {{$c.Width}} {{$c.Height}}" class="h-auto w-full min-w-[600px]" role="img" aria-labelledby="deploy-chart-title deploy-chart-desc">
+          <title id="deploy-chart-title">Deployments into {{.Tier}} per {{$c.BucketLabel}}</title>
+          <desc id="deploy-chart-desc">Stacked columns of succeeded and failed deployments per {{$c.BucketLabel}}; the same numbers are in the data table below the chart.</desc>
+          {{- range $c.Ticks}}
+          <line x1="{{$c.Left}}" x2="{{$c.Right}}" y1="{{.Y}}" y2="{{.Y}}" stroke-width="1" shape-rendering="crispEdges" class="stroke-slate-100 dark:stroke-slate-800"/>
+          <text x="{{$c.Left}}" y="{{.Y}}" dx="-8" dy="0.32em" text-anchor="end" class="fill-slate-500 text-[11px] tabular-nums dark:fill-slate-400">{{.Label}}</text>
+          {{- end}}
+          <line x1="{{$c.Left}}" x2="{{$c.Right}}" y1="{{$c.Bottom}}" y2="{{$c.Bottom}}" stroke-width="1" shape-rendering="crispEdges" class="stroke-slate-300 dark:stroke-slate-600"/>
+          {{- range $c.Bars}}
+          {{- $b := .}}
+          <g class="group outline-none" tabindex="0" aria-label="{{.Title}}">
+            <title>{{.Title}}</title>
+            <rect x="{{.BandX}}" y="{{$c.Top}}" width="{{.BandW}}" height="{{$c.PlotHeight}}" rx="4" class="fill-transparent group-hover:fill-slate-100 group-focus-visible:fill-indigo-50 dark:group-hover:fill-slate-800/70 dark:group-focus-visible:fill-indigo-500/15"/>
+            {{- range .Segs}}
+            <path d="{{.Path}}" class="{{.Class}}"/>
+            {{- end}}
+            {{- with .Label}}
+            <text x="{{$b.LabelX}}" y="{{$c.Bottom}}" dy="18" text-anchor="middle" class="fill-slate-500 text-[11px] tabular-nums dark:fill-slate-400">{{.}}</text>
+            {{- end}}
+          </g>
+          {{- end}}
+          {{- if $c.Empty}}
+          <text x="{{$c.CenterX}}" y="{{$c.CenterY}}" text-anchor="middle" class="fill-slate-500 text-sm dark:fill-slate-400">No deployments into {{.Tier}} in the {{.WindowLabel}}</text>
+          {{- end}}
+        </svg>
+        </div>
+        <details class="mt-3 text-xs">
+          <summary class="cursor-pointer text-slate-500 select-none hover:text-slate-700 dark:text-slate-400 dark:hover:text-slate-200">Show data table</summary>
+          <div class="mt-2 max-h-64 overflow-auto rounded-lg border border-slate-200 dark:border-slate-800">
+            <table class="w-full text-left tabular-nums">
+              <thead class="sticky top-0 bg-slate-50 text-slate-500 dark:bg-slate-900 dark:text-slate-400">
+                <tr><th class="px-3 py-1.5 font-medium">Period (UTC)</th><th class="px-3 py-1.5 text-right font-medium">Succeeded</th><th class="px-3 py-1.5 text-right font-medium">Failed</th><th class="px-3 py-1.5 text-right font-medium">Being verified</th><th class="px-3 py-1.5 text-right font-medium">Rollbacks</th></tr>
+              </thead>
+              <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
+                {{- range $c.Bars}}
+                <tr><td class="px-3 py-1.5 whitespace-nowrap">{{.Range}}</td><td class="px-3 py-1.5 text-right">{{.Bucket.Succeeded}}</td><td class="px-3 py-1.5 text-right">{{.Bucket.Failed}}</td><td class="px-3 py-1.5 text-right">{{.Bucket.Pending}}</td><td class="px-3 py-1.5 text-right">{{.Bucket.Rollbacks}}</td></tr>
+                {{- end}}
+              </tbody>
+            </table>
+          </div>
+        </details>
+      </figure>
+
+      <section class="rounded-xl border border-slate-200 bg-white p-4 shadow-xs dark:border-slate-800 dark:bg-slate-900" aria-labelledby="breakdown-title">
+        <h2 id="breakdown-title" class="text-sm font-semibold">Breakdown</h2>
+        <p class="text-xs text-slate-500 dark:text-slate-400">Deployments into {{.Tier}} in this window</p>
+        <dl class="mt-3 divide-y divide-slate-100 text-sm dark:divide-slate-800">
+          <div class="flex items-center justify-between py-1.5"><dt class="text-slate-600 dark:text-slate-300">Succeeded</dt><dd class="font-medium tabular-nums">{{.DORA.Succeeded}}</dd></div>
+          <div class="flex items-center justify-between py-1.5"><dt class="text-slate-600 dark:text-slate-300">Failed</dt><dd class="font-medium tabular-nums">{{.DORA.Failed}}</dd></div>
+          <div class="flex items-center justify-between py-1.5"><dt class="text-slate-600 dark:text-slate-300">Being verified</dt><dd class="font-medium tabular-nums">{{.DORA.Pending}}</dd></div>
+          <div class="flex items-center justify-between py-1.5"><dt class="text-slate-600 dark:text-slate-300">Restored failures</dt><dd class="font-medium tabular-nums">{{.DORA.Restored}}{{if .DORA.Unrestored}} <span class="text-xs font-normal text-red-700 dark:text-red-400">({{.DORA.Unrestored}} open)</span>{{end}}</dd></div>
+        </dl>
+        <h3 class="mt-4 text-xs font-semibold tracking-wide text-slate-500 uppercase dark:text-slate-400">By trigger</h3>
+        <dl class="mt-1 divide-y divide-slate-100 text-sm dark:divide-slate-800">
+          {{- range .Triggers}}
+          <div class="flex items-center justify-between py-1.5"><dt class="text-slate-600 dark:text-slate-300">{{.Label}}</dt><dd class="font-medium tabular-nums">{{.Count}}</dd></div>
+          {{- end}}
+        </dl>
+      </section>
+    </div>
+
+    <section class="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-xs dark:border-slate-800 dark:bg-slate-900" aria-labelledby="recent-title">
+      <div class="flex items-baseline justify-between border-b border-slate-200 px-4 py-2.5 dark:border-slate-800">
+        <h2 id="recent-title" class="text-sm font-semibold">Recent deployments into {{.Tier}}</h2>
+        {{- if .RecentMore}}<span class="text-xs text-slate-500 dark:text-slate-400">latest {{len .Recent}}; {{.RecentMore}} older not shown</span>{{end}}
+      </div>
+      <div class="overflow-x-auto">
+        <table class="w-full text-left text-sm">
+          <thead class="border-b border-slate-200 bg-slate-50 text-xs font-medium tracking-wide text-slate-500 uppercase dark:border-slate-800 dark:bg-slate-900/60 dark:text-slate-400">
+            <tr>
+              <th class="px-4 py-2.5">Time</th>
+              <th class="px-4 py-2.5">Object</th>
+              <th class="px-4 py-2.5">Cluster</th>
+              <th class="px-4 py-2.5">Version</th>
+              <th class="px-4 py-2.5">Trigger</th>
+              <th class="px-4 py-2.5">By</th>
+              <th class="px-4 py-2.5">Result</th>
+              <th class="px-4 py-2.5 text-right">Lead time</th>
+            </tr>
+          </thead>
+          <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
+            {{- range .Recent}}
+            <tr class="align-top">
+              <td class="px-4 py-2.5 font-mono text-xs whitespace-nowrap text-slate-500 dark:text-slate-400" title="{{timestamp .Time}}">{{ago .Time}} ago</td>
+              <td class="px-4 py-2.5 whitespace-nowrap">
+                {{- if .DrawerURL}}
+                <button type="button" class="text-left hover:text-indigo-600 dark:hover:text-indigo-400" hx-get="{{.DrawerURL}}" hx-target="#drawer" hx-swap="innerHTML">
+                {{- else}}<span>{{end}}
+                  <span class="mr-1 rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] text-slate-600 dark:bg-slate-800 dark:text-slate-300">{{.Kind}}</span>
+                  <span class="font-medium"><span class="text-slate-500 dark:text-slate-400">{{.Namespace}}/</span>{{.Name}}</span>
+                {{- if .DrawerURL}}</button>{{else}}</span>{{end}}
+              </td>
+              <td class="px-4 py-2.5 font-mono text-xs">{{.Cluster}}</td>
+              <td class="px-4 py-2.5 font-mono text-xs whitespace-nowrap">{{with .PreviousVersion}}<span class="text-slate-500 dark:text-slate-400">{{.}}</span> <span class="text-slate-400" aria-label="to">→</span> {{end}}<span class="font-medium">{{.Version}}</span></td>
+              <td class="px-4 py-2.5"><span class="rounded-full px-2 py-0.5 text-xs font-medium ring-1 ring-inset {{.TriggerCl}}">{{.Trigger}}</span></td>
+              <td class="px-4 py-2.5 text-xs text-slate-600 dark:text-slate-300">{{.By}}</td>
+              <td class="px-4 py-2.5">
+                <span class="rounded-full px-2 py-0.5 text-xs font-medium whitespace-nowrap ring-1 ring-inset {{.ResultCl}}"{{with .Message}} title="{{.}}"{{end}}>{{.Result}}</span>
+                {{- with .RestoredIn}}<div class="mt-1 text-[11px] whitespace-nowrap text-slate-500 dark:text-slate-400">restored in {{.}}</div>{{end}}
+              </td>
+              <td class="px-4 py-2.5 text-right font-mono text-xs whitespace-nowrap tabular-nums">{{or .LeadTime "—"}}</td>
+            </tr>
+            {{- else}}
+            <tr><td colspan="8" class="px-4 py-8 text-center text-sm text-slate-500">No deployments into {{$.Tier}} in this window.</td></tr>
+            {{- end}}
+          </tbody>
+        </table>
+      </div>
+    </section>
+    {{- end}}
+  </main>
+{{- template "chrome-foot" .}}
+{{- end}}
+
+{{define "insights-empty" -}}
+<div class="flex flex-col items-center justify-center gap-3 rounded-xl border border-dashed border-slate-300 bg-white px-6 py-16 text-center dark:border-slate-700 dark:bg-slate-900">
+  <svg viewBox="0 0 24 24" class="size-10 text-slate-300 dark:text-slate-600" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <path d="M3 3v18h18"/><path d="M7 15v2"/><path d="M11 11v6"/><path d="M15 8v9"/><path d="M19 5v12"/>
+  </svg>
+  <h2 class="text-sm font-semibold">No delivery data yet</h2>
+  <p class="max-w-md text-sm text-slate-500 dark:text-slate-400">{{.}}</p>
+</div>
+{{- end}}
