@@ -143,6 +143,9 @@ func TestEnvironmentTagBumpsAreClassifiedByTheirLabels(t *testing.T) {
 		{"6.8.0", "6.7.1", "digest"}, // back to an older chart: still another artifact
 		{"6.8.0", "6.8.0", "digest"}, // the same version pushed again
 		{"main@sha1:3ea6de0", "main@sha1:0463e1b", "digest"},
+		// flux push artifact --revision 1.3.0@sha1:<git sha> labels the version with its commit
+		{"1.1.0@sha1:0463e1b", "1.3.0@sha1:451484e", "minor"},
+		{"1.2.0@sha1:defc921", "1.2.0@sha1:0dd4d1d", "digest"},
 	}
 	for _, tt := range tests {
 		got := classifyLabeled("staging", "dev2", "sha256:a", "sha256:b", tt.curLabel, tt.candLabel)

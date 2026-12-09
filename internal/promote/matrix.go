@@ -394,7 +394,10 @@ func freezeExempt(ctx context.Context, st *store.Store, k flux.Kind, namespace, 
 func classifyLabeled(curVer, candVer, curDig, candDig, curLabel, candLabel string) string {
 	bump := ClassifyBump(curVer, candVer, curDig, candDig)
 	if bump == "digest" && curLabel != curVer && candLabel != candVer && curLabel != "" && candLabel != "" {
-		if b := ClassifyBump(curLabel, candLabel, "", ""); b != "" && b != "digest" {
+		// A label may carry its commit ("1.3.0@sha1:451484e"): compare the versions.
+		curV, _, _ := strings.Cut(curLabel, "@")
+		candV, _, _ := strings.Cut(candLabel, "@")
+		if b := ClassifyBump(curV, candV, "", ""); b != "" && b != "digest" {
 			return b
 		}
 	}
