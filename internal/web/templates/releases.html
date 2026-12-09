@@ -100,8 +100,15 @@
         <span class="size-2 shrink-0 rounded-full {{dotClass .Cell.State}}"></span>
         <span class="truncate font-mono text-lg leading-tight font-semibold tracking-tight hover:text-indigo-600 dark:hover:text-indigo-400"{{if ne .Cell.Label .Cell.Version}} title="tag {{.Cell.Version}}"{{end}}>{{or .Cell.Label "—"}}</span>
       </button>
-      {{- with .Cell.Digest}}<p class="mt-0.5 font-mono text-[10px] text-slate-400">{{shortRev .}}</p>{{end}}
-      {{- with .Cell.GatePendingDigest}}<p class="font-mono text-[10px] text-violet-600 dark:text-violet-400" title="Pending digest waiting in registry">next {{shortRev .}}</p>{{end}}
+      {{- if or .Cell.Commit .Cell.Digest}}
+      <p class="mt-0.5 flex flex-wrap items-center gap-x-1.5 font-mono text-[10px] text-slate-400">
+        {{- with .Cell.Commit}}<span class="rounded bg-slate-100 px-1 text-slate-600 dark:bg-slate-800 dark:text-slate-300" title="Git commit (org.opencontainers.image.revision)">commit {{shortRev .}}</span>{{end}}
+        {{- with .Cell.Digest}}<span title="Per-cluster OCI artifact digest">{{shortRev .}}</span>{{end}}
+      </p>
+      {{- end}}
+      {{- if or .Cell.GatePendingCommit .Cell.GatePendingDigest}}
+      <p class="mt-0.5 font-mono text-[10px] text-violet-600 dark:text-violet-400" title="Pending build waiting in registry">next {{with .Cell.GatePendingCommit}}commit {{shortRev .}} · {{end}}{{with .Cell.GatePendingDigest}}{{shortRev .}}{{end}}</p>
+      {{- end}}
       {{- with .Targets}}
       <div class="mt-2 flex flex-wrap gap-1">{{range .}}<span class="chip chip-slate px-1.5 text-[10px]">→ {{.}}</span>{{end}}</div>
       {{- end}}

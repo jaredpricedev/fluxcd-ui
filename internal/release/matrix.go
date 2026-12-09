@@ -76,6 +76,13 @@ func (s *Service) AnnotateMatrix(ctx context.Context, m *promote.Matrix) {
 			c.Pipeline = ref.Pipeline.Name
 			c.Behind, c.BumpType, c.PromoteFrom, c.PromoteVer, c.PromoteLabel, c.PromoteDig = false, "", "", "", "", ""
 			if ref.Index == 0 {
+				if row.KindID == "ocirepositories" {
+					if cl, ok := s.Clusters.Get(c.Cluster); ok && cl.Store != nil {
+						if info, err := cl.Store.OCIRepo(ctx, row.Namespace, row.Name); err == nil {
+							c.Commit = info.RevisionMeta
+						}
+					}
+				}
 				continue
 			}
 			c.AutoPromote = ref.Stage().AutoPromote
@@ -85,6 +92,7 @@ func (s *Service) AnnotateMatrix(ctx context.Context, m *promote.Matrix) {
 			if ref.Stage().Mode == ModeFreezeGate && row.KindID == "ocirepositories" {
 				if toCl, ok := s.Clusters.Get(c.Cluster); ok && toCl.Store != nil {
 					if toInfo, err := toCl.Store.OCIRepo(ctx, row.Namespace, row.Name); err == nil {
+						c.Commit = toInfo.RevisionMeta
 						if toInfo.GateHold != nil {
 							c.GateHeld = true
 							c.GateState = toInfo.GateHold.State
@@ -102,6 +110,7 @@ func (s *Service) AnnotateMatrix(ctx context.Context, m *promote.Matrix) {
 						}
 						eval := s.evalGatePending(ctx, toCl, toInfo, srcInfo, ref.Stage(), gateRecords[stageKey(row.Key, c.Cluster)])
 						c.GatePendingDigest = eval.pendingDigest
+						c.GatePendingCommit = eval.pendingCommit
 						if eval.pending {
 							ver := cmp.Or(toInfo.Version, toInfo.Tag, "1.0.0")
 							dig := eval.pendingDigest

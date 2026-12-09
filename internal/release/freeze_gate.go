@@ -454,6 +454,7 @@ func (s *Service) finishGateRelease(ctx context.Context, toCl *cluster.Cluster, 
 type gateEval struct {
 	pending       bool
 	pendingDigest string
+	pendingCommit string
 	waitReason    string
 	usedHead      bool
 }
@@ -488,12 +489,12 @@ func (s *Service) evalGatePending(ctx context.Context, toCl *cluster.Cluster, to
 			})
 		}
 		if srcInfo == nil {
-			return gateEval{pending: true, pendingDigest: head.Digest, usedHead: true, waitReason: "backup cluster unavailable"}
+			return gateEval{pending: true, pendingDigest: head.Digest, pendingCommit: head.Revision, usedHead: true, waitReason: "backup cluster unavailable"}
 		}
 		// Exact commit correlation when org.opencontainers.image.revision is present.
 		if srcInfo.RevisionMeta != "" && head.Revision != "" && srcInfo.RevisionMeta != head.Revision {
 			return gateEval{
-				pending: true, pendingDigest: head.Digest, usedHead: true,
+				pending: true, pendingDigest: head.Digest, pendingCommit: head.Revision, usedHead: true,
 				waitReason: fmt.Sprintf("waiting for backup: primary commit %s differs from backup commit %s", flux.ShortRevision(head.Revision), flux.ShortRevision(srcInfo.RevisionMeta)),
 			}
 		}
@@ -504,7 +505,7 @@ func (s *Service) evalGatePending(ctx context.Context, toCl *cluster.Cluster, to
 		}
 		if !primaryTS.IsZero() && !srcInfo.LastUpdateTime.IsZero() && primaryTS.After(srcInfo.LastUpdateTime.Add(skew)) {
 			return gateEval{
-				pending: true, pendingDigest: head.Digest, usedHead: true,
+				pending: true, pendingDigest: head.Digest, pendingCommit: head.Revision, usedHead: true,
 				waitReason: "waiting for backup: primary has a newer build than backup",
 			}
 		}
@@ -512,11 +513,11 @@ func (s *Service) evalGatePending(ctx context.Context, toCl *cluster.Cluster, to
 		// backup pulled its artifact (+ skew), wait for backup to pull the new build.
 		if rec.ObservedPrimaryDigest != "" && rec.ObservedPrimaryDigest != head.Digest && !srcInfo.LastUpdateTime.IsZero() && observedAt.After(srcInfo.LastUpdateTime.Add(skew)) {
 			return gateEval{
-				pending: true, pendingDigest: head.Digest, usedHead: true,
+				pending: true, pendingDigest: head.Digest, pendingCommit: head.Revision, usedHead: true,
 				waitReason: "waiting for backup: primary tag changed while backup was soaking",
 			}
 		}
-		return gateEval{pending: true, pendingDigest: head.Digest, usedHead: true}
+		return gateEval{pending: true, pendingDigest: head.Digest, pendingCommit: head.Revision, usedHead: true}
 	}
 
 	// Path B: Backup-driven fallback (no OCI registry credentials or HEAD unavailable).

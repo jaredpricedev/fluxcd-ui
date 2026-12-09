@@ -429,7 +429,11 @@ func (s *Server) transition(r *http.Request, rel *release.Service, row promote.M
 		t.Kind, t.Label, t.Detail = "verifying", "Verifying", c.RolloutNote
 	case c.GateHeld:
 		t.Kind, t.Label = "idle-gate", "Gate closed"
-		t.Detail = "no newer build in the registry"
+		if c.Commit != "" && upstream != nil && upstream.Commit == c.Commit {
+			t.Detail = "in sync · commit " + flux.ShortRevision(c.Commit)
+		} else {
+			t.Detail = "in sync · no newer build in registry"
+		}
 	case upstream == nil:
 		t.Kind, t.Label = "solo", "Only here"
 		t.Detail = "no earlier stage runs it"

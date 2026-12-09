@@ -29,6 +29,7 @@ type Cell struct {
 	Version      string // SemVer / tag e.g. "6.15.0"
 	Label        string // what to show for the version (see DisplayVersion)
 	Digest       string // sha256:... when available
+	Commit       string // org.opencontainers.image.revision when available
 	Revision     string // full Flux revision
 	RefSpec      string // configured ref e.g. "semver 6.x" or "tag staging"
 	OCIURL       string // oci://ghcr.io/org/app
@@ -54,6 +55,7 @@ type Cell struct {
 	GateHeld          bool   // OCIRepository is managed by a freeze-gate hold
 	GateState         string // "held" or "releasing"
 	GatePendingDigest string // newer digest waiting in registry (from OCI HEAD)
+	GatePendingCommit string // org.opencontainers.image.revision of pending digest, when available
 	GateWarning       string // e.g. controller owns spec.suspend in managedFields
 }
 
