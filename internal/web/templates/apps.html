@@ -10,14 +10,14 @@
     </section>
 
     <form id="apps-filters" action="/apps" method="get" class="card flex flex-wrap items-center gap-3 p-3"
-          hx-get="/apps" hx-target="#apps-results" hx-select="#apps-results" hx-swap="outerHTML" hx-push-url="true"
-          hx-trigger="input changed delay:250ms from:#apps-q, change" hx-disinherit="*">
+          hx-get="/apps" hx-target="#apps-results" hx-select="#apps-results" hx-select-oob="#apps-chips" hx-swap="outerHTML" hx-push-url="true"
+          hx-trigger="input changed delay:250ms from:#q, change" hx-disinherit="*">
       <label class="relative min-w-56 flex-1 sm:max-w-sm">
         <span class="sr-only">Search apps</span>
         <span class="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-slate-400">{{template "icon" "search"}}</span>
         <input id="q" name="q" type="search" value="{{.Query}}" placeholder="Search apps, versions, clusters…" autocomplete="off" spellcheck="false" class="input w-full pl-9" data-apps-q>
       </label>
-      <div class="flex flex-wrap items-center gap-1" role="radiogroup" aria-label="Health">
+      <div id="apps-chips" class="flex flex-wrap items-center gap-1" role="radiogroup" aria-label="Health">
         {{- template "apps-chip" (chipData "health" "" "All" (index $.Counts "all") $.Health)}}
         {{- template "apps-chip" (chipData "health" "failing" "Failing" (index $.Counts "failing") $.Health)}}
         {{- template "apps-chip" (chipData "health" "progressing" "Progressing" (index $.Counts "progressing") $.Health)}}

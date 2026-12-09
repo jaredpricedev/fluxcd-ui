@@ -57,7 +57,7 @@ type homePage struct {
 
 func (s *Server) buildHome(r *http.Request) homeData {
 	ctx := r.Context()
-	f := s.buildFleet(ctx)
+	f := s.buildFleetWithControllers(ctx)
 	m := s.buildMatrix(r)
 	lanes := s.buildLanes(r, m, f)
 	h := homeData{Fleet: f, Lanes: len(lanes), Actions: s.opts.Actions, Generated: time.Now()}
@@ -311,7 +311,24 @@ func (s *Server) handleApp(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	names := map[string]bool{}
+	for _, d := range a.Deployments {
+		names[d.KindID+"/"+d.Namespace+"/"+d.Name] = true
+		if d.SourceName != "" {
+			names[kindIDOf(d.SourceKind)+"/"+d.SourceNS+"/"+d.SourceName] = true
+		}
+	}
 	m := s.buildMatrix(r)
+	if m != nil && len(m.Rows) > 0 {
+		filtered := *m
+		filtered.Rows = nil
+		for _, row := range m.Rows {
+			if names[row.Key] || f.namer.key(row.Name) == a.Key {
+				filtered.Rows = append(filtered.Rows, row)
+			}
+		}
+		m = &filtered
+	}
 	lanes := s.buildLanes(r, m, f)
 	p := appPage{navPage: s.buildNav(r, "apps"), App: a, Actions: s.opts.Actions}
 	p.Lane = laneFor(lanes, a.Key)
@@ -322,14 +339,6 @@ func (s *Server) handleApp(w http.ResponseWriter, r *http.Request) {
 	}
 	ref := store.ObjectRef{Kind: "OCIRepository", Namespace: "flux-system"}
 	p.CanPromote = s.opts.Actions && s.allowed(r, authz.VerbPromote, ref)
-
-	names := map[string]bool{}
-	for _, d := range a.Deployments {
-		names[d.KindID+"/"+d.Namespace+"/"+d.Name] = true
-		if d.SourceName != "" {
-			names[kindIDOf(d.SourceKind)+"/"+d.SourceNS+"/"+d.SourceName] = true
-		}
-	}
 	if rel := s.opts.Release; rel != nil && rel.History != nil {
 		deps, _ := rel.History.List(ctx)
 		// Newest first, as History.List returns them.

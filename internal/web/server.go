@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -116,6 +117,11 @@ type Options struct {
 	Notifier *notify.Notifier
 }
 
+type cachedControllers struct {
+	ctrls   []store.ControllerStatus
+	fetched time.Time
+}
+
 // Server is the HTTP handler of the UI.
 type Server struct {
 	backend   Backend
@@ -127,6 +133,9 @@ type Server struct {
 	heartbeat time.Duration
 	mux       *http.ServeMux
 	handler   http.Handler
+
+	ctrlMu    sync.Mutex
+	ctrlCache map[string]cachedControllers
 }
 
 // New returns a Server reading objects from backend and change notifications

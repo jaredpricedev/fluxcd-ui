@@ -10,7 +10,7 @@
 {{define "home-page" -}}
 {{- template "page-shell-open" .}}
   <main class="mx-auto max-w-screen-2xl px-4 py-6 sm:px-6">
-    <div id="home-body" hx-get="/fragments/home" hx-trigger="sse:changed throttle:3s, sse:events throttle:5s, every 30s" hx-swap="innerHTML" hx-disinherit="*">
+    <div id="home-body" hx-get="/fragments/home" hx-trigger="sse:changed throttle:3s, sse:events throttle:5s, every 30s [!document.hidden]" hx-swap="innerHTML" hx-disinherit="*">
       {{- template "home-body" .}}
     </div>
   </main>
@@ -197,7 +197,7 @@
             </li>
             {{- end}}
           </ul>
-          {{- if gt (.More 4) 0}}<a href="/apps?target={{if .Local}}{{.Name}}{{else}}{{.Name}}{{end}}" class="mt-1 inline-block px-1.5 text-[11px] font-medium text-indigo-600 hover:underline dark:text-indigo-400">+{{.More 4}} more →</a>{{end}}
+          {{- if gt (.More 4) 0}}<a href="/apps?target={{.Name}}" class="mt-1 inline-block px-1.5 text-[11px] font-medium text-indigo-600 hover:underline dark:text-indigo-400">+{{.More 4}} more →</a>{{end}}
           {{- else}}
           <p class="mt-2.5 text-xs text-slate-400">Declared, nothing deployed yet.</p>
           {{- end}}

@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -362,8 +363,44 @@ func (s *Server) fleetSources() []fleetSource {
 	return out
 }
 
-// buildFleet gathers the fleet from every cluster's cache.
+// buildFleet gathers the fleet from every cluster's cache without making live
+// Kubernetes API calls (used by /apps, /apps/{app}, /promotions, /api/palette).
 func (s *Server) buildFleet(ctx context.Context) *fleet {
+	return s.buildFleetOpts(ctx, false)
+}
+
+// buildFleetWithControllers gathers the fleet and enriches each cluster with
+// cached (10s TTL) Flux controller health fetched in parallel (used by /).
+func (s *Server) buildFleetWithControllers(ctx context.Context) *fleet {
+	return s.buildFleetOpts(ctx, true)
+}
+
+func (s *Server) cachedControllerHealth(ctx context.Context, clusterName string, wb workloadBackend) ([]store.ControllerStatus, bool) {
+	const ttl = 10 * time.Second
+	now := time.Now()
+	s.ctrlMu.Lock()
+	if s.ctrlCache != nil {
+		if entry, ok := s.ctrlCache[clusterName]; ok && now.Sub(entry.fetched) < ttl {
+			s.ctrlMu.Unlock()
+			return entry.ctrls, true
+		}
+	}
+	s.ctrlMu.Unlock()
+
+	ctrls, err := wb.ControllerHealth(ctx)
+	if err != nil {
+		return nil, false
+	}
+	s.ctrlMu.Lock()
+	if s.ctrlCache == nil {
+		s.ctrlCache = map[string]cachedControllers{}
+	}
+	s.ctrlCache[clusterName] = cachedControllers{ctrls: ctrls, fetched: time.Now()}
+	s.ctrlMu.Unlock()
+	return ctrls, true
+}
+
+func (s *Server) buildFleetOpts(ctx context.Context, withControllers bool) *fleet {
 	srcs := s.fleetSources()
 	f := &fleet{byKey: map[string]*fleetApp{}, namer: newAppNamer(srcs)}
 	var deps []*appDeployment
@@ -460,21 +497,34 @@ func (s *Server) buildFleet(ctx context.Context) *fleet {
 				workloads[cmp.Or(t.Connected, t.Name)] = true
 			}
 		}
-		if wb, ok := src.Backend.(workloadBackend); ok && fc.Reachable {
-			if ctrls, err := wb.ControllerHealth(ctx); err == nil {
-				fc.Controllers = ctrls
-				for _, c := range ctrls {
-					if c.Healthy {
-						fc.CtrlReady++
-					}
-					if fc.FluxVersion == "" && c.Version != "" {
-						fc.FluxVersion = c.Version
-					}
-				}
-			}
-		}
 		f.Health.merge(fc.Health)
 		f.Objects += fc.Objects
+	}
+	if withControllers {
+		var wg sync.WaitGroup
+		for i, src := range srcs {
+			fc := f.Clusters[i]
+			wb, ok := src.Backend.(workloadBackend)
+			if !ok || !fc.Reachable {
+				continue
+			}
+			wg.Add(1)
+			go func(fc *fleetCluster, name string, wb workloadBackend) {
+				defer wg.Done()
+				if ctrls, ok := s.cachedControllerHealth(ctx, name, wb); ok {
+					fc.Controllers = ctrls
+					for _, c := range ctrls {
+						if c.Healthy {
+							fc.CtrlReady++
+						}
+						if fc.FluxVersion == "" && c.Version != "" {
+							fc.FluxVersion = c.Version
+						}
+					}
+				}
+			}(fc, src.Info.Name, wb)
+		}
+		wg.Wait()
 	}
 	f.Workloads = len(workloads)
 

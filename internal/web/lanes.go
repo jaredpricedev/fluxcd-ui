@@ -113,6 +113,7 @@ func (s *Server) buildLanes(r *http.Request, m *promote.Matrix, f *fleet) []*lan
 	for _, ci := range m.Clusters {
 		infos[ci.Name] = ci
 	}
+	idx := indexFleetDeployments(f)
 	var lanes []*lane
 	var namer *appNamer
 	for _, row := range m.Rows {
@@ -156,7 +157,7 @@ func (s *Server) buildLanes(r *http.Request, m *promote.Matrix, f *fleet) []*lan
 			if pl != nil {
 				ls.Stage = &pl.Stages[i]
 			}
-			for _, d := range s.laneDeployments(f, row, name) {
+			for _, d := range idx.forRow(row, name) {
 				appKey = cmp.Or(appKey, d.App)
 				where := d.TargetName
 				if d.Local {
@@ -187,25 +188,59 @@ func (s *Server) buildLanes(r *http.Request, m *promote.Matrix, f *fleet) []*lan
 	return lanes
 }
 
-// laneDeployments are the app deployments of a matrix row in a cluster: the
-// HelmRelease itself, or what deploys from the OCIRepository.
-func (s *Server) laneDeployments(f *fleet, row promote.MatrixRow, clusterName string) []*appDeployment {
-	if f == nil {
-		return nil
+type deploymentIndex struct {
+	byObj    map[string][]*appDeployment
+	bySource map[string][]*appDeployment
+}
+
+func indexFleetDeployments(f *fleet) deploymentIndex {
+	idx := deploymentIndex{
+		byObj:    map[string][]*appDeployment{},
+		bySource: map[string][]*appDeployment{},
 	}
-	var out []*appDeployment
+	if f == nil {
+		return idx
+	}
 	for _, a := range f.Apps {
 		for _, d := range a.Deployments {
-			if d.Cluster != clusterName {
-				continue
-			}
-			if d.KindID == row.KindID && d.Namespace == row.Namespace && d.Name == row.Name ||
-				d.SourceKind == row.Kind && d.SourceNS == row.Namespace && d.SourceName == row.Name {
-				out = append(out, d)
+			objKey := d.Cluster + "|" + d.KindID + "|" + d.Namespace + "|" + d.Name
+			idx.byObj[objKey] = append(idx.byObj[objKey], d)
+			if d.SourceName != "" {
+				srcKey := d.Cluster + "|" + d.SourceKind + "|" + d.SourceNS + "|" + d.SourceName
+				idx.bySource[srcKey] = append(idx.bySource[srcKey], d)
 			}
 		}
 	}
+	return idx
+}
+
+func (idx deploymentIndex) forRow(row promote.MatrixRow, clusterName string) []*appDeployment {
+	objKey := clusterName + "|" + row.KindID + "|" + row.Namespace + "|" + row.Name
+	srcKey := clusterName + "|" + row.Kind + "|" + row.Namespace + "|" + row.Name
+	a := idx.byObj[objKey]
+	b := idx.bySource[srcKey]
+	if len(a) == 0 {
+		return b
+	}
+	if len(b) == 0 {
+		return a
+	}
+	out := make([]*appDeployment, 0, len(a)+len(b))
+	out = append(out, a...)
+	for _, d := range b {
+		if !slices.Contains(out, d) {
+			out = append(out, d)
+		}
+	}
 	return out
+}
+
+func formatSoakProgress(healthy, soak time.Duration) string {
+	rounded := healthy.Round(time.Second)
+	if soak >= 5*time.Minute {
+		rounded = healthy.Round(time.Minute)
+	}
+	return release.FormatDuration(rounded) + " of " + release.FormatDuration(soak)
 }
 
 func (s *Server) transition(r *http.Request, rel *release.Service, row promote.MatrixRow, c promote.Cell, st *release.Stage, prev []laneStage) *laneTransition {
@@ -237,7 +272,27 @@ func (s *Server) transition(r *http.Request, rel *release.Service, row promote.M
 	case c.GateHeld && c.Behind:
 		t.Kind, t.Label = "held", "New build held at gate"
 		t.Detail = "pending " + shortDigestLabel(c.GatePendingDigest)
+		if c.StageNote != "" {
+			t.Detail = c.StageNote
+		}
 		t.PreviewURL = previewURL(row, c.PromoteFrom, c.Cluster)
+		soakMet := true
+		if rel != nil && t.SoakDur > 0 && c.PromoteFrom != "" {
+			srcName := row.Name
+			if st != nil {
+				srcName = st.SourceName(row.Name)
+			}
+			if healthy, ok := rel.SoakProgress(r.Context(), row.KindID, row.Namespace, srcName, c.PromoteFrom, c.PromoteVer, ""); ok {
+				clamped := min(healthy, t.SoakDur)
+				t.SoakPct = int(clamped * 100 / t.SoakDur)
+				t.SoakText = formatSoakProgress(clamped, t.SoakDur)
+				soakMet = healthy >= t.SoakDur
+			}
+		}
+		t.Ready = soakMet
+		if !soakMet {
+			t.Label = "Soaking in " + c.PromoteFrom
+		}
 	case c.Behind && c.Frozen:
 		t.Kind, t.Label = "frozen", "Frozen"
 		t.Detail = c.PromoteLabel + " waits for the freeze to end"
@@ -245,15 +300,12 @@ func (s *Server) transition(r *http.Request, rel *release.Service, row promote.M
 	case c.Behind:
 		t.PreviewURL = previewURL(row, c.PromoteFrom, c.Cluster)
 		soakMet := true
-		if rel != nil && t.SoakDur > 0 {
-			if plan, err := rel.Plan(r.Context(), row.KindID, row.Namespace, row.Name, c.PromoteFrom, c.Cluster); err == nil {
-				g := rel.Gate(r.Context(), plan)
-				if g.Soak() > 0 {
-					healthy := min(g.HealthyFor, g.Soak())
-					t.SoakPct = int(healthy * 100 / g.Soak())
-					t.SoakText = release.FormatDuration(healthy.Round(time.Minute)) + " of " + release.FormatDuration(g.Soak())
-					soakMet = g.SoakMet()
-				}
+		if rel != nil && t.SoakDur > 0 && c.PromoteFrom != "" {
+			if healthy, ok := rel.SoakProgress(r.Context(), row.KindID, row.Namespace, row.Name, c.PromoteFrom, c.PromoteVer, c.PromoteDig); ok {
+				clamped := min(healthy, t.SoakDur)
+				t.SoakPct = int(clamped * 100 / t.SoakDur)
+				t.SoakText = formatSoakProgress(clamped, t.SoakDur)
+				soakMet = healthy >= t.SoakDur
 			}
 		}
 		t.Ready = soakMet

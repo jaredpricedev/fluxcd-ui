@@ -187,6 +187,32 @@ func roundDur(d time.Duration) string {
 	}
 }
 
+// SoakProgress returns how long version@digest has been healthy in clusterName,
+// using the controller's cached observation in O(1) when available and falling
+// back to a direct ReleaseStatus check (without building a full promotion plan).
+func (s *Service) SoakProgress(ctx context.Context, kindID, ns, name, clusterName, version, digest string) (time.Duration, bool) {
+	if s == nil || clusterName == "" {
+		return 0, false
+	}
+	key := stageKey(kindID+"/"+ns+"/"+name, clusterName)
+	want := artifactKey(version, digest)
+	s.ctl.mu.Lock()
+	prev, seen := s.ctl.health[key]
+	s.ctl.mu.Unlock()
+	matched := seen && (prev.artifact == want || (digest == "" && strings.HasPrefix(prev.artifact, version+"@")))
+	if matched {
+		if prev.since.IsZero() {
+			return 0, true
+		}
+		return max(0, s.now().Sub(prev.since)), true
+	}
+	_, healthy, err := s.sourceHealth(ctx, kindID, ns, name, clusterName, version, digest)
+	if err != nil {
+		return 0, false
+	}
+	return healthy, true
+}
+
 // sourceHealth reports how long version has been healthy in cluster.
 func (s *Service) sourceHealth(ctx context.Context, kindID, ns, name, clusterName, version, digest string) (store.ReleaseStatus, time.Duration, error) {
 	cl, ok := s.Clusters.Get(clusterName)
