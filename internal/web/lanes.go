@@ -65,18 +65,18 @@ func (s laneStage) Source() bool { return s.Transition == nil }
 type laneTransition struct {
 	// Kind is one of: synced, drift, promote, auto, soak, approval-needed,
 	// awaiting, held, idle-gate, frozen, blocked, verifying, absent.
-	Kind       string
-	Label      string
-	Detail     string
+	Kind           string
+	Label          string
+	Detail         string
 	SoakPct        int
 	SoakText       string
 	SoakElapsedSec int
 	SoakTotalSec   int
 	PreviewURL     string
-	Auto       bool
-	Approval   bool
-	Gate       bool
-	SoakDur    time.Duration
+	Auto           bool
+	Approval       bool
+	Gate           bool
+	SoakDur        time.Duration
 	// Ready reports that the version passed its soak: a promotion now is
 	// not refused for it.
 	Ready bool
