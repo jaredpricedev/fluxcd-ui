@@ -1,5 +1,81 @@
 // Small, zero-dependency client-side behaviors; everything else is driven by htmx.
 (() => {
+  // --- Visibility-aware SSE wrapper ---
+  // Plain HTTP/1.1 browsers cap connections at 6 per origin. Keeping EventSource
+  // open in background tabs or across navigations starves clicks and spins forever.
+  // Connect only while the tab is visible and close immediately on hide/unload.
+  const managedSources = new Set();
+  const createManagedEventSource = (url) => {
+    let real = null;
+    let permanentlyClosed = false;
+    let onopen = null;
+    let onerror = null;
+    const listeners = [];
+
+    const attach = () => {
+      if (real || permanentlyClosed || document.hidden) return;
+      real = new EventSource(url, { withCredentials: true });
+      real.onopen = (e) => { if (onopen) onopen(e); };
+      real.onerror = (e) => {
+        if (real && real.readyState === EventSource.CLOSED) {
+          managedSources.delete(ctrl);
+        }
+        if (onerror) onerror(e);
+      };
+      listeners.forEach(({ type, fn }) => real.addEventListener(type, fn));
+    };
+    const detach = () => {
+      if (!real) return;
+      real.onopen = null;
+      real.onerror = null;
+      real.close();
+      real = null;
+    };
+
+    const proxy = {
+      get readyState() {
+        if (permanentlyClosed) return EventSource.CLOSED;
+        return real ? real.readyState : EventSource.CONNECTING;
+      },
+      set onopen(fn) { onopen = fn; },
+      get onopen() { return onopen; },
+      set onerror(fn) { onerror = fn; },
+      get onerror() { return onerror; },
+      addEventListener(type, fn) {
+        listeners.push({ type, fn });
+        if (real) real.addEventListener(type, fn);
+      },
+      removeEventListener(type, fn) {
+        for (let i = listeners.length - 1; i >= 0; i--) {
+          if (listeners[i].type === type && listeners[i].fn === fn) listeners.splice(i, 1);
+        }
+        if (real) real.removeEventListener(type, fn);
+      },
+      close() {
+        permanentlyClosed = true;
+        detach();
+        managedSources.delete(ctrl);
+      },
+    };
+    const ctrl = { attach, detach };
+    managedSources.add(ctrl);
+    if (!document.hidden) attach();
+    return proxy;
+  };
+  if (window.htmx) {
+    window.htmx.createEventSource = createManagedEventSource;
+  }
+  const closeAllSSE = () => managedSources.forEach((c) => c.detach());
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) closeAllSSE();
+    else managedSources.forEach((c) => c.attach());
+  });
+  window.addEventListener('pagehide', closeAllSSE);
+  window.addEventListener('beforeunload', closeAllSSE);
+  window.addEventListener('pageshow', (e) => {
+    if (e.persisted && !document.hidden) managedSources.forEach((c) => c.attach());
+  });
+
   const clusterParam = () => {
     const c = document.body.dataset.cluster || '';
     return c ? `?cluster=${encodeURIComponent(c)}` : '';
