@@ -1,6 +1,7 @@
 package web
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"net/http"
@@ -112,6 +113,10 @@ type comparePage struct {
 // the Helm values diff of a HelmRelease, to users allowed to inspect it.
 func (s *Server) handleCompare(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
+	if q.Get("kind") == "" && q.Get("ns") == "" && q.Get("name") == "" {
+		s.handleComparePicker(w, r)
+		return
+	}
 	k, ok := flux.KindByID(q.Get("kind"))
 	ns, name := strings.TrimSpace(q.Get("ns")), strings.TrimSpace(q.Get("name"))
 	if !ok || ns == "" || name == "" {
@@ -538,4 +543,64 @@ func (s *Server) handleCompareValues(w http.ResponseWriter, r *http.Request, p c
 	v.Loaded = true
 	v.Diff = store.UnifiedLineDiff(values[0], values[1], compareContext)
 	s.render(w, http.StatusOK, "compare-values", v)
+}
+
+// comparable is an object that runs in several clusters.
+type comparable struct {
+	KindID, Kind, Namespace, Name string
+	Clusters                      []string
+	Versions                      []string
+	Differs                       bool
+}
+
+type comparePickerPage struct {
+	navPage
+	Objects []comparable
+}
+
+// handleComparePicker lists the objects that run in more than one cluster,
+// for /compare without an object.
+func (s *Server) handleComparePicker(w http.ResponseWriter, r *http.Request) {
+	p := comparePickerPage{navPage: s.buildNav(r, "promotions")}
+	byKey := map[string]*comparable{}
+	var order []string
+	for _, src := range s.fleetSources() {
+		if src.Backend == nil {
+			continue
+		}
+		for _, id := range []string{"helmreleases", "kustomizations", "ocirepositories"} {
+			k, _ := flux.KindByID(id)
+			if st := src.Backend.State(id); !st.Installed || !st.Synced {
+				continue
+			}
+			rows, err := src.Backend.List(r.Context(), k)
+			if err != nil {
+				continue
+			}
+			for _, row := range rows {
+				key := id + "/" + row.Namespace + "/" + row.Name
+				c := byKey[key]
+				if c == nil {
+					c = &comparable{KindID: id, Kind: k.GVK.Kind, Namespace: row.Namespace, Name: row.Name}
+					byKey[key] = c
+					order = append(order, key)
+				}
+				c.Clusters = append(c.Clusters, src.Info.Name)
+				v := versionLabel(row.Revision)
+				if !slices.Contains(c.Versions, v) {
+					c.Versions = append(c.Versions, v)
+				}
+			}
+		}
+	}
+	for _, key := range order {
+		if c := byKey[key]; len(c.Clusters) > 1 {
+			c.Differs = len(c.Versions) > 1
+			p.Objects = append(p.Objects, *c)
+		}
+	}
+	slices.SortStableFunc(p.Objects, func(a, b comparable) int {
+		return cmp.Or(boolRank(!a.Differs, !b.Differs), cmp.Compare(a.Name, b.Name), cmp.Compare(a.KindID, b.KindID))
+	})
+	s.render(w, http.StatusOK, "compare-picker", p)
 }

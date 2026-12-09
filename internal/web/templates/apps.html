@@ -1,0 +1,262 @@
+{{define "apps-page" -}}
+{{- template "page-shell-open" .}}
+  <main class="mx-auto max-w-screen-2xl space-y-5 px-4 py-6 sm:px-6">
+    <section class="flex flex-wrap items-end justify-between gap-4">
+      <div>
+        <p class="eyebrow">Apps</p>
+        <h1 class="mt-1 text-2xl font-semibold tracking-tight">Everything you deploy, in every environment</h1>
+        <p class="mt-1 max-w-3xl text-sm text-slate-500 dark:text-slate-400">Kustomizations and HelmReleases grouped by app across management clusters, with the workload cluster each one lands on. Environment suffixes in names (<span class="font-mono">-prod</span>, <span class="font-mono">prod-euw1-</span>) are folded together.</p>
+      </div>
+    </section>
+
+    <form id="apps-filters" action="/apps" method="get" class="card flex flex-wrap items-center gap-3 p-3"
+          hx-get="/apps" hx-target="#apps-results" hx-select="#apps-results" hx-swap="outerHTML" hx-push-url="true"
+          hx-trigger="input changed delay:250ms from:#apps-q, change" hx-disinherit="*">
+      <label class="relative min-w-56 flex-1 sm:max-w-sm">
+        <span class="sr-only">Search apps</span>
+        <span class="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-slate-400">{{template "icon" "search"}}</span>
+        <input id="q" name="q" type="search" value="{{.Query}}" placeholder="Search apps, versions, clusters…" autocomplete="off" spellcheck="false" class="input w-full pl-9" data-apps-q>
+      </label>
+      <div class="flex flex-wrap items-center gap-1" role="radiogroup" aria-label="Health">
+        {{- template "apps-chip" (chipData "health" "" "All" (index $.Counts "all") $.Health)}}
+        {{- template "apps-chip" (chipData "health" "failing" "Failing" (index $.Counts "failing") $.Health)}}
+        {{- template "apps-chip" (chipData "health" "progressing" "Progressing" (index $.Counts "progressing") $.Health)}}
+        {{- template "apps-chip" (chipData "health" "drift" "Drifting" (index $.Counts "drift") $.Health)}}
+        {{- template "apps-chip" (chipData "health" "inflight" "In flight" (index $.Counts "inflight") $.Health)}}
+        {{- template "apps-chip" (chipData "health" "suspended" "Suspended" (index $.Counts "suspended") $.Health)}}
+      </div>
+      <div class="ml-auto flex flex-wrap items-center gap-2">
+        <label><span class="sr-only">Layer</span>
+          <select name="layer" class="input py-1 text-xs">
+            <option value="">Apps &amp; platform</option>
+            <option value="apps"{{if eq .Layer "apps"}} selected{{end}}>Apps only</option>
+            <option value="platform"{{if eq .Layer "platform"}} selected{{end}}>Platform only</option>
+          </select>
+        </label>
+        <label><span class="sr-only">Runs on</span>
+          <select name="target" class="input py-1 text-xs">
+            <option value="">Every cluster</option>
+            {{- range .ClusterNames}}<option value="{{.}}"{{if eq . $.Target}} selected{{end}}>{{.}} (mgmt)</option>{{end}}
+            {{- range .Targets}}{{if not (has $.ClusterNames .)}}<option value="{{.}}"{{if eq . $.Target}} selected{{end}}>{{.}}</option>{{end}}{{end}}
+          </select>
+        </label>
+      </div>
+      <noscript><button type="submit" class="btn">Apply</button></noscript>
+    </form>
+
+    <section id="apps-results" class="card overflow-hidden">
+      <div class="overflow-x-auto">
+        <table class="w-full text-left text-sm">
+          <thead class="border-b border-slate-100 bg-slate-50/70 text-[11px] font-semibold tracking-wider text-slate-500 uppercase dark:border-slate-800 dark:bg-slate-900/60">
+            <tr>
+              <th class="px-4 py-2.5">App</th>
+              {{- range .Fleet.Clusters}}
+              <th class="px-4 py-2.5"><span class="inline-flex items-center gap-1.5">{{.Info.Name}} <span class="rounded px-1 text-[9px] ring-1 ring-inset {{tierClass .Info.Tier}}">{{.Info.Tier}}</span></span></th>
+              {{- end}}
+              <th class="px-4 py-2.5 text-right">Changed</th>
+            </tr>
+          </thead>
+          <tbody class="divide-y divide-slate-100 dark:divide-slate-800/80">
+            {{- $platform := false}}
+            {{- range .Apps}}
+            {{- $a := .}}
+            {{- if and .Platform (not $platform)}}{{$platform = true}}
+            <tr><td colspan="99" class="bg-slate-50/70 px-4 py-1.5 text-[11px] font-semibold tracking-wider text-slate-500 uppercase dark:bg-slate-900/50">Platform · cluster add-ons and Flux wiring</td></tr>
+            {{- end}}
+            <tr class="group align-top transition-colors hover:bg-slate-50/70 dark:hover:bg-slate-800/30" data-app="{{.Key}}">
+              <td class="px-4 py-3">
+                <a href="{{.URL}}" class="flex items-center gap-2">
+                  <span class="grid size-8 shrink-0 place-items-center rounded-lg text-sm font-semibold uppercase {{if .Health.Failed}}bg-red-50 text-red-600 dark:bg-red-500/10 dark:text-red-400{{else if .Health.Progressing}}bg-sky-50 text-sky-600 dark:bg-sky-500/10 dark:text-sky-300{{else}}bg-indigo-50 text-indigo-600 dark:bg-indigo-500/10 dark:text-indigo-300{{end}}">{{first .Key}}</span>
+                  <span class="min-w-0">
+                    <span class="block truncate font-semibold group-hover:text-indigo-600 dark:group-hover:text-indigo-400">{{.Key}}</span>
+                    <span class="block truncate text-[11px] text-slate-500">{{join .Kinds " · "}} · {{join .Namespaces ", "}}</span>
+                  </span>
+                </a>
+                <div class="mt-1.5 flex flex-wrap items-center gap-1 pl-10">
+                  {{- if .Health.Failed}}<span class="chip bg-red-50 text-red-700 ring-red-200 dark:bg-red-500/10 dark:text-red-300 dark:ring-red-500/30">{{.Health.Failed}} failing</span>{{end}}
+                  {{- if .Health.Progressing}}<span class="chip bg-sky-50 text-sky-700 ring-sky-200 dark:bg-sky-500/10 dark:text-sky-300 dark:ring-sky-500/30">progressing</span>{{end}}
+                  {{- if .Health.Suspended}}<span class="chip bg-amber-50 text-amber-700 ring-amber-200 dark:bg-amber-500/10 dark:text-amber-300 dark:ring-amber-500/30">suspended</span>{{end}}
+                  {{- if .Drift}}<span class="chip bg-violet-50 text-violet-700 ring-violet-200 dark:bg-violet-500/10 dark:text-violet-300 dark:ring-violet-500/30" title="Versions: {{join .Versions ", "}}">{{len .Versions}} versions</span>{{end}}
+                  {{- with .Lane}}{{if .InFlight}}<span class="chip bg-white ring-slate-200 dark:bg-slate-900 dark:ring-slate-700 {{laneTone .Tone}}">{{.Status}}</span>{{end}}{{end}}
+                </div>
+              </td>
+              {{- range .Columns}}
+              {{- $col := .}}
+              <td class="px-4 py-3">
+                {{- if .Deps}}
+                <ul class="space-y-1.5">
+                  {{- range .Deps}}
+                  <li>
+                    <button type="button" hx-get="{{.DrawerURL}}" hx-target="#drawer" hx-swap="innerHTML" class="group/d flex w-full items-center gap-2 text-left" title="{{.Ref}}{{with .Message}} — {{.}}{{end}}">
+                      <span class="size-2 shrink-0 rounded-full {{dotClass .State}}"></span>
+                      <span class="font-mono text-[13px] font-semibold group-hover/d:text-indigo-600 dark:group-hover/d:text-indigo-400">{{or .Version "—"}}</span>
+                      <span class="min-w-0 truncate text-[11px] text-slate-500">{{if .Local}}on mgmt{{else}}→ {{.TargetName}}{{end}}</span>
+                    </button>
+                  </li>
+                  {{- end}}
+                </ul>
+                {{- with $a.StageIn $col.Cluster.Name}}{{with .Transition}}{{if .Active}}
+                <p class="mt-1 text-[11px] font-medium {{transClass .Kind}}">{{.Label}}{{if .SoakText}} · {{.SoakPct}}%{{end}}</p>
+                {{- end}}{{end}}{{end}}
+                {{- else}}
+                <span class="text-xs text-slate-300 dark:text-slate-600">—</span>
+                {{- end}}
+              </td>
+              {{- end}}
+              <td class="px-4 py-3 text-right text-xs whitespace-nowrap text-slate-500"><time datetime="{{timestamp .Updated}}">{{ago .Updated}}</time></td>
+            </tr>
+            {{- else}}
+            <tr><td colspan="99" class="px-4 py-14 text-center">
+              <p class="text-sm font-medium">No apps match.</p>
+              <p class="mt-1 text-xs text-slate-500">Try clearing the search or filters.</p>
+            </td></tr>
+            {{- end}}
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+{{- template "chrome-foot" .}}
+{{- end}}
+
+{{define "apps-chip" -}}
+<label class="cursor-pointer">
+  <input type="radio" name="{{.Name}}" value="{{.Value}}" class="peer sr-only"{{if eq .Value .Selected}} checked{{end}}>
+  <span class="inline-flex items-center gap-1.5 rounded-full border border-slate-200 px-2.5 py-1 text-xs font-medium text-slate-600 transition peer-checked:border-slate-900 peer-checked:bg-slate-900 peer-checked:text-white peer-focus-visible:ring-2 peer-focus-visible:ring-indigo-500/40 hover:border-slate-300 dark:border-slate-700 dark:text-slate-300 dark:peer-checked:border-white dark:peer-checked:bg-white dark:peer-checked:text-slate-900">
+    {{.Label}}<span class="tabular-nums opacity-60">{{.Count}}</span>
+  </span>
+</label>
+{{- end}}
+
+{{define "app-page" -}}
+{{- template "page-shell-open" .}}
+{{- $a := .App}}
+  <main class="mx-auto max-w-screen-2xl space-y-6 px-4 py-6 sm:px-6">
+    <nav class="flex items-center gap-1.5 text-xs text-slate-500" aria-label="Breadcrumb">
+      <a href="/apps" class="hover:text-indigo-600">Apps</a><span aria-hidden="true">/</span><span class="font-medium text-slate-700 dark:text-slate-300">{{$a.Key}}</span>
+    </nav>
+
+    <section class="flex flex-wrap items-start justify-between gap-4">
+      <div class="flex items-center gap-4">
+        <span class="grid size-14 place-items-center rounded-2xl text-2xl font-semibold uppercase shadow-sm {{if $a.Health.Failed}}bg-gradient-to-br from-red-500 to-rose-600 text-white{{else if $a.Health.Progressing}}bg-gradient-to-br from-sky-500 to-indigo-500 text-white{{else}}bg-gradient-to-br from-indigo-500 to-violet-600 text-white{{end}}">{{first $a.Key}}</span>
+        <div>
+          <h1 class="text-2xl font-semibold tracking-tight">{{$a.Key}}</h1>
+          <p class="mt-0.5 text-sm text-slate-500">{{join $a.Kinds " · "}} · {{len $a.Deployments}} deployment{{if ne (len $a.Deployments) 1}}s{{end}} · namespaces {{join $a.Namespaces ", "}}{{with $a.Targets}} · runs on {{join . ", "}}{{end}}</p>
+          <div class="mt-2 flex flex-wrap items-center gap-1.5">
+            {{- if $a.Health.Failed}}<span class="chip bg-red-50 text-red-700 ring-red-200 dark:bg-red-500/10 dark:text-red-300 dark:ring-red-500/30">● {{$a.Health.Failed}} failing</span>{{else if $a.Health.Progressing}}<span class="chip bg-sky-50 text-sky-700 ring-sky-200 dark:bg-sky-500/10 dark:text-sky-300 dark:ring-sky-500/30">● progressing</span>{{else}}<span class="chip bg-emerald-50 text-emerald-700 ring-emerald-200 dark:bg-emerald-500/10 dark:text-emerald-300 dark:ring-emerald-500/30">● healthy</span>{{end}}
+            {{- if $a.Drift}}<span class="chip bg-violet-50 text-violet-700 ring-violet-200 dark:bg-violet-500/10 dark:text-violet-300 dark:ring-violet-500/30">versions {{join $a.Versions " · "}}</span>{{end}}
+            {{- with .Lane}}<span class="chip chip-slate">pipeline {{or .Pipeline "none"}}</span><span class="text-xs font-medium {{laneTone .Tone}}">{{.Status}}</span>{{end}}
+          </div>
+        </div>
+      </div>
+      <div class="flex items-center gap-2">
+        {{- with .Lane}}<a href="/compare?kind={{.Row.KindID}}&ns={{.Row.Namespace}}&name={{.Row.Name}}" class="btn">Compare environments</a>{{end}}
+        <a href="/topology?q={{$a.Key}}" class="btn">{{template "icon" "topology"}}Topology</a>
+      </div>
+    </section>
+
+    {{- with .Lanes}}
+    <section class="card overflow-hidden" aria-label="Promotion">
+      <div class="card-head">
+        <div>
+          <h2 class="text-sm font-semibold">Path to production</h2>
+          <p class="text-xs text-slate-500">What each environment runs and what the next version waits for.</p>
+        </div>
+      </div>
+      <div class="divide-y divide-slate-100 dark:divide-slate-800/80">{{range .}}{{template "lane-full" .}}{{end}}</div>
+    </section>
+    {{- end}}
+
+    <section aria-label="Deployments">
+      <h2 class="mb-3 text-sm font-semibold">Where it runs</h2>
+      <div class="grid gap-4 md:grid-cols-2 {{if eq (len $a.Columns) 1}}xl:grid-cols-1{{else if eq (len $a.Columns) 2}}xl:grid-cols-2{{else if eq (len $a.Columns) 3}}xl:grid-cols-3{{else}}xl:grid-cols-4{{end}}">
+        {{- range $a.Columns}}
+        <div class="card overflow-hidden">
+          <div class="card-head">
+            <div class="flex items-center gap-2">
+              <span class="grid size-7 place-items-center rounded-lg bg-gradient-to-br {{tierRing .Cluster.Tier}} text-white [&_svg]:size-3.5">{{template "icon" "hub"}}</span>
+              <div>
+                <p class="text-sm font-semibold">{{.Cluster.Name}} <span class="rounded px-1 align-middle text-[9px] uppercase ring-1 ring-inset {{tierClass .Cluster.Tier}}">{{.Cluster.Tier}}</span></p>
+                <p class="text-[11px] text-slate-500">{{or .Cluster.DisplayName "management cluster"}}</p>
+              </div>
+            </div>
+            <span class="font-mono text-sm font-semibold">{{.Version}}</span>
+          </div>
+          {{- if .Deps}}
+          <ul class="divide-y divide-slate-100 dark:divide-slate-800/80">
+            {{- range .Deps}}
+            <li class="px-4 py-3">
+              <div class="flex items-start justify-between gap-2">
+                <button type="button" hx-get="{{.DrawerURL}}" hx-target="#drawer" hx-swap="innerHTML" class="min-w-0 text-left">
+                  <span class="flex items-center gap-2">
+                    <span class="size-2 shrink-0 rounded-full {{dotClass .State}}"></span>
+                    <span class="truncate text-sm font-medium hover:text-indigo-600 dark:hover:text-indigo-400">{{.Namespace}}/{{.Name}}</span>
+                  </span>
+                  <span class="mt-0.5 block pl-4 text-[11px] text-slate-500">{{.Kind}} · {{if .Local}}runs on the management cluster{{else}}deploys to <span class="font-medium text-slate-700 dark:text-slate-300">{{.TargetName}}</span>{{end}}</span>
+                </button>
+                <span class="shrink-0 rounded-md bg-slate-100 px-1.5 py-0.5 font-mono text-xs font-semibold dark:bg-slate-800">{{or .Version "—"}}</span>
+              </div>
+              {{- if and .Message (ne (printf "%s" .State) "Ready")}}<p class="mt-1.5 line-clamp-3 pl-4 text-xs {{messageClass .State}}">{{.Message}}</p>{{end}}
+              <div class="mt-2 flex items-center justify-between pl-4">
+                <span class="text-[11px] text-slate-400">{{if .SourceName}}from {{.SourceKind}} {{.SourceName}} · {{end}}changed <time datetime="{{timestamp .Updated}}">{{ago .Updated}}</time> ago</span>
+                {{- if $.Actions}}
+                <button type="button" data-action hx-post="/objects/{{.KindID}}/{{.Namespace}}/{{.Name}}/reconcile-with-source?cluster={{.Cluster}}" hx-swap="none" class="btn btn-ghost py-0.5">{{template "icon" "change"}}Reconcile</button>
+                {{- end}}
+              </div>
+            </li>
+            {{- end}}
+          </ul>
+          {{- else}}
+          <p class="px-4 py-6 text-center text-xs text-slate-400">Not deployed from this cluster.</p>
+          {{- end}}
+        </div>
+        {{- end}}
+      </div>
+    </section>
+
+    <div class="grid gap-6 lg:grid-cols-2">
+      <section class="card overflow-hidden" aria-label="Deployment history">
+        <div class="card-head"><h2 class="text-sm font-semibold">Deployment history</h2><a href="/insights" class="text-xs text-slate-500 hover:text-indigo-600">DORA →</a></div>
+        {{- if .History}}
+        <ol class="relative px-4 py-3">
+          <span class="absolute top-5 bottom-5 left-[1.4rem] w-px bg-slate-200 dark:bg-slate-800" aria-hidden="true"></span>
+          {{- range .History}}
+          <li class="relative flex gap-3 py-1.5">
+            <span class="relative mt-1.5 size-2 shrink-0 rounded-full ring-4 {{if eq .Result "succeeded"}}bg-emerald-500 ring-emerald-100 dark:ring-emerald-500/20{{else if eq .Result "pending"}}bg-sky-500 ring-sky-100 dark:ring-sky-500/20{{else}}bg-red-500 ring-red-100 dark:ring-red-500/20{{end}}"></span>
+            <div class="min-w-0 flex-1">
+              <div class="flex items-baseline justify-between gap-2">
+                <p class="truncate text-[13px] font-medium"><span class="font-mono">{{or .PreviousLabel .PreviousVersion "∅"}} → {{or .Label .Version}}</span> <span class="text-slate-500">in {{.Cluster}}</span></p>
+                <time datetime="{{timestamp .Time}}" class="shrink-0 text-[11px] text-slate-400">{{ago .Time}}</time>
+              </div>
+              <p class="truncate text-[11px] text-slate-500">{{.Trigger}} · {{.Mode}}{{with .By}} · {{.}}{{end}} · {{.Result}}{{with .Message}} — {{.}}{{end}}</p>
+            </div>
+          </li>
+          {{- end}}
+        </ol>
+        {{- else}}
+        <p class="px-4 py-8 text-center text-xs text-slate-500">No promotions recorded for this app yet.</p>
+        {{- end}}
+      </section>
+
+      <section class="card overflow-hidden" aria-label="Events">
+        <div class="card-head"><h2 class="text-sm font-semibold">Recent events</h2></div>
+        {{- if .Events}}
+        <ul class="divide-y divide-slate-100 dark:divide-slate-800/80">
+          {{- range .Events}}
+          <li class="px-4 py-2.5">
+            <div class="flex items-baseline justify-between gap-2">
+              <p class="text-xs"><span class="font-semibold {{eventClass .Type}}">{{.Reason}}</span> <span class="text-slate-500">{{.Object.Kind}} {{.Object.Namespace}}/{{.Object.Name}} · {{.Cluster}}</span></p>
+              <time datetime="{{timestamp .LastSeen}}" class="shrink-0 text-[11px] text-slate-400">{{ago .LastSeen}}</time>
+            </div>
+            <p class="mt-0.5 line-clamp-2 text-xs text-slate-600 dark:text-slate-400">{{.Message}}{{if gt .Count 1}} <span class="text-slate-400">×{{.Count}}</span>{{end}}</p>
+          </li>
+          {{- end}}
+        </ul>
+        {{- else}}
+        <p class="px-4 py-8 text-center text-xs text-slate-500">No recent Kubernetes events for this app's objects.</p>
+        {{- end}}
+      </section>
+    </div>
+  </main>
+{{- template "chrome-foot" .}}
+{{- end}}

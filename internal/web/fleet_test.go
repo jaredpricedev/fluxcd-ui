@@ -1,0 +1,368 @@
+package web
+
+import (
+	"encoding/json"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jaredpricedev/fluxcd-ui/internal/audit"
+	"github.com/jaredpricedev/fluxcd-ui/internal/authz"
+	"github.com/jaredpricedev/fluxcd-ui/internal/demo"
+	"github.com/jaredpricedev/fluxcd-ui/internal/flux"
+	"github.com/jaredpricedev/fluxcd-ui/internal/release"
+	"github.com/jaredpricedev/fluxcd-ui/internal/state"
+	"github.com/jaredpricedev/fluxcd-ui/internal/store"
+)
+
+var fleetAdmin = authz.Identity{User: "ada", Email: "ada@example.com", Groups: []string{"k8s-admins"}}
+
+// newFleetTestServer is the demo fleet as --demo runs it: release policy,
+// pipelines and seeded deployment history.
+func newFleetTestServer(t *testing.T) *Server {
+	t.Helper()
+	broker := store.NewBroker(time.Millisecond)
+	auditLog := audit.New(100, nil)
+	log := slog.New(slog.DiscardHandler)
+	mgr, err := demo.BuildManager(broker, auditLog, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gr := authz.NewGroupRoles(authz.GroupRoleConfig{AdminGroups: []string{"k8s-admins"}, OperatorGroups: []string{"k8s-engineers"}})
+	rel := release.NewService(demo.Policy(), mgr, &release.Executor{Clusters: mgr}, state.NewMemory(), auditLog, log)
+	if err := demo.SeedHistory(t.Context(), rel.History); err != nil {
+		t.Fatal(err)
+	}
+	cl, _ := mgr.Get("dev")
+	srv, err := New(cl.Store, broker, Options{
+		Version: "test", Actions: true, OIDCEnabled: true, Authorizer: gr, GroupRoles: gr,
+		Clusters: mgr, Audit: auditLog, Release: rel,
+	}, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return srv
+}
+
+func TestTargetName(t *testing.T) {
+	for in, want := range map[string]string{
+		"prod-euw1-kubeconfig":   "prod-euw1",
+		"kubeconfig-edge":        "edge",
+		"cluster-a-kube-config":  "cluster-a",
+		"plain":                  "plain",
+		"-kubeconfig":            "-kubeconfig",
+		"stg-kubeconfig-secret":  "stg",
+		"cluster-west-kubecfg":   "cluster-west",
+		"kubeconfig-cluster-foo": "cluster-foo",
+		"edge-cluster":           "edge-cluster",
+	} {
+		if got := targetName(in); got != want {
+			t.Errorf("targetName(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestVersionLabel(t *testing.T) {
+	for in, want := range map[string]string{
+		"1.4.2@sha256:abcdef0123456789": "1.4.2",
+		"v3.2.0":                        "v3.2.0",
+		"main@sha1:0123456789abcdef":    flux.ShortRevision("main@sha1:0123456789abcdef"),
+		"":                              "",
+	} {
+		if got := versionLabel(in); got != want {
+			t.Errorf("versionLabel(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// Names carrying the environment or the workload cluster line up as one app.
+func TestAppNamerStripsEnvironmentAndWorkload(t *testing.T) {
+	n := newAppNamer(nil)
+	n.tokens = append(n.tokens, "prod-euw1")
+	slices.SortFunc(n.tokens, func(a, b string) int { return len(b) - len(a) })
+	for in, want := range map[string]string{
+		"payments-api-prod": "payments-api",
+		"prod-euw1-infra":   "infra",
+		"staging-billing":   "billing",
+		"Checkout-UI":       "checkout-ui",
+		"prod":              "prod",
+		"api-production":    "api",
+	} {
+		if got := n.key(in); got != want {
+			t.Errorf("key(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// The fleet model joins each management cluster's Flux objects to the
+// workload clusters they deploy to, and lines apps up across environments.
+func TestFleetModel(t *testing.T) {
+	srv := newFleetTestServer(t)
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req = req.WithContext(authz.WithIdentity(req.Context(), fleetAdmin))
+	f := srv.buildFleet(req.Context())
+
+	if len(f.Clusters) != 3 {
+		t.Fatalf("%d management clusters, want 3", len(f.Clusters))
+	}
+	if f.Workloads != 4 {
+		t.Errorf("%d workload clusters, want 4", f.Workloads)
+	}
+	if f.Remote == 0 || f.Local == 0 {
+		t.Errorf("remote %d, local %d: want both", f.Remote, f.Local)
+	}
+	for _, c := range f.Clusters {
+		if !c.Reachable {
+			t.Errorf("%s unreachable: %v", c.Info.Name, c.Err)
+		}
+		var declared, local int
+		for _, tg := range c.Targets {
+			if tg.Declared {
+				declared++
+			}
+			if tg.Local {
+				local++
+			}
+		}
+		if declared != len(c.Info.Workloads) || local != 1 {
+			t.Errorf("%s: %d declared targets, %d local, want %d and 1", c.Info.Name, declared, local, len(c.Info.Workloads))
+		}
+	}
+
+	pay, ok := f.App("payments-api")
+	if !ok {
+		t.Fatal("no payments-api app")
+	}
+	if pay.Platform {
+		t.Error("payments-api is not platform")
+	}
+	if !pay.runsOn("prod-euw1") || !pay.runsOn("dev-usw2") {
+		t.Errorf("payments-api targets %v", pay.Targets)
+	}
+	inv, ok := f.App("inventory-svc")
+	if !ok {
+		t.Fatal("no inventory-svc app")
+	}
+	if !inv.Drift() || inv.Latest() != "3.2.0" {
+		t.Errorf("inventory-svc versions %v, latest %q: want drift with 3.2.0 newest", inv.Versions, inv.Latest())
+	}
+	// Monitoring runs on the management clusters themselves.
+	prom, ok := f.App("kube-prometheus-stack")
+	if !ok {
+		t.Fatal("no kube-prometheus-stack app")
+	}
+	for _, d := range prom.Deployments {
+		if !d.Local {
+			t.Errorf("kube-prometheus-stack deploys remotely: %s", d.Ref())
+		}
+	}
+	// inventory-svc, checkout-ui and payments-api run older versions in prod.
+	if n, apps := f.DriftCount(), f.AppCount(); n != 3 || apps != 4 {
+		t.Errorf("%d of %d apps drifting, want 3 of 4", n, apps)
+	}
+}
+
+func TestHomePage(t *testing.T) {
+	srv := newFleetTestServer(t)
+	resp, body := doAsOIDC(srv, http.MethodGet, "/", "", fleetAdmin)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status %d", resp.StatusCode)
+	}
+	assertContains(t, body,
+		`id="home-body"`, "Needs attention", "Release flow",
+		"Prod mgmt (us-east-1)", "prod-euw1", "eu-west-1",
+		`href="/apps/payments-api"`,
+		`hx-get="/fragments/home"`,
+		`href="/" class="navlink" aria-current="page"`,
+	)
+	// billing fails on staging: the inbox names the root cause.
+	if !strings.Contains(body, "billing") {
+		t.Error("home does not mention the failing billing chain")
+	}
+
+	resp, frag := doAsOIDC(srv, http.MethodGet, "/fragments/home", "", fleetAdmin)
+	if resp.StatusCode != http.StatusOK || strings.Contains(frag, "<html") || !strings.Contains(frag, "Needs attention") {
+		t.Errorf("fragment: status %d, full page %v", resp.StatusCode, strings.Contains(frag, "<html"))
+	}
+
+	// Old explorer links with filters still work from /.
+	resp, body = doAsOIDC(srv, http.MethodGet, "/?q=podinfo", "", fleetAdmin)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(body, `id="content"`) {
+		t.Errorf("/?q=: status %d, explorer %v", resp.StatusCode, strings.Contains(body, `id="content"`))
+	}
+}
+
+func TestAppsPage(t *testing.T) {
+	srv := newFleetTestServer(t)
+	resp, body := doAsOIDC(srv, http.MethodGet, "/apps", "", fleetAdmin)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status %d", resp.StatusCode)
+	}
+	assertContains(t, body, `id="apps-results"`, "payments-api", "checkout-ui", "inventory-svc", "Platform")
+
+	_, body = doAsOIDC(srv, http.MethodGet, "/apps?target=prod-euw1", "", fleetAdmin)
+	if !strings.Contains(body, `href="/apps/checkout-ui"`) || strings.Contains(body, `href="/apps/inventory-svc"`) {
+		t.Errorf("target=prod-euw1 should list checkout-ui and not inventory-svc")
+	}
+	_, body = doAsOIDC(srv, http.MethodGet, "/apps?health=failing", "", fleetAdmin)
+	if !strings.Contains(body, "billing") || strings.Contains(body, `href="/apps/inventory-svc"`) {
+		t.Errorf("health=failing should list billing and not inventory-svc")
+	}
+	_, body = doAsOIDC(srv, http.MethodGet, "/apps?q=zzz-nothing", "", fleetAdmin)
+	if strings.Contains(body, `href="/apps/payments-api"`) {
+		t.Error("q filter did not narrow the list")
+	}
+}
+
+func TestAppPage(t *testing.T) {
+	srv := newFleetTestServer(t)
+	resp, body := doAsOIDC(srv, http.MethodGet, "/apps/payments-api", "", fleetAdmin)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status %d", resp.StatusCode)
+	}
+	assertContains(t, body, "payments-api", "Path to production", "Where it runs", "prod-euw1", `href="/apps"`)
+
+	resp, _ = doAsOIDC(srv, http.MethodGet, "/apps/no-such-app", "", fleetAdmin)
+	if resp.StatusCode != http.StatusNotFound {
+		t.Errorf("unknown app: status %d, want 404", resp.StatusCode)
+	}
+}
+
+func TestPaletteAPI(t *testing.T) {
+	srv := newDemoTestServer(t)
+	resp, body := doAsOIDC(srv, http.MethodGet, "/api/palette?q=pay", "", fleetAdmin)
+	if resp.StatusCode != http.StatusOK || !strings.HasPrefix(resp.Header.Get("Content-Type"), "application/json") {
+		t.Fatalf("status %d, type %q", resp.StatusCode, resp.Header.Get("Content-Type"))
+	}
+	var res struct {
+		Apps []struct {
+			Key, URL string
+		}
+		Objects []struct {
+			Name, Cluster, URL string
+		}
+	}
+	if err := json.Unmarshal([]byte(body), &res); err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Apps) == 0 || res.Apps[0].Key != "payments-api" || res.Apps[0].URL != "/apps/payments-api" {
+		t.Errorf("apps %+v", res.Apps)
+	}
+	clusters := map[string]bool{}
+	for _, o := range res.Objects {
+		clusters[o.Cluster] = true
+	}
+	if len(clusters) < 2 {
+		t.Errorf("objects from %d clusters, want the whole fleet: %+v", len(clusters), res.Objects)
+	}
+}
+
+// Each app has one lane, whether or not a pipeline matches it, and no lane
+// offers to promote before its gate is ready.
+func TestPromotionsLanes(t *testing.T) {
+	for name, srv := range map[string]*Server{"pipelines": newFleetTestServer(t), "no policy": newDemoTestServer(t)} {
+		t.Run(name, func(t *testing.T) {
+			resp, body := doAsOIDC(srv, http.MethodGet, "/promotions", "", fleetAdmin)
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("status %d", resp.StatusCode)
+			}
+			assertContains(t, body, "In flight", "Awaiting approval", "inventory-svc", `id="freeze"`)
+
+			req := httptest.NewRequest(http.MethodGet, "/promotions", nil)
+			req = req.WithContext(authz.WithIdentity(req.Context(), fleetAdmin))
+			lanes := primaryLanes(srv.buildLanes(req, srv.buildMatrix(req), srv.buildFleet(req.Context())))
+			seen := map[string]int{}
+			for _, l := range lanes {
+				seen[l.App]++
+				if len(l.Stages) == 0 {
+					t.Errorf("lane %s has no stages", l.Name)
+				}
+				if a := l.NextAction(); a != nil && !a.Transition.Ready && a.Transition.Kind != "held" {
+					t.Errorf("lane %s offers %q before its gate is ready", l.Name, a.Transition.ActionLabel())
+				}
+			}
+			for app, n := range seen {
+				if n > 1 {
+					t.Errorf("%s has %d primary lanes", app, n)
+				}
+			}
+			for _, app := range []string{"payments-api", "checkout-ui"} {
+				if l := laneFor(lanes, app); l == nil || l.Row.KindID != "ocirepositories" {
+					t.Errorf("%s: lane %+v, want its OCIRepository's", app, l)
+				}
+			}
+			if inv := laneFor(lanes, "inventory-svc"); inv == nil || !inv.InFlight {
+				t.Errorf("inventory-svc 3.2.0 is not in prod yet; lane %+v", inv)
+			}
+		})
+	}
+}
+
+func TestComparePicker(t *testing.T) {
+	srv := newDemoTestServer(t)
+	resp, body := doAsOIDC(srv, http.MethodGet, "/compare", "", fleetAdmin)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status %d", resp.StatusCode)
+	}
+	assertContains(t, body, "/compare?kind=")
+}
+
+// The activity feed and an app's history lead with the latest deployment.
+func TestActivityAndHistoryNewestFirst(t *testing.T) {
+	srv := newFleetTestServer(t)
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req = req.WithContext(authz.WithIdentity(req.Context(), fleetAdmin))
+	deps, err := srv.opts.Release.History.List(req.Context())
+	if err != nil || len(deps) == 0 {
+		t.Fatalf("history: %d, %v", len(deps), err)
+	}
+	newest := deps[0]
+	for _, d := range deps {
+		if d.Time.After(newest.Time) {
+			newest = d
+		}
+	}
+
+	items := srv.activity(req.Context(), srv.buildFleet(req.Context()), 14)
+	for i := 1; i < len(items); i++ {
+		if items[i].Time.After(items[i-1].Time) {
+			t.Fatalf("activity out of order at %d: %s after %s", i, items[i].Time, items[i-1].Time)
+		}
+	}
+	found := false
+	for _, it := range items {
+		found = found || it.Time.Equal(newest.Time) && it.Cluster == newest.Cluster
+	}
+	if !found {
+		t.Errorf("activity misses the latest deployment, %s %s in %s", newest.Name, newest.Version, newest.Cluster)
+	}
+
+	// checkout-ui's history: its latest deployment, a minute old, comes
+	// before the first one, months old.
+	var latest, oldest *release.Deployment
+	for i := range deps {
+		if deps[i].Name != "checkout-ui" {
+			continue
+		}
+		if latest == nil || deps[i].Time.After(latest.Time) {
+			latest = &deps[i]
+		}
+		if oldest == nil || deps[i].Time.Before(oldest.Time) {
+			oldest = &deps[i]
+		}
+	}
+	if latest == nil || latest == oldest {
+		t.Fatal("checkout-ui has no deployment history")
+	}
+	_, body := doAsOIDC(srv, http.MethodGet, "/apps/checkout-ui", "", fleetAdmin)
+	at := func(d *release.Deployment) int {
+		return strings.Index(body, `datetime="`+timestamp(d.Time)+`"`)
+	}
+	if a, b := at(latest), at(oldest); a < 0 || b < 0 || a > b {
+		t.Errorf("app history: latest at %d, oldest at %d; want both, latest first", a, b)
+	}
+}

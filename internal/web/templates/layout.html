@@ -15,46 +15,42 @@
 {{- end}}
 
 {{define "topbar" -}}
-<div class="border-b border-slate-200/80 dark:border-slate-800/80">
-  <div class="mx-auto flex max-w-screen-2xl flex-wrap items-center gap-3 px-4 py-2.5 sm:px-6">
-    <a href="/{{if .MultiCluster}}?cluster={{.Cluster}}{{end}}" class="flex items-center gap-2 font-semibold tracking-tight">
-      <svg viewBox="0 0 24 24" class="size-6 text-indigo-600 dark:text-indigo-400" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <path d="M20.5 12a8.5 8.5 0 0 1-14.6 5.9"/><path d="M3.5 12a8.5 8.5 0 0 1 14.6-5.9"/><path d="M18.5 2.5v3.8h-3.8"/><path d="M5.5 21.5v-3.8h3.8"/>
-      </svg>
+{{- $fleetPage := or (eq .ActiveNav "home") (eq .ActiveNav "apps") (eq .ActiveNav "promotions")}}
+{{- $cqs := ""}}{{if and .MultiCluster (not $fleetPage)}}{{$cqs = printf "?cluster=%s" .Cluster}}{{end}}
+<div class="border-b border-slate-200/70 dark:border-slate-800/80">
+  <div class="mx-auto flex max-w-screen-2xl flex-wrap items-center gap-x-4 gap-y-2 px-4 py-2 sm:px-6">
+    <a href="/" class="group flex items-center gap-2 font-semibold tracking-tight" title="Fleet home">
+      <span class="grid size-7 place-items-center rounded-lg bg-gradient-to-br from-indigo-500 to-violet-600 text-white shadow-sm shadow-indigo-500/30">
+        <svg viewBox="0 0 24 24" class="size-4" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M20.5 12a8.5 8.5 0 0 1-14.6 5.9"/><path d="M3.5 12a8.5 8.5 0 0 1 14.6-5.9"/><path d="M18.5 2.5v3.8h-3.8"/><path d="M5.5 21.5v-3.8h3.8"/>
+        </svg>
+      </span>
       <span>Flux</span>
     </a>
 
-    {{- if .MultiCluster}}
-    <div class="flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-100/80 p-0.5 dark:border-slate-800 dark:bg-slate-900" role="navigation" aria-label="Clusters">
-      {{- range .Clusters}}
-      <a href="{{if eq $.ActiveNav "topology"}}/topology{{else if eq $.ActiveNav "promotions"}}/promotions{{else if eq $.ActiveNav "insights"}}/insights{{else if eq $.ActiveNav "automation"}}/automation{{else if eq $.ActiveNav "audit"}}/audit{{else}}/{{end}}?cluster={{.Name}}"
-         class="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition-colors {{if eq .Name $.Cluster}}bg-white text-slate-900 shadow-xs dark:bg-slate-800 dark:text-white{{else}}text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200{{end}}">
-        <span class="size-1.5 rounded-full {{if .Freeze.Active}}bg-amber-500{{else if .Connected}}bg-emerald-500{{else}}bg-red-500{{end}}"></span>
-        <span>{{.Name}}</span>
-        {{- if .Freeze.Active}}<span title="Frozen: {{.Freeze.Reason}}" class="text-[10px] text-amber-600 dark:text-amber-400">❄</span>{{end}}
-      </a>
-      {{- end}}
-    </div>
-    {{- end}}
-
-    {{- $cqs := ""}}{{if .MultiCluster}}{{$cqs = printf "?cluster=%s" .Cluster}}{{end}}
-    <nav class="flex max-w-full min-w-0 items-center gap-1 overflow-x-auto text-sm whitespace-nowrap [scrollbar-width:none]" aria-label="Primary">
-      <a href="/{{$cqs}}" class="rounded-lg px-2.5 py-1 font-medium transition-colors {{if eq .ActiveNav "overview"}}bg-indigo-50 text-indigo-700 dark:bg-indigo-500/15 dark:text-indigo-300{{else}}text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100{{end}}">Overview</a>
-      <a href="/topology{{$cqs}}" class="rounded-lg px-2.5 py-1 font-medium transition-colors {{if eq .ActiveNav "topology"}}bg-indigo-50 text-indigo-700 dark:bg-indigo-500/15 dark:text-indigo-300{{else}}text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100{{end}}">Topology</a>
-      <a href="/promotions{{$cqs}}" class="rounded-lg px-2.5 py-1 font-medium transition-colors {{if eq .ActiveNav "promotions"}}bg-indigo-50 text-indigo-700 dark:bg-indigo-500/15 dark:text-indigo-300{{else}}text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100{{end}}">Promotions</a>
-      <a href="/insights{{$cqs}}" class="rounded-lg px-2.5 py-1 font-medium transition-colors {{if eq .ActiveNav "insights"}}bg-indigo-50 text-indigo-700 dark:bg-indigo-500/15 dark:text-indigo-300{{else}}text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100{{end}}">Insights</a>
-      <a href="/automation{{$cqs}}" class="rounded-lg px-2.5 py-1 font-medium transition-colors {{if eq .ActiveNav "automation"}}bg-indigo-50 text-indigo-700 dark:bg-indigo-500/15 dark:text-indigo-300{{else}}text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100{{end}}">Automation</a>
-      <a href="/audit{{$cqs}}" class="rounded-lg px-2.5 py-1 font-medium transition-colors {{if eq .ActiveNav "audit"}}bg-indigo-50 text-indigo-700 dark:bg-indigo-500/15 dark:text-indigo-300{{else}}text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100{{end}}">Audit</a>
+    <nav class="scrollbar-none flex max-w-full min-w-0 items-center gap-0.5 overflow-x-auto text-sm whitespace-nowrap" aria-label="Primary">
+      <a href="/" class="navlink"{{if eq .ActiveNav "home"}} aria-current="page"{{end}}>{{template "icon" "home"}}Home</a>
+      <a href="/apps" class="navlink"{{if eq .ActiveNav "apps"}} aria-current="page"{{end}}>{{template "icon" "apps"}}Apps</a>
+      <a href="/promotions" class="navlink"{{if eq .ActiveNav "promotions"}} aria-current="page"{{end}}>{{template "icon" "releases"}}Releases</a>
+      <span class="mx-1 h-5 w-px bg-slate-200 dark:bg-slate-800" aria-hidden="true"></span>
+      <a href="/resources{{$cqs}}" class="navlink"{{if eq .ActiveNav "resources"}} aria-current="page"{{end}}>{{template "icon" "resources"}}Resources</a>
+      <a href="/topology{{$cqs}}" class="navlink"{{if eq .ActiveNav "topology"}} aria-current="page"{{end}}>{{template "icon" "topology"}}Topology</a>
+      <a href="/insights{{$cqs}}" class="navlink"{{if eq .ActiveNav "insights"}} aria-current="page"{{end}}>{{template "icon" "insights"}}Insights</a>
+      <a href="/automation{{$cqs}}" class="navlink"{{if eq .ActiveNav "automation"}} aria-current="page"{{end}}>{{template "icon" "automation"}}Automation</a>
+      <a href="/audit{{$cqs}}" class="navlink"{{if eq .ActiveNav "audit"}} aria-current="page"{{end}}>{{template "icon" "audit"}}Audit</a>
     </nav>
 
-    <div class="ml-auto flex items-center gap-2.5">
-      <button type="button" data-open-cmdk class="hidden items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs text-slate-500 hover:border-slate-300 hover:text-slate-700 sm:inline-flex dark:border-slate-700 dark:bg-slate-900 dark:text-slate-400 dark:hover:border-slate-600 dark:hover:text-slate-200" title="Command Palette (Cmd+K)">
-        <span>Jump…</span>
-        <kbd class="rounded border border-slate-300 px-1 font-mono text-[10px] dark:border-slate-700">⌘K</kbd>
+    <div class="ml-auto flex items-center gap-2">
+      <button type="button" data-open-cmdk class="hidden w-56 items-center gap-2 rounded-lg border border-slate-200 bg-slate-50/80 px-2.5 py-1.5 text-xs text-slate-500 transition hover:border-slate-300 hover:bg-white hover:text-slate-700 md:inline-flex lg:w-64 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400 dark:hover:border-slate-700 dark:hover:text-slate-200" title="Command Palette (Cmd+K)">
+        {{template "icon" "search"}}
+        <span class="flex-1 truncate text-left">Search apps, clusters…</span>
+        <kbd class="rounded border border-slate-300 bg-white px-1 font-mono text-[10px] dark:border-slate-700 dark:bg-slate-800">⌘K</kbd>
       </button>
-      <span class="font-mono text-xs text-slate-400 dark:text-slate-500" title="fluxcd-ui version">{{displayVersion .Version}}</span>
-      <span id="live" data-live="connecting" class="group flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400" title="Live updates">
-        <span class="size-2 rounded-full bg-slate-400 group-data-[live=open]:bg-emerald-500 group-data-[live=closed]:bg-red-500"></span>
+      <span id="live" data-live="connecting" class="group flex items-center gap-1.5 rounded-full px-2 py-1 text-xs text-slate-500 dark:text-slate-400" title="Live updates">
+        <span class="relative flex size-2">
+          <span class="absolute inline-flex size-full rounded-full bg-emerald-400 opacity-0 group-data-[live=open]:animate-ping group-data-[live=open]:opacity-60"></span>
+          <span class="relative inline-flex size-2 rounded-full bg-slate-400 group-data-[live=open]:bg-emerald-500 group-data-[live=closed]:bg-red-500"></span>
+        </span>
         <span data-label class="hidden sm:inline">Connecting…</span>
       </span>
       <button type="button" data-theme-toggle class="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-700 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
@@ -63,8 +59,8 @@
         <svg viewBox="0 0 20 20" fill="currentColor" class="hidden size-4 dark:block" aria-hidden="true"><path d="M10 2a.75.75 0 0 1 .75.75v1.5a.75.75 0 0 1-1.5 0v-1.5A.75.75 0 0 1 10 2ZM10 15a.75.75 0 0 1 .75.75v1.5a.75.75 0 0 1-1.5 0v-1.5A.75.75 0 0 1 10 15ZM10 7a3 3 0 1 0 0 6 3 3 0 0 0 0-6ZM15.66 5.4a.75.75 0 0 0-1.06-1.06l-1.06 1.06a.75.75 0 0 0 1.06 1.06l1.06-1.06ZM6.46 14.6a.75.75 0 1 0-1.06-1.06l-1.06 1.06a.75.75 0 0 0 1.06 1.06l1.06-1.06ZM18 10a.75.75 0 0 1-.75.75h-1.5a.75.75 0 0 1 0-1.5h1.5A.75.75 0 0 1 18 10ZM5 10a.75.75 0 0 1-.75.75h-1.5a.75.75 0 0 1 0-1.5h1.5A.75.75 0 0 1 5 10ZM14.6 15.66a.75.75 0 0 0 1.06-1.06l-1.06-1.06a.75.75 0 1 0-1.06 1.06l1.06 1.06ZM5.4 6.46a.75.75 0 0 0 1.06-1.06L5.4 4.34a.75.75 0 0 0-1.06 1.06L5.4 6.46Z"/></svg>
       </button>
       {{- with .User}}
-      <span class="flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-300" title="Signed in">
-        <svg viewBox="0 0 20 20" fill="currentColor" class="size-4 text-slate-400" aria-hidden="true"><path d="M10 8a3 3 0 1 0 0-6 3 3 0 0 0 0 6ZM3.47 15.89a.75.75 0 0 1-.36-.92 7.5 7.5 0 0 1 13.78 0 .75.75 0 0 1-.36.92A13.94 13.94 0 0 1 10 17.5a13.94 13.94 0 0 1-6.53-1.61Z"/></svg>
+      <span class="flex items-center gap-1.5 rounded-full border border-slate-200 py-0.5 pr-2 pl-0.5 text-xs text-slate-600 dark:border-slate-800 dark:text-slate-300" title="Signed in">
+        <span class="grid size-5 place-items-center rounded-full bg-slate-900 text-[10px] font-semibold text-white uppercase dark:bg-slate-100 dark:text-slate-900">{{slice . 0 1}}</span>
         <span>{{.}}</span>
         {{- with $.UserRole}}
         <span class="rounded-full px-1.5 py-0.5 text-[10px] font-semibold uppercase ring-1 ring-inset {{roleClass .}}">{{.}}</span>
@@ -75,8 +71,42 @@
          title="End your session">Sign out</a>
       {{- end}}
       {{- end}}
+      <span class="hidden font-mono text-[11px] text-slate-400 xl:inline dark:text-slate-500" title="fluxcd-ui version">{{displayVersion .Version}}</span>
     </div>
   </div>
+  {{- if .MultiCluster}}
+  <div class="mx-auto flex max-w-screen-2xl items-center gap-3 overflow-x-auto px-4 pb-2 sm:px-6 scrollbar-none">
+    {{- if $fleetPage}}
+    <span class="eyebrow shrink-0">Fleet</span>
+    <div class="flex items-center gap-1.5" role="navigation" aria-label="Clusters">
+      {{- range .Clusters}}
+      <a href="/resources?cluster={{.Name}}" class="inline-flex items-center gap-1.5 rounded-full border border-slate-200 bg-white px-2.5 py-0.5 text-xs font-medium text-slate-600 transition hover:border-slate-300 hover:text-slate-900 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300 dark:hover:border-slate-700"
+         title="{{.DisplayName}} · {{if .Freeze.Active}}frozen: {{.Freeze.Reason}}{{else if .Connected}}connected{{else}}disconnected{{with .Err}}: {{.}}{{end}}{{end}}">
+        <span class="size-1.5 rounded-full {{if not .Connected}}bg-red-500{{else if .Freeze.Active}}bg-sky-400{{else}}bg-emerald-500{{end}}"></span>
+        {{.Name}}
+        <span class="rounded px-1 text-[10px] uppercase ring-1 ring-inset {{tierClass .Tier}}">{{.Tier}}</span>
+        {{- if .Freeze.Active}}<span class="text-sky-500" aria-label="frozen">❄</span>{{end}}
+      </a>
+      {{- end}}
+    </div>
+    {{- else}}
+    <span class="eyebrow shrink-0">Cluster</span>
+    <div class="flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-100/80 p-0.5 dark:border-slate-800 dark:bg-slate-900" role="navigation" aria-label="Clusters">
+      {{- range .Clusters}}
+      <a href="{{if eq $.ActiveNav "topology"}}/topology{{else if eq $.ActiveNav "insights"}}/insights{{else if eq $.ActiveNav "automation"}}/automation{{else if eq $.ActiveNav "audit"}}/audit{{else}}/resources{{end}}?cluster={{.Name}}"
+         class="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition-colors {{if eq .Name $.Cluster}}bg-white text-slate-900 shadow-xs dark:bg-slate-800 dark:text-white{{else}}text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200{{end}}">
+        <span class="size-1.5 rounded-full {{if .Freeze.Active}}bg-amber-500{{else if .Connected}}bg-emerald-500{{else}}bg-red-500{{end}}"></span>
+        <span>{{.Name}}</span>
+        {{- if .Freeze.Active}}<span title="Frozen: {{.Freeze.Reason}}" class="text-[10px] text-amber-600 dark:text-amber-400">❄</span>{{end}}
+      </a>
+      {{- end}}
+    </div>
+    {{- with .ClusterInfo.Workloads}}
+    <span class="hidden text-xs text-slate-400 lg:inline">deploys to {{range $i, $w := .}}{{if $i}}, {{end}}<span class="font-medium text-slate-600 dark:text-slate-300">{{or $w.DisplayName $w.Name}}</span>{{end}}</span>
+    {{- end}}
+    {{- end}}
+  </div>
+  {{- end}}
 </div>
 {{- end}}
 
@@ -87,11 +117,12 @@
     <div class="w-full max-w-xl overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl dark:border-slate-700 dark:bg-slate-900">
       <div class="flex items-center gap-2 border-b border-slate-200 px-4 py-3 dark:border-slate-800">
         <svg viewBox="0 0 20 20" fill="currentColor" class="size-4 text-slate-400"><path fill-rule="evenodd" d="M9 3.5a5.5 5.5 0 1 0 0 11 5.5 5.5 0 0 0 0-11ZM2 9a7 7 0 1 1 12.45 4.39l3.08 3.08a.75.75 0 1 1-1.06 1.06l-3.08-3.08A7 7 0 0 1 2 9Z" clip-rule="evenodd"/></svg>
-        <input id="cmdk-input" type="search" placeholder="Jump to any Kustomization, HelmRelease, OCIRepository…" autocomplete="off" spellcheck="false"
+        <input id="cmdk-input" type="search" placeholder="Search apps, clusters, versions, Flux objects…" autocomplete="off" spellcheck="false"
                class="w-full bg-transparent text-sm focus:outline-none">
         <kbd class="rounded border border-slate-300 px-1.5 font-mono text-[10px] text-slate-400 dark:border-slate-700">ESC</kbd>
       </div>
-      <div id="cmdk-results" class="max-h-96 divide-y divide-slate-100 overflow-y-auto text-sm dark:divide-slate-800"></div>
+      <div id="cmdk-results" class="max-h-[28rem] overflow-y-auto text-sm" role="listbox"></div>
+      <div class="flex items-center gap-3 border-t border-slate-100 px-4 py-2 text-[11px] text-slate-400 dark:border-slate-800"><span><kbd class="font-mono">↑↓</kbd> navigate</span><span><kbd class="font-mono">↵</kbd> open</span><span><kbd class="font-mono">esc</kbd> close</span></div>
     </div>
   </div>
   <div id="toasts" class="pointer-events-none fixed inset-x-0 bottom-0 z-40 flex flex-col items-center gap-2 p-4 sm:items-end" aria-live="polite"></div>

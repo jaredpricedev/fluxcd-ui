@@ -124,6 +124,7 @@ func (s *Server) backendFor(r *http.Request) (Backend, cluster.Info) {
 				GitPath:     cl.Config.GitPath,
 				Connected:   cl.Connected,
 				Freeze:      s.opts.Clusters.FreezeOf(name),
+				Workloads:   cl.Config.Workloads,
 			}
 			return cl.Store, info
 		}
@@ -222,12 +223,18 @@ func (s *Server) handleTopology(w http.ResponseWriter, r *http.Request) {
 
 type promotionsPage struct {
 	navPage
-	Matrix     *promote.Matrix
-	CanPromote bool
-	CanFreeze  bool
-	Requests   []requestView
-	Pipelines  []release.Pipeline
-	Release    releaseSection
+	Matrix       *promote.Matrix
+	CanPromote   bool
+	CanFreeze    bool
+	Requests     []requestView
+	Pipelines    []release.Pipeline
+	Release      releaseSection
+	Groups       []pipelineGroup
+	LaneCount    int
+	InFlight     int
+	OpenRequests int
+	Frozen       int
+	View         string // "" (lanes) or "matrix"
 }
 
 // requestView is a promotion request and what the viewer may do with it.
@@ -242,29 +249,38 @@ type requestView struct {
 
 func (s *Server) handlePromotions(w http.ResponseWriter, r *http.Request) {
 	nav := s.buildNav(r, "promotions")
-	mgr := s.opts.Clusters
-	if mgr == nil {
-		// Wrap single store in an ephemeral 1-cluster manager so /promotions still works.
-		mgr = cluster.NewManager(s.broker, s.log)
-		if st, ok := s.backend.(*store.Store); ok {
-			mgr.Add(cluster.ClusterConfig{Name: "default", DisplayName: "Cluster", Tier: "dev"}, st, nil)
-		}
-	}
-	ociReady := s.opts.OCIPromoter != nil && s.opts.OCIPromoter.Ready()
-	gitReady := s.opts.GitPromoter != nil && s.opts.GitPromoter.Ready()
-
 	ref := store.ObjectRef{Kind: "OCIRepository", Namespace: "flux-system"}
 	pp := promotionsPage{
 		navPage:    nav,
-		Matrix:     promote.BuildMatrix(r.Context(), mgr, ociReady, gitReady),
+		Matrix:     s.buildMatrix(r),
 		CanPromote: s.opts.Actions && s.allowed(r, authz.VerbPromote, ref),
 		CanFreeze:  s.opts.Actions && s.allowed(r, authz.VerbFreeze, ref),
+		View:       r.URL.Query().Get("view"),
+	}
+	f := s.buildFleet(r.Context())
+	pp.Groups = s.groupLanes(s.buildLanes(r, pp.Matrix, f))
+	for _, ci := range pp.Matrix.Clusters {
+		if ci.Freeze.Active {
+			pp.Frozen++
+		}
+	}
+	for _, g := range pp.Groups {
+		for _, l := range g.Lanes {
+			pp.LaneCount++
+			if l.InFlight {
+				pp.InFlight++
+			}
+		}
 	}
 	if rel := s.opts.Release; rel != nil {
 		pp.Pipelines = rel.Policy.Pipelines
 		pp.Requests = s.requestViews(r, rel)
-		rel.AnnotateMatrix(r.Context(), pp.Matrix)
 		pp.Release = s.releaseSection(r, rel)
+		for _, rq := range pp.Requests {
+			if rq.Status.Open() {
+				pp.OpenRequests++
+			}
+		}
 	}
 	s.render(w, http.StatusOK, "promotions-page", pp)
 }

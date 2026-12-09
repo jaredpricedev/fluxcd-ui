@@ -93,6 +93,14 @@ var conditionClasses = map[metav1.ConditionStatus]string{
 }
 
 func templateFuncs() template.FuncMap {
+	fm := baseFuncs()
+	for k, v := range fleetFuncs() {
+		fm[k] = v
+	}
+	return fm
+}
+
+func baseFuncs() template.FuncMap {
 	return template.FuncMap{
 		"shortRev":       flux.ShortRevision,
 		"ago":            ago,

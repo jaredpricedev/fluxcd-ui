@@ -1,0 +1,487 @@
+package web
+
+import (
+	"cmp"
+	"fmt"
+	"net/http"
+	"net/url"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/jaredpricedev/fluxcd-ui/internal/cluster"
+	"github.com/jaredpricedev/fluxcd-ui/internal/flux"
+	"github.com/jaredpricedev/fluxcd-ui/internal/promote"
+	"github.com/jaredpricedev/fluxcd-ui/internal/release"
+	"github.com/jaredpricedev/fluxcd-ui/internal/store"
+)
+
+// A lane is one promotable object (a matrix row) drawn as the path its
+// versions take through the fleet: each stage the version it runs, and
+// between stages what moves the next version along (an automatic
+// promotion after a soak, an approval, a gate, a freeze).
+
+type lane struct {
+	ID       string // for anchors
+	Row      promote.MatrixRow
+	Name     string
+	App      string // the app it belongs to
+	Pipeline string
+	Stages   []laneStage
+	InFlight bool
+	Status   string // what is happening, in a few words
+	Tone     string // ok, active, wait, fail
+}
+
+type laneStage struct {
+	Cell       promote.Cell
+	Info       cluster.Info
+	Stage      *release.Stage // nil when the object follows no pipeline
+	Targets    []string       // where the app runs from this cluster
+	Transition *laneTransition
+}
+
+// Source reports whether the stage is the pipeline's first: versions enter
+// the fleet there.
+func (s laneStage) Source() bool { return s.Transition == nil }
+
+// laneTransition is how a version gets into a stage from the previous one.
+type laneTransition struct {
+	// Kind is one of: synced, drift, promote, auto, soak, approval-needed,
+	// awaiting, held, idle-gate, frozen, blocked, verifying, absent.
+	Kind       string
+	Label      string
+	Detail     string
+	SoakPct    int
+	SoakText   string
+	PreviewURL string
+	Auto       bool
+	Approval   bool
+	Gate       bool
+	SoakDur    time.Duration
+	// Ready reports that the version passed its soak: a promotion now is
+	// not refused for it.
+	Ready bool
+}
+
+// Active reports whether something is moving or waiting on someone.
+func (t *laneTransition) Active() bool {
+	switch t.Kind {
+	case "synced", "drift", "absent", "idle-gate", "solo", "":
+		return false
+	}
+	return true
+}
+
+func (s *Server) promotionManager() *cluster.Manager {
+	mgr := s.opts.Clusters
+	if mgr == nil {
+		mgr = cluster.NewManager(s.broker, s.log)
+		if st, ok := s.backend.(*store.Store); ok {
+			mgr.Add(cluster.ClusterConfig{Name: "default", DisplayName: "Cluster", Tier: "dev"}, st, nil)
+		}
+	}
+	return mgr
+}
+
+// buildMatrix builds the promotion matrix, annotated by the release
+// pipelines.
+func (s *Server) buildMatrix(r *http.Request) *promote.Matrix {
+	ociReady := s.opts.OCIPromoter != nil && s.opts.OCIPromoter.Ready()
+	gitReady := s.opts.GitPromoter != nil && s.opts.GitPromoter.Ready()
+	m := promote.BuildMatrix(r.Context(), s.promotionManager(), ociReady, gitReady)
+	if rel := s.opts.Release; rel != nil {
+		rel.AnnotateMatrix(r.Context(), m)
+	}
+	return m
+}
+
+func previewURL(row promote.MatrixRow, from, to string) string {
+	v := url.Values{}
+	v.Set("kind", row.KindID)
+	v.Set("ns", row.Namespace)
+	v.Set("name", row.Name)
+	v.Set("from", from)
+	v.Set("to", to)
+	return "/promotions/preview?" + v.Encode()
+}
+
+// buildLanes turns the matrix into lanes, in-flight ones first.
+func (s *Server) buildLanes(r *http.Request, m *promote.Matrix, f *fleet) []*lane {
+	rel := s.opts.Release
+	infos := map[string]cluster.Info{}
+	for _, ci := range m.Clusters {
+		infos[ci.Name] = ci
+	}
+	var lanes []*lane
+	var namer *appNamer
+	for _, row := range m.Rows {
+		l := &lane{Row: row, Name: row.Name, ID: row.KindID + "-" + row.Namespace + "-" + row.Name}
+		cells := map[string]promote.Cell{}
+		for _, c := range row.Cells {
+			cells[c.Cluster] = c
+			if l.Pipeline == "" {
+				l.Pipeline = c.Pipeline
+			}
+		}
+		var pl *release.Pipeline
+		if rel != nil && l.Pipeline != "" {
+			for i := range rel.Policy.Pipelines {
+				if rel.Policy.Pipelines[i].Name == l.Pipeline {
+					pl = &rel.Policy.Pipelines[i]
+				}
+			}
+		}
+		var order []string
+		if pl != nil {
+			for _, st := range pl.Stages {
+				order = append(order, st.Cluster)
+			}
+		} else {
+			for _, c := range row.Cells {
+				order = append(order, c.Cluster)
+			}
+		}
+		appKey := ""
+		for i, name := range order {
+			c, ok := cells[name]
+			if !ok {
+				c = promote.Cell{Cluster: name}
+			}
+			info, ok := infos[name]
+			if !ok {
+				info = cluster.Info{Name: name, DisplayName: name}
+			}
+			ls := laneStage{Cell: c, Info: info}
+			if pl != nil {
+				ls.Stage = &pl.Stages[i]
+			}
+			for _, d := range s.laneDeployments(f, row, name) {
+				appKey = cmp.Or(appKey, d.App)
+				where := d.TargetName
+				if d.Local {
+					where = name + " (mgmt)"
+				}
+				if !slices.Contains(ls.Targets, where) {
+					ls.Targets = append(ls.Targets, where)
+				}
+			}
+			if i > 0 {
+				ls.Transition = s.transition(r, rel, row, c, ls.Stage, l.Stages)
+			}
+			l.Stages = append(l.Stages, ls)
+		}
+		if appKey == "" {
+			if namer == nil {
+				namer = newAppNamer(s.fleetSources())
+			}
+			appKey = namer.key(row.Name)
+		}
+		l.App = appKey
+		l.summarize()
+		lanes = append(lanes, l)
+	}
+	slices.SortStableFunc(lanes, func(a, b *lane) int {
+		return cmp.Or(boolRank(!a.InFlight, !b.InFlight), boolRank(a.Pipeline == "", b.Pipeline == ""), cmp.Compare(a.Name, b.Name))
+	})
+	return lanes
+}
+
+// laneDeployments are the app deployments of a matrix row in a cluster: the
+// HelmRelease itself, or what deploys from the OCIRepository.
+func (s *Server) laneDeployments(f *fleet, row promote.MatrixRow, clusterName string) []*appDeployment {
+	if f == nil {
+		return nil
+	}
+	var out []*appDeployment
+	for _, a := range f.Apps {
+		for _, d := range a.Deployments {
+			if d.Cluster != clusterName {
+				continue
+			}
+			if d.KindID == row.KindID && d.Namespace == row.Namespace && d.Name == row.Name ||
+				d.SourceKind == row.Kind && d.SourceNS == row.Namespace && d.SourceName == row.Name {
+				out = append(out, d)
+			}
+		}
+	}
+	return out
+}
+
+func (s *Server) transition(r *http.Request, rel *release.Service, row promote.MatrixRow, c promote.Cell, st *release.Stage, prev []laneStage) *laneTransition {
+	t := &laneTransition{}
+	if st != nil {
+		t.Auto = st.AutoPromote
+		t.Approval = st.Approval.Required
+		t.Gate = st.Mode == release.ModeFreezeGate
+		t.SoakDur = st.Soak.Duration
+	}
+	if c.AutoPromote {
+		t.Auto = true
+	}
+	var upstream *promote.Cell
+	for i := len(prev) - 1; i >= 0; i-- {
+		if prev[i].Cell.Present {
+			upstream = &prev[i].Cell
+			break
+		}
+	}
+	switch {
+	case !c.Present:
+		t.Kind, t.Label = "absent", "Not deployed"
+	case c.Blocked != "":
+		t.Kind, t.Label, t.Detail = "blocked", "Blocked", c.Blocked
+	case c.Request != "":
+		t.Kind, t.Label = "awaiting", "Awaiting approval"
+		t.Detail = c.Request
+	case c.GateHeld && c.Behind:
+		t.Kind, t.Label = "held", "New build held at gate"
+		t.Detail = "pending " + shortDigestLabel(c.GatePendingDigest)
+		t.PreviewURL = previewURL(row, c.PromoteFrom, c.Cluster)
+	case c.Behind && c.Frozen:
+		t.Kind, t.Label = "frozen", "Frozen"
+		t.Detail = c.PromoteLabel + " waits for the freeze to end"
+		t.PreviewURL = previewURL(row, c.PromoteFrom, c.Cluster)
+	case c.Behind:
+		t.PreviewURL = previewURL(row, c.PromoteFrom, c.Cluster)
+		soakMet := true
+		if rel != nil && t.SoakDur > 0 {
+			if plan, err := rel.Plan(r.Context(), row.KindID, row.Namespace, row.Name, c.PromoteFrom, c.Cluster); err == nil {
+				g := rel.Gate(r.Context(), plan)
+				if g.Soak() > 0 {
+					healthy := min(g.HealthyFor, g.Soak())
+					t.SoakPct = int(healthy * 100 / g.Soak())
+					t.SoakText = release.FormatDuration(healthy.Round(time.Minute)) + " of " + release.FormatDuration(g.Soak())
+					soakMet = g.SoakMet()
+				}
+			}
+		}
+		t.Ready = soakMet
+		switch {
+		case t.Approval:
+			t.Kind, t.Label = "approval-needed", "Ready to request"
+			if !soakMet {
+				t.Label = "Soaking, then approval"
+			}
+		case t.Auto && !soakMet:
+			t.Kind, t.Label = "soak", "Soaking in "+c.PromoteFrom
+		case t.Auto:
+			t.Kind, t.Label = "auto", "Promoting automatically"
+		default:
+			t.Kind, t.Label = "promote", "Ready to promote"
+			if !soakMet {
+				t.Label = "Soaking in " + c.PromoteFrom
+			}
+		}
+		t.Detail = c.PromoteLabel + " from " + c.PromoteFrom
+		if c.BumpType != "" && c.BumpType != "digest" {
+			t.Detail += " · " + c.BumpType
+		}
+		if c.StageNote != "" {
+			t.Detail = c.StageNote
+		}
+	case c.RolloutPhase == release.PhaseVerifying:
+		t.Kind, t.Label, t.Detail = "verifying", "Verifying", c.RolloutNote
+	case c.GateHeld:
+		t.Kind, t.Label = "idle-gate", "Gate closed"
+		t.Detail = "no newer build in the registry"
+	case upstream == nil:
+		t.Kind, t.Label = "solo", "Only here"
+		t.Detail = "no earlier stage runs it"
+	case upstream.Label != "" && upstream.Label != c.Label:
+		t.Kind, t.Label = "drift", "Differs"
+		t.Detail = c.Label + " here, " + upstream.Label + " in " + upstream.Cluster
+	default:
+		t.Kind, t.Label = "synced", "In sync"
+	}
+	return t
+}
+
+func (l *lane) summarize() {
+	l.Tone, l.Status = "ok", "All stages in sync"
+	if len(l.Stages) > 0 {
+		last := l.Stages[len(l.Stages)-1].Cell
+		if last.Present && last.Label != "" {
+			l.Status = last.Label + " everywhere"
+		}
+	}
+	for _, st := range l.Stages {
+		t := st.Transition
+		if t == nil || !t.Active() {
+			continue
+		}
+		l.InFlight = true
+		to := st.Info.Name
+		switch t.Kind {
+		case "blocked":
+			l.Tone, l.Status = "fail", "Blocked from "+to
+		case "verifying":
+			l.Tone, l.Status = "active", "Verifying in "+to
+		case "awaiting":
+			l.Tone, l.Status = "wait", "Awaiting approval for "+to
+		case "held":
+			l.Tone, l.Status = "wait", "Build held at "+to+" gate"
+		case "frozen":
+			l.Tone, l.Status = "wait", to+" is frozen"
+		case "soak":
+			l.Tone, l.Status = "active", fmt.Sprintf("Soaking %d%% before %s", t.SoakPct, to)
+		case "auto":
+			l.Tone, l.Status = "active", "Promoting to "+to
+		case "approval-needed":
+			l.Tone, l.Status = "wait", "Ready for "+to+" approval"
+		case "promote":
+			l.Tone, l.Status = "wait", st.Cell.PromoteLabel+" ready for "+to
+		}
+		return
+	}
+	for _, st := range l.Stages {
+		if st.Cell.Present && st.Cell.State == flux.StateFailed {
+			l.Tone, l.Status = "fail", "Failing in "+st.Info.Name
+			return
+		}
+	}
+	for _, st := range l.Stages {
+		if st.Transition != nil && st.Transition.Kind == "drift" {
+			l.Status = "Environments differ"
+			return
+		}
+	}
+}
+
+// NextAction is the stage a person can move a version into now.
+func (l *lane) NextAction() *laneStage {
+	for i := range l.Stages {
+		if t := l.Stages[i].Transition; t != nil && t.ActionLabel() != "" && t.Kind != "frozen" && (t.Ready || t.Kind == "held") {
+			return &l.Stages[i]
+		}
+	}
+	return nil
+}
+
+// ActionLabel names the button that moves a version across the transition.
+func (t *laneTransition) ActionLabel() string {
+	if t.PreviewURL == "" {
+		return ""
+	}
+	switch t.Kind {
+	case "promote":
+		return "Promote"
+	case "approval-needed":
+		return "Request"
+	case "held":
+		return "Release gate"
+	case "frozen":
+		return "Review"
+	}
+	return ""
+}
+
+// laneRank orders an app's lanes: the pipeline's row first, then the
+// source the deployments chart or build from (promoting it moves every
+// release made from it), then the lane spanning the most clusters.
+func laneRank(l *lane) [3]int {
+	r := [3]int{1, 1, -len(l.Stages)}
+	if l.Pipeline != "" {
+		r[0] = 0
+	}
+	switch l.Row.KindID {
+	case "ocirepositories", "gitrepositories", "helmcharts", "buckets":
+		r[1] = 0
+	}
+	return r
+}
+
+func betterLane(a, b *lane) bool {
+	ra, rb := laneRank(a), laneRank(b)
+	for i := range ra {
+		if ra[i] != rb[i] {
+			return ra[i] < rb[i]
+		}
+	}
+	return false
+}
+
+// laneFor finds the app's lane.
+func laneFor(lanes []*lane, app string) *lane {
+	var found *lane
+	for _, l := range lanes {
+		if l.App == app && (found == nil || betterLane(l, found)) {
+			found = l
+		}
+	}
+	return found
+}
+
+// primaryLanes keeps one lane per app, in order: a HelmRelease charting
+// from a promoted OCIRepository moves with it, and its lane, or the lane of
+// the same release in another namespace, would repeat the source's.
+func primaryLanes(lanes []*lane) []*lane {
+	best := map[string]*lane{}
+	for _, l := range lanes {
+		if b, ok := best[l.App]; !ok || betterLane(l, b) {
+			best[l.App] = l
+		}
+	}
+	var out []*lane
+	for _, l := range lanes {
+		if l.App == "" || best[l.App] == l {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+func lanesInFlight(lanes []*lane, limit int) []*lane {
+	var out []*lane
+	for _, l := range primaryLanes(lanes) {
+		if l.InFlight {
+			out = append(out, l)
+		}
+		if len(out) == limit {
+			break
+		}
+	}
+	return out
+}
+
+// pipelineLanes groups lanes by pipeline, in policy order; lanes outside any
+// pipeline come last.
+type pipelineGroup struct {
+	Pipeline *release.Pipeline
+	Name     string
+	Lanes    []*lane
+}
+
+func (s *Server) groupLanes(lanes []*lane) []pipelineGroup {
+	var groups []pipelineGroup
+	if rel := s.opts.Release; rel != nil {
+		for i := range rel.Policy.Pipelines {
+			pl := &rel.Policy.Pipelines[i]
+			g := pipelineGroup{Pipeline: pl, Name: pl.Name}
+			for _, l := range lanes {
+				if l.Pipeline == pl.Name {
+					g.Lanes = append(g.Lanes, l)
+				}
+			}
+			if len(g.Lanes) > 0 {
+				groups = append(groups, g)
+			}
+		}
+	}
+	var rest []*lane
+	for _, l := range primaryLanes(lanes) {
+		if l.Pipeline == "" {
+			rest = append(rest, l)
+		}
+	}
+	if len(rest) > 0 {
+		groups = append(groups, pipelineGroup{Name: ""})
+		groups[len(groups)-1].Lanes = rest
+	}
+	return groups
+}
+
+// tierShort abbreviates a tier for tight spots.
+func tierShort(t string) string {
+	return strings.ToUpper(t[:min(len(t), 4)])
+}

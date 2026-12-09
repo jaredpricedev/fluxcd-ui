@@ -61,7 +61,7 @@ func TestInsightsPage(t *testing.T) {
 	body := getInsights(t, srv, "/insights")
 	assertContains(t, body,
 		"Delivery Insights",
-		`href="/insights?cluster=dev" class="rounded-lg px-2.5 py-1 font-medium transition-colors bg-indigo-50`, // active nav
+		`href="/insights?cluster=dev" class="navlink" aria-current="page"`, // active nav
 		`<option value="prod" selected>`, `<option value="30d" selected>`, "data-autosubmit",
 		"Deployment frequency", "Lead time for changes", "Change failure rate", "Time to restore service",
 		`aria-labelledby="deploy-chart-title deploy-chart-desc"`, "Deployments per week", "<path d=\"M",

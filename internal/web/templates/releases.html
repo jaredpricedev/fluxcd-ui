@@ -1,0 +1,375 @@
+{{define "lane-compact" -}}
+<div class="flex flex-wrap items-center gap-x-5 gap-y-2 px-4 py-3" data-lane="{{.ID}}">
+  <div class="w-48 min-w-0">
+    <a href="/apps/{{.App}}" class="block truncate text-sm font-semibold hover:text-indigo-600 dark:hover:text-indigo-400">{{.Name}}</a>
+    <p class="truncate text-[11px] font-medium {{laneTone .Tone}}">{{.Status}}</p>
+  </div>
+  <ol class="flex min-w-0 flex-1 items-center">
+    {{- range .Stages}}
+    {{- with .Transition}}
+    <li class="flex min-w-10 flex-1 items-center {{transClass .Kind}}" title="{{.Label}}{{with .Detail}}: {{.}}{{end}}">
+      <span class="h-0.5 flex-1 rounded {{if transFlowing .Kind}}lane-flow{{else if eq .Kind "absent"}}bg-slate-200 dark:bg-slate-800{{else}}bg-current opacity-60{{end}}"></span>
+      <span class="mx-1 grid size-5 shrink-0 place-items-center rounded-full bg-white ring-1 ring-current dark:bg-slate-900 [&_svg]:size-3">{{template "icon" (transIcon .Kind)}}</span>
+      <span class="h-0.5 flex-1 rounded {{if transFlowing .Kind}}lane-flow{{else if eq .Kind "absent"}}bg-slate-200 dark:bg-slate-800{{else}}bg-current opacity-60{{end}}"></span>
+    </li>
+    {{- end}}
+    <li class="shrink-0">
+      <span class="inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-xs {{if .Cell.Present}}border-slate-200 bg-white dark:border-slate-700 dark:bg-slate-900{{else}}border-dashed border-slate-300 text-slate-400 dark:border-slate-700{{end}}">
+        {{- if .Cell.Present}}<span class="size-1.5 rounded-full {{dotClass .Cell.State}}"></span>{{end}}
+        <span class="text-slate-500">{{.Info.Name}}</span>
+        <span class="font-mono font-semibold">{{if .Cell.Present}}{{or .Cell.Label "—"}}{{else}}—{{end}}</span>
+        {{- if .Cell.Frozen}}<span class="text-sky-500">❄</span>{{end}}
+      </span>
+    </li>
+    {{- end}}
+  </ol>
+  {{- with .NextAction}}
+  <button type="button" hx-get="{{.Transition.PreviewURL}}" hx-target="#modal" hx-swap="innerHTML" class="btn btn-primary">{{.Transition.ActionLabel}} {{.Cell.PromoteLabel}} → {{.Info.Name}}</button>
+  {{- end}}
+</div>
+{{- end}}
+
+{{define "lane-full" -}}
+{{- $l := .}}
+<article id="lane-{{.ID}}" class="scroll-mt-28 px-4 py-4" data-lane="{{.ID}}">
+  <div class="flex flex-wrap items-start justify-between gap-3">
+    <div class="min-w-0">
+      <div class="flex flex-wrap items-center gap-2">
+        <a href="/apps/{{.App}}" class="text-base font-semibold hover:text-indigo-600 dark:hover:text-indigo-400">{{.Name}}</a>
+        <span class="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-300">{{.Row.Kind}}</span>
+        <span class="text-xs text-slate-400">{{.Row.Namespace}}</span>
+        <span class="text-xs font-medium {{laneTone .Tone}}">● {{.Status}}</span>
+      </div>
+      {{- with .Row.OCIURL}}<p class="mt-0.5 max-w-xl truncate font-mono text-[11px] text-slate-400" title="{{.}}">{{.}}</p>{{end}}
+    </div>
+    <div class="flex items-center gap-1.5">
+      <a href="/compare?kind={{.Row.KindID}}&ns={{.Row.Namespace}}&name={{.Row.Name}}" class="btn btn-ghost">Compare</a>
+      <a href="/apps/{{.App}}" class="btn btn-ghost">App →</a>
+    </div>
+  </div>
+  <div class="mt-3 flex items-stretch overflow-x-auto pb-1">
+    {{- range .Stages}}
+    {{- $st := .}}
+    {{- with .Transition}}
+    <div class="flex w-44 shrink-0 flex-col justify-center px-1.5 {{transClass .Kind}}" data-transition="{{.Kind}}">
+      <div class="flex flex-wrap items-center justify-center gap-1 text-[10px] font-medium text-slate-500">
+        {{- if .Auto}}<span class="chip bg-emerald-50 px-1.5 text-emerald-700 ring-emerald-200 dark:bg-emerald-500/10 dark:text-emerald-300 dark:ring-emerald-500/30" title="Promoted automatically once the previous stage passes">⚡ auto</span>{{end}}
+        {{- if gt .SoakDur 0}}<span class="chip chip-slate px-1.5" title="Healthy this long upstream first">soak {{dur .SoakDur}}</span>{{end}}
+        {{- if .Approval}}<span class="chip bg-amber-50 px-1.5 text-amber-700 ring-amber-200 dark:bg-amber-500/10 dark:text-amber-300 dark:ring-amber-500/30">approval</span>{{end}}
+        {{- if .Gate}}<span class="chip bg-violet-50 px-1.5 text-violet-700 ring-violet-200 dark:bg-violet-500/10 dark:text-violet-300 dark:ring-violet-500/30">gate</span>{{end}}
+      </div>
+      <div class="my-1.5 flex items-center">
+        <span class="h-0.5 flex-1 rounded {{if transFlowing .Kind}}lane-flow{{else if eq .Kind "absent"}}bg-slate-200 dark:bg-slate-800{{else}}bg-current opacity-60{{end}}"></span>
+        <span class="mx-1 grid size-6 shrink-0 place-items-center rounded-full bg-white ring-1 ring-current dark:bg-slate-900 [&_svg]:size-3.5">{{template "icon" (transIcon .Kind)}}</span>
+        <span class="h-0.5 flex-1 rounded {{if transFlowing .Kind}}lane-flow{{else if eq .Kind "absent"}}bg-slate-200 dark:bg-slate-800{{else}}bg-current opacity-60{{end}}"></span>
+        <svg viewBox="0 0 6 10" class="h-2.5 w-1.5 fill-current" aria-hidden="true"><path d="M0 0 6 5 0 10Z"/></svg>
+      </div>
+      <p class="text-center text-[11px] font-semibold">{{.Label}}</p>
+      {{- with .Detail}}<p class="line-clamp-2 text-center text-[11px] text-slate-500 dark:text-slate-400" title="{{.}}">{{.}}</p>{{end}}
+      {{- if .SoakText}}
+      <div class="mx-auto mt-1 w-28">{{template "progress" .SoakPct}}<p class="mt-0.5 text-center text-[10px] text-slate-500 tabular-nums">{{.SoakText}}</p></div>
+      {{- end}}
+      {{- with .ActionLabel}}
+      <div class="mt-1.5 text-center"><button type="button" hx-get="{{$st.Transition.PreviewURL}}" hx-target="#modal" hx-swap="innerHTML" class="btn {{if or $st.Transition.Ready (eq $st.Transition.Kind "held")}}btn-primary{{end}}"{{if not (or $st.Transition.Ready (eq $st.Transition.Kind "held"))}} title="The version has not soaked yet: the preview shows what blocks it"{{end}}>{{.}}{{if ne $st.Transition.Kind "held"}} {{$st.Cell.PromoteLabel}}{{end}} →</button></div>
+      {{- end}}
+    </div>
+    {{- end}}
+    <div class="w-52 min-w-52 flex-1 shrink-0 rounded-xl border p-3 xl:max-w-80 {{if not .Cell.Present}}border-dashed border-slate-300 bg-slate-50/50 dark:border-slate-700 dark:bg-slate-900/30{{else if eq (printf "%s" .Cell.State) "Failed"}}border-red-200 bg-red-50/40 dark:border-red-500/30 dark:bg-red-500/5{{else}}border-slate-200 bg-white dark:border-slate-700 dark:bg-slate-900{{end}}" data-stage="{{.Info.Name}}">
+      <div class="flex items-center justify-between gap-1">
+        <span class="flex min-w-0 items-center gap-1.5">
+          <span class="truncate text-xs font-semibold">{{.Info.Name}}</span>
+          <span class="rounded px-1 text-[9px] font-semibold uppercase ring-1 ring-inset {{tierClass .Info.Tier}}">{{.Info.Tier}}</span>
+        </span>
+        {{- if .Cell.Frozen}}<span class="text-xs text-sky-500" title="Frozen">❄</span>{{end}}
+        {{- if .Cell.GateHeld}}<span class="text-[10px] font-medium {{if eq .Cell.GateState "releasing"}}text-sky-600 dark:text-sky-300{{else}}text-violet-600 dark:text-violet-300{{end}}" data-gate-state="{{.Cell.GateState}}">{{if eq .Cell.GateState "releasing"}}🔓 releasing{{else}}🔒 held{{end}}</span>{{end}}
+      </div>
+      {{- if .Cell.Present}}
+      <button type="button" hx-get="/objects/{{$l.Row.KindID}}/{{$l.Row.Namespace}}/{{$l.Row.Name}}?cluster={{.Cell.Cluster}}" hx-target="#drawer" hx-swap="innerHTML"
+              class="mt-1.5 flex w-full items-center gap-2 text-left">
+        <span class="size-2 shrink-0 rounded-full {{dotClass .Cell.State}}"></span>
+        <span class="truncate font-mono text-lg leading-tight font-semibold tracking-tight hover:text-indigo-600 dark:hover:text-indigo-400"{{if ne .Cell.Label .Cell.Version}} title="tag {{.Cell.Version}}"{{end}}>{{or .Cell.Label "—"}}</span>
+      </button>
+      {{- with .Cell.Digest}}<p class="mt-0.5 font-mono text-[10px] text-slate-400">{{shortRev .}}</p>{{end}}
+      {{- with .Cell.GatePendingDigest}}<p class="font-mono text-[10px] text-violet-600 dark:text-violet-400" title="Pending digest waiting in registry">next {{shortRev .}}</p>{{end}}
+      {{- with .Targets}}
+      <div class="mt-2 flex flex-wrap gap-1">{{range .}}<span class="chip chip-slate px-1.5 text-[10px]">→ {{.}}</span>{{end}}</div>
+      {{- end}}
+      {{- with .Cell.RolloutPhase}}<div class="mt-1.5" title="{{$st.Cell.RolloutNote}}">{{template "rollout-phase" .}}</div>{{end}}
+      {{- with .Cell.GateWarning}}<p class="mt-1 text-[10px] text-amber-700 dark:text-amber-300">⚠ {{.}}</p>{{end}}
+      {{- else}}
+      <p class="mt-2 text-xs text-slate-400">Not deployed</p>
+      {{- end}}
+    </div>
+    {{- end}}
+  </div>
+</article>
+{{- end}}
+
+{{define "promotions-page" -}}
+{{- template "page-shell-open" .}}
+  <main class="mx-auto max-w-screen-2xl space-y-6 px-4 py-6 sm:px-6">
+    <section class="flex flex-wrap items-end justify-between gap-4">
+      <div>
+        <p class="eyebrow">Releases</p>
+        <h1 class="mt-1 text-2xl font-semibold tracking-tight">How versions move through the fleet</h1>
+        <p class="mt-1 max-w-3xl text-sm text-slate-500 dark:text-slate-400">Every promotable object as a lane across its pipeline: what each management cluster runs, and between stages what the next version waits for — a soak, an approval, a gate, a freeze. Promote, request or release in one click.</p>
+      </div>
+      <div class="flex flex-wrap items-center gap-2 text-xs">
+        <span class="chip {{if .Matrix.OCIPromoteReady}}bg-emerald-50 text-emerald-700 ring-emerald-600/20 dark:bg-emerald-500/10 dark:text-emerald-300{{else}}chip-slate{{end}}">OCI Re-Tag: {{if .Matrix.OCIPromoteReady}}Ready{{else}}Configure credentials{{end}}</span>
+        <span class="chip {{if .Matrix.GitPRReady}}bg-emerald-50 text-emerald-700 ring-emerald-600/20 dark:bg-emerald-500/10 dark:text-emerald-300{{else}}chip-slate{{end}}">GitOps PR: {{if .Matrix.GitPRReady}}Ready{{else}}Configure --git-provider{{end}}</span>
+      </div>
+    </section>
+
+    <section class="grid grid-cols-2 gap-3 md:grid-cols-4" aria-label="Release summary">
+      <div class="card p-4"><p class="eyebrow">In flight</p><p class="mt-2 text-2xl font-semibold tabular-nums">{{.InFlight}}<span class="text-base text-slate-400"> / {{.LaneCount}}</span></p></div>
+      <a href="#promotion-requests" class="card p-4 hover:border-slate-300"><p class="eyebrow">Awaiting approval</p><p class="mt-2 text-2xl font-semibold tabular-nums {{if .OpenRequests}}text-amber-600 dark:text-amber-300{{end}}">{{.OpenRequests}}</p></a>
+      <a href="#rollouts" class="card p-4 hover:border-slate-300"><p class="eyebrow">Blocked versions</p><p class="mt-2 text-2xl font-semibold tabular-nums {{if .Release.Blocked}}text-red-600 dark:text-red-400{{end}}">{{len .Release.Blocked}}</p></a>
+      <a href="#freeze" class="card p-4 hover:border-slate-300"><p class="eyebrow">Frozen clusters</p><p class="mt-2 text-2xl font-semibold tabular-nums {{if .Frozen}}text-sky-600 dark:text-sky-300{{end}}">{{if .Frozen}}❄ {{.Frozen}}{{else}}0{{end}}</p></a>
+    </section>
+
+    {{- template "promotion-requests" .Requests}}
+
+    {{- range .Groups}}
+    <section class="card overflow-hidden" aria-label="{{if .Pipeline}}Pipeline {{.Name}}{{else}}Objects outside pipelines{{end}}">
+      <div class="card-head">
+        {{- if .Pipeline}}
+        <div class="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
+          <span class="text-sm font-semibold text-violet-700 dark:text-violet-300">Pipeline {{.Name}}</span>
+          {{- with .Pipeline.Match.Kinds}}<span class="text-slate-400">{{join . ", "}}</span>{{end}}
+          {{- with .Pipeline.Match.Namespaces}}<span class="text-slate-400">ns {{join . ", "}}</span>{{end}}
+          {{- with .Pipeline.Match.Names}}<span class="text-slate-400">names {{join . ", "}}</span>{{end}}
+          <span class="text-slate-300 dark:text-slate-600">|</span>
+          {{- range $i, $st := .Pipeline.Stages}}
+          {{- if $i}}<span class="text-slate-400" aria-hidden="true">→</span>{{end}}
+          <span class="inline-flex items-center gap-1 rounded-md bg-slate-50 px-2 py-0.5 ring-1 ring-slate-200 ring-inset dark:bg-slate-800 dark:ring-slate-700">
+            <span class="font-mono font-medium">{{$st.Cluster}}</span>
+            {{- if $i}}
+            {{- if $st.AutoPromote}}<span class="rounded bg-emerald-100 px-1 text-[10px] font-medium text-emerald-800 dark:bg-emerald-500/20 dark:text-emerald-300" title="Promoted automatically once the previous stage passes">auto</span>{{end}}
+            {{- if gt $st.Soak.Duration 0}}<span class="text-[10px] text-slate-500" title="Healthy this long in the previous stage first">soak {{dur $st.Soak.Duration}}</span>{{end}}
+            {{- if $st.Approval.Required}}<span class="rounded bg-amber-100 px-1 text-[10px] font-medium text-amber-800 dark:bg-amber-500/20 dark:text-amber-300" title="Promotions are requested and approved">{{$st.Approval.MinApprovals}} approval{{if gt $st.Approval.MinApprovals 1}}s{{end}}</span>{{end}}
+            {{- with $st.Mode}}<span class="text-[10px] text-slate-500">{{.}}</span>{{end}}
+            {{- end}}
+          </span>
+          {{- end}}
+        </div>
+        {{- else}}
+        <div>
+          <h2 class="text-sm font-semibold">Outside pipelines</h2>
+          <p class="text-xs text-slate-500">Promoted by hand between clusters, in cluster order.</p>
+        </div>
+        {{- end}}
+        <span class="chip chip-slate">{{len .Lanes}} object{{if ne (len .Lanes) 1}}s{{end}}</span>
+      </div>
+      <div class="divide-y divide-slate-100 dark:divide-slate-800/80">
+        {{- range .Lanes}}{{template "lane-full" .}}{{end}}
+      </div>
+    </section>
+    {{- else}}
+    <section class="card px-6 py-12 text-center text-sm text-slate-500">No OCIRepositories or HelmReleases found across configured clusters.</section>
+    {{- end}}
+
+    <div class="space-y-6">
+      <div class="min-w-0">
+        {{- template "release-rollouts" .Release}}
+      </div>
+      <div id="freeze" class="min-w-0 scroll-mt-28 space-y-4">
+        <div>
+          <h2 class="flex items-center gap-2 text-sm font-semibold">{{template "icon" "snow"}}Freezes</h2>
+          <p class="text-xs text-slate-500">Freeze a management cluster to stop every promotion and reconciliation into it.</p>
+        </div>
+        {{- template "freeze-windows" .Release.Windows}}
+        {{- template "freeze-panel" .}}
+      </div>
+    </div>
+
+    <details class="card group/m overflow-hidden"{{if eq .View "matrix"}} open{{end}}>
+      <summary class="card-head cursor-pointer list-none">
+        <div>
+          <h2 class="text-sm font-semibold">Matrix</h2>
+          <p class="text-xs text-slate-500">Every object × every cluster, with the raw version, digest and controller notes.</p>
+        </div>
+        <span class="text-xs text-slate-500 group-open/m:hidden">Show ▾</span><span class="hidden text-xs text-slate-500 group-open/m:inline">Hide ▴</span>
+      </summary>
+      <div class="p-3">{{template "promotion-matrix" .}}</div>
+    </details>
+  </main>
+{{- template "chrome-foot" .}}
+{{- end}}
+
+{{define "promotion-requests" -}}
+    {{- with .}}
+    <section class="card overflow-hidden scroll-mt-28" aria-label="Promotion requests" id="promotion-requests">
+      <div class="card-head block">
+        <h2 class="flex items-center gap-2 text-sm font-semibold">{{template "icon" "user"}}Promotion requests</h2>
+        <p class="text-xs text-slate-500">Promotions into stages that require approval. An approved request is made as soon as its soak time has passed and its target is not frozen.</p>
+      </div>
+      <ul class="divide-y divide-slate-100 dark:divide-slate-800">
+        {{- range .}}
+        <li class="flex flex-wrap items-start justify-between gap-3 px-4 py-3 text-sm" data-request="{{.ID}}">
+          <div class="min-w-0 space-y-1">
+            <div class="flex flex-wrap items-center gap-2">
+              <span class="rounded-full px-2 py-0.5 text-[11px] font-medium ring-1 ring-inset {{requestStatusClass .Status}}">{{.Status}}</span>
+              <span class="font-medium">{{.Target}}</span>
+              <span class="font-mono text-xs">{{or .PreviousShown "none"}} → <span class="font-semibold text-indigo-600 dark:text-indigo-400">{{.Shown}}</span></span>
+              <span class="text-xs text-slate-500">{{.From}} → {{.To}} · {{.Mode}}{{with .Pipeline}} · pipeline {{.}}{{end}}</span>
+            </div>
+            <p class="text-xs text-slate-500">Requested by <span class="font-medium text-slate-700 dark:text-slate-300">{{.RequestedBy}}</span> <span title="{{timestamp .Created}}">{{ago .Created}} ago</span>
+              · approvals {{len .Approvals}}/{{.MinApprovals}}{{with .Groups}} from {{join . ", "}}{{end}}
+              {{- with .ApprovedBy}} ({{join . ", "}}){{end}}
+              {{- if .Status.Open}} · expires <span title="{{timestamp .ExpiresAt}}">{{datetime .ExpiresAt}}</span>{{end}}</p>
+            {{- with .Waiting}}<p class="text-xs text-sky-700 dark:text-sky-300">⏳ {{.}}</p>{{end}}
+            {{- with .Result}}<p class="text-xs text-slate-600 dark:text-slate-400">{{.}}</p>{{end}}
+            {{- with .Decided}}{{with .Comment}}<p class="text-xs text-slate-600 dark:text-slate-400">“{{.}}”</p>{{end}}{{end}}
+            {{- range .Approvals}}{{with .Comment}}<p class="text-xs text-slate-600 dark:text-slate-400">“{{.}}”</p>{{end}}{{end}}
+            {{- with .WhyNot}}<p class="text-xs text-slate-400">{{.}}</p>{{end}}
+          </div>
+          {{- if or .CanApprove .CanReject .CanCancel}}
+          <form class="flex flex-wrap items-center gap-1.5" hx-swap="none">
+            {{- if or .CanApprove .CanReject}}
+            <input name="comment" type="text" placeholder="Comment (optional)" class="w-44 rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs dark:border-slate-700 dark:bg-slate-950">
+            {{- end}}
+            {{- if .CanApprove}}<button type="submit" data-action hx-post="/promotions/requests/{{.ID}}/approve" class="rounded-lg bg-emerald-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-emerald-500">Approve</button>{{end}}
+            {{- if .CanReject}}<button type="submit" data-action hx-post="/promotions/requests/{{.ID}}/reject" class="rounded-lg border border-red-300 bg-red-50 px-2.5 py-1 text-xs font-medium text-red-700 hover:bg-red-100 dark:border-red-500/30 dark:bg-red-500/10 dark:text-red-300">Reject</button>{{end}}
+            {{- if .CanCancel}}<button type="submit" data-action hx-post="/promotions/requests/{{.ID}}/cancel" class="rounded-lg border border-slate-300 px-2.5 py-1 text-xs font-medium text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300">Cancel request</button>{{end}}
+          </form>
+          {{- end}}
+        </li>
+        {{- end}}
+      </ul>
+    </section>
+    {{- end}}
+
+{{- end}}
+
+{{define "freeze-panel" -}}
+    {{- if gt (len .Matrix.Clusters) 0}}
+    <section class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+      {{- range .Matrix.Clusters}}
+      <div class="card p-4">
+        <div class="flex items-center justify-between gap-2">
+          <div class="flex items-center gap-2">
+            <span class="font-semibold">{{.DisplayName}}</span>
+            <span class="rounded-full px-2 py-0.5 text-[11px] font-medium uppercase ring-1 ring-inset {{tierClass .Tier}}">{{.Tier}}</span>
+          </div>
+          <span class="text-xs {{if .Freeze.Active}}font-semibold text-amber-600 dark:text-amber-400{{else if .Connected}}text-emerald-600 dark:text-emerald-400{{else}}text-red-500{{end}}">
+            {{if .Freeze.Active}}❄ Frozen{{else if .Connected}}● Connected{{else}}● Disconnected{{end}}
+          </span>
+        </div>
+        <div class="mt-2 space-y-0.5 font-mono text-[11px] text-slate-500">
+          {{- with .OCITag}}<p>OCI channel tag: <span class="text-slate-700 dark:text-slate-300">:{{.}}</span></p>{{end}}
+          {{- with .GitRepo}}<p>GitOps repo: <span class="text-slate-700 dark:text-slate-300">{{.}}</span>{{with $.Cluster}}{{end}}</p>{{end}}
+        </div>
+        {{- if $.CanFreeze}}
+        <div class="mt-3 border-t border-slate-100 pt-3 dark:border-slate-800">
+          {{- if .Freeze.Active}}
+          <p class="mb-2 text-xs text-amber-700 dark:text-amber-300">{{.Freeze.Reason}} (by {{.Freeze.By}}){{with .Freeze.Namespaces}} · namespaces {{join . ", "}}{{end}}{{if not .Freeze.ExpiresAt.IsZero}} · until <span title="{{timestamp .Freeze.ExpiresAt}}">{{datetime .Freeze.ExpiresAt}}</span>{{end}}</p>
+          <button type="button" data-action hx-post="/clusters/{{.Name}}/unfreeze" hx-swap="none"
+                  class="rounded-lg border border-amber-400 bg-amber-50 px-2.5 py-1 text-xs font-medium text-amber-900 hover:bg-amber-100 dark:border-amber-500/40 dark:bg-amber-500/15 dark:text-amber-200">
+            Unfreeze {{.Name}}
+          </button>
+          {{- else}}
+          <form hx-post="/clusters/{{.Name}}/freeze" hx-swap="none" class="flex flex-wrap items-center gap-1.5">
+            <input name="reason" type="text" placeholder="Freeze reason…" class="min-w-0 flex-1 rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs dark:border-slate-700 dark:bg-slate-950">
+            <input name="namespaces" type="text" placeholder="Namespaces (all)" title="Comma-separated namespaces or globs (team-*) to freeze; empty freezes the whole cluster" class="w-32 rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs dark:border-slate-700 dark:bg-slate-950">
+            <select name="duration" class="rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs dark:border-slate-700 dark:bg-slate-950">
+              <option value="2h">2h</option>
+              <option value="8h">8h</option>
+              <option value="24h">24h</option>
+              <option value="">Manual</option>
+            </select>
+            <button type="submit" data-action class="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200">❄ Freeze</button>
+          </form>
+          {{- end}}
+        </div>
+        {{- end}}
+      </div>
+      {{- end}}
+    </section>
+    {{- end}}
+
+{{- end}}
+
+{{define "promotion-matrix" -}}
+    <section class="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+      <div class="overflow-x-auto">
+        <table class="w-full text-left text-sm">
+          <thead class="border-b border-slate-200 bg-slate-50 text-xs font-medium tracking-wide text-slate-500 uppercase dark:border-slate-800 dark:bg-slate-900/60">
+            <tr>
+              <th class="px-4 py-3">Workload / OCI Artifact</th>
+              {{- range .Matrix.Clusters}}
+              <th class="px-4 py-3">
+                <span class="inline-flex items-center gap-1.5">{{.DisplayName}} <span class="rounded px-1.5 py-0.5 text-[10px] ring-1 ring-inset {{tierClass .Tier}}">{{.Tier}}</span></span>
+              </th>
+              {{- end}}
+            </tr>
+          </thead>
+          <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
+            {{- range $row := .Matrix.Rows}}
+            <tr class="align-top hover:bg-slate-50/60 dark:hover:bg-slate-800/30">
+              <td class="px-4 py-3">
+                <div class="flex items-center gap-2">
+                  <span class="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-300">{{$row.Kind}}</span>
+                  <span class="font-medium"><span class="text-slate-400">{{$row.Namespace}}/</span>{{$row.Name}}</span>
+                </div>
+                {{- with $row.OCIURL}}<p class="mt-0.5 max-w-xs truncate font-mono text-xs text-slate-500" title="{{.}}">{{.}}</p>{{end}}
+                <a href="/compare?kind={{$row.KindID}}&ns={{$row.Namespace}}&name={{$row.Name}}" class="mt-1 inline-flex items-center gap-1 text-xs font-medium text-indigo-600 hover:underline dark:text-indigo-400" title="Compare versions, specs, values and images across clusters">Compare environments →</a>
+              </td>
+              {{- range $cell := $row.Cells}}
+              <td class="px-4 py-3">
+                {{- if not $cell.Present}}
+                <span class="text-xs text-slate-400">Not deployed</span>
+                {{- else}}
+                <div class="space-y-1.5">
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <span class="size-2 rounded-full {{dotClass $cell.State}}"></span>
+                    <button type="button" hx-get="/objects/{{$row.KindID}}/{{$row.Namespace}}/{{$row.Name}}?cluster={{$cell.Cluster}}" hx-target="#drawer" hx-swap="innerHTML"
+                            class="font-mono text-xs font-semibold text-slate-800 hover:text-indigo-600 hover:underline dark:text-slate-100 dark:hover:text-indigo-400"{{if ne $cell.Label $cell.Version}} title="tag {{$cell.Version}}"{{end}}>{{or $cell.Label "—"}}</button>
+                    {{- if $cell.BumpType}}
+                    <span class="rounded-full px-1.5 py-0.5 text-[10px] font-medium ring-1 ring-inset {{bumpClass $cell.BumpType}}">{{$cell.BumpType}} behind</span>
+                    {{- end}}
+                    {{- if $cell.Frozen}}
+                    <span class="rounded-full bg-amber-100 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 dark:bg-amber-500/20 dark:text-amber-300">❄ frozen</span>
+                    {{- end}}
+                    {{- if $cell.GateHeld}}
+                    <span class="rounded-full px-1.5 py-0.5 text-[10px] font-medium {{if eq $cell.GateState "releasing"}}bg-sky-100 text-sky-800 dark:bg-sky-500/20 dark:text-sky-300{{else}}bg-violet-100 text-violet-800 dark:bg-violet-500/20 dark:text-violet-300{{end}}" data-gate-state="{{$cell.GateState}}">{{if eq $cell.GateState "releasing"}}🔓 releasing{{else}}🔒 held{{end}}</span>
+                    {{- end}}
+                    {{- if $cell.AutoPromote}}
+                    <span class="rounded bg-emerald-100 px-1 text-[10px] font-medium text-emerald-800 dark:bg-emerald-500/20 dark:text-emerald-300" title="Pipeline {{$cell.Pipeline}} promotes into {{$cell.Cluster}} automatically">auto</span>
+                    {{- end}}
+                    {{- with $cell.RolloutPhase}}<span title="{{$cell.RolloutNote}}">{{template "rollout-phase" .}}</span>{{end}}
+                  </div>
+                  {{- with $cell.Digest}}<p class="font-mono text-[11px] text-slate-400">{{shortRev .}}</p>{{end}}
+                  {{- with $cell.GatePendingDigest}}<p class="font-mono text-[11px] text-violet-600 dark:text-violet-400" title="Pending digest waiting in registry (OCI HEAD)">next {{shortRev .}}</p>{{end}}
+                  {{- with $cell.GateWarning}}<p class="max-w-56 text-[11px] text-amber-700 dark:text-amber-300" data-gate-warning>⚠ {{.}}</p>{{end}}
+                  {{- if $cell.Behind}}
+                  <button type="button"
+                          hx-get="/promotions/preview?kind={{$row.KindID}}&ns={{$row.Namespace}}&name={{$row.Name}}&from={{$cell.PromoteFrom}}&to={{$cell.Cluster}}"
+                          hx-target="#modal" hx-swap="innerHTML"
+                          class="inline-flex items-center gap-1 rounded-lg border border-indigo-300 bg-indigo-50 px-2.5 py-1 text-xs font-medium text-indigo-700 hover:bg-indigo-100 dark:border-indigo-500/30 dark:bg-indigo-500/15 dark:text-indigo-300 dark:hover:bg-indigo-500/25">
+                    {{- if $cell.GateHeld}}Release gate ({{$cell.PromoteFrom}} → {{$cell.Cluster}}) →{{else}}Promote {{$cell.PromoteLabel}} from {{$cell.PromoteFrom}} →{{end}}
+                  </button>
+                  {{- else if and $cell.GateHeld $.CanPromote}}
+                  <button type="button"
+                          hx-get="/promotions/preview?kind={{$row.KindID}}&ns={{$row.Namespace}}&name={{$row.Name}}&from={{$cell.PromoteFrom}}&to={{$cell.Cluster}}"
+                          hx-target="#modal" hx-swap="innerHTML"
+                          class="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300">
+                    Manual release…
+                  </button>
+                  {{- end}}
+                  {{- with $cell.Request}}<a href="#promotion-requests" class="block max-w-56 text-[11px] font-medium text-violet-700 hover:underline dark:text-violet-300" data-cell-request>⏳ {{.}}</a>{{end}}
+                  {{- with $cell.Blocked}}<p class="max-w-56 text-[11px] text-orange-700 dark:text-orange-300">⛔ {{.}}</p>
+                  {{- else}}{{with $cell.StageNote}}<p class="max-w-56 text-[11px] text-slate-500" data-stage-note>🤖 {{.}}</p>{{end}}{{end}}
+                </div>
+                {{- end}}
+              </td>
+              {{- end}}
+            </tr>
+            {{- else}}
+            <tr><td colspan="10" class="px-4 py-10 text-center text-sm text-slate-500">No OCIRepositories or HelmReleases found across configured clusters.</td></tr>
+            {{- end}}
+          </tbody>
+        </table>
+      </div>
+    </section>
+{{- end}}
+

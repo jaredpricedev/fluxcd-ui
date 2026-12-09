@@ -159,7 +159,12 @@ func New(backend Backend, broker *store.Broker, opts Options, log *slog.Logger) 
 			&release.Executor{Clusters: s.opts.Clusters, OCI: opts.OCIPromoter, Git: opts.GitPromoter},
 			state.NewMemory(), opts.Audit, log)
 	}
-	s.mux.HandleFunc("GET /{$}", s.handleIndex)
+	s.mux.HandleFunc("GET /{$}", s.handleHome)
+	s.mux.HandleFunc("GET /fragments/home", s.handleHomeFragment)
+	s.mux.HandleFunc("GET /resources", s.handleIndex)
+	s.mux.HandleFunc("GET /apps", s.handleApps)
+	s.mux.HandleFunc("GET /apps/{app}", s.handleApp)
+	s.mux.HandleFunc("GET /api/palette", s.handlePaletteAPI)
 	s.mux.HandleFunc("GET /topology", s.handleTopology)
 	s.mux.HandleFunc("GET /promotions", s.handlePromotions)
 	s.mux.HandleFunc("GET /promotions/preview", s.handlePromotePreview)
@@ -211,17 +216,17 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 // section is one collapsible kind section of the page.
 type section struct {
-	Kind     flux.Kind
-	State    store.KindState
-	Err      error      // listing failed
-	Rows     []flux.Row // rows matching the filter
-	Total    int        // objects of this kind, unfiltered
-	Failing  int        // failed objects matching the search and namespace filters
-	Filtered bool
-	OOB      bool   // render the count badge as an out-of-band swap
-	Cluster  string // active cluster name
+	Kind      flux.Kind
+	State     store.KindState
+	Err       error      // listing failed
+	Rows      []flux.Row // rows matching the filter
+	Total     int        // objects of this kind, unfiltered
+	Failing   int        // failed objects matching the search and namespace filters
+	Filtered  bool
+	OOB       bool   // render the count badge as an out-of-band swap
+	Cluster   string // active cluster name
 	ClusterQS string // optional ?cluster=... suffix
-	Actions  bool
+	Actions   bool
 }
 
 // Open reports whether the section renders expanded: always, unless a filter
@@ -367,7 +372,7 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	clusterName := s.selectedCluster(r)
 	f := parseFilter(r)
 	p := s.buildPage(r.Context(), be, clusterName, f)
-	p.navPage = s.buildNav(r, "overview")
+	p.navPage = s.buildNav(r, "resources")
 	if inspect := strings.Trim(r.URL.Query().Get("inspect"), "/"); inspect != "" {
 		if parts := strings.Split(inspect, "/"); len(parts) == 3 {
 			if _, ok := flux.KindByID(parts[0]); ok {

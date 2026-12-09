@@ -82,9 +82,9 @@ func (f Filter) URL() string {
 		v.Set("status", f.Status)
 	}
 	if len(v) == 0 {
-		return "/"
+		return "/resources"
 	}
-	return "/?" + v.Encode()
+	return "/resources?" + v.Encode()
 }
 
 // matchText applies the search and namespace filters.

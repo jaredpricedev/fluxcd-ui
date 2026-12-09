@@ -216,51 +216,112 @@
     items[cmdkActive].scrollIntoView({ block: 'nearest' });
   };
   let cmdkSeq = 0;
+  // Pages are matched here; apps, clusters and Flux objects of every
+  // cluster come from /api/palette.
+  const cmdkPages = [
+    ['Home', '/', 'Fleet overview, needs attention, activity'],
+    ['Apps', '/apps', 'Every app across environments'],
+    ['Releases', '/promotions', 'Pipelines, approvals, promotions'],
+    ['Resources', '/resources', 'Flux objects of one cluster'],
+    ['Topology', '/topology', 'Dependency graph and blast radius'],
+    ['Insights', '/insights', 'DORA metrics and deployment history'],
+    ['Automation', '/automation', 'Image automation, notifications, operator'],
+    ['Audit', '/audit', 'Who did what, when'],
+  ];
+  const stateDot = (st) => ({
+    Ready: 'bg-emerald-500', Failed: 'bg-red-500', Progressing: 'bg-sky-500', Suspended: 'bg-amber-400',
+    connected: 'bg-emerald-500', disconnected: 'bg-red-500', frozen: 'bg-sky-400',
+  }[st] || 'bg-slate-400');
+  const cmdkRow = (res, { badge, title, sub, right, dot, run }) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'flex w-full items-center justify-between gap-3 px-4 py-2 text-left focus:outline-none aria-selected:bg-indigo-50 dark:aria-selected:bg-indigo-500/15';
+    const left = document.createElement('div');
+    left.className = 'flex min-w-0 items-center gap-2.5';
+    if (dot) {
+      const d = document.createElement('span');
+      d.className = `size-2 shrink-0 rounded-full ${stateDot(dot)}`;
+      left.appendChild(d);
+    }
+    if (badge) {
+      const b = document.createElement('span');
+      b.className = 'shrink-0 rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-600 dark:bg-slate-800 dark:text-slate-300';
+      b.textContent = badge;
+      left.appendChild(b);
+    }
+    const txt = document.createElement('div');
+    txt.className = 'min-w-0';
+    const t = document.createElement('p');
+    t.className = 'truncate font-medium';
+    t.textContent = title;
+    txt.appendChild(t);
+    if (sub) {
+      const s2 = document.createElement('p');
+      s2.className = 'truncate text-[11px] text-slate-500';
+      s2.textContent = sub;
+      txt.appendChild(s2);
+    }
+    left.appendChild(txt);
+    btn.appendChild(left);
+    if (right) {
+      const r = document.createElement('span');
+      r.className = 'shrink-0 font-mono text-xs text-slate-400';
+      r.textContent = right;
+      btn.appendChild(r);
+    }
+    btn.dataset.cmdkItem = '';
+    btn.setAttribute('role', 'option');
+    btn.addEventListener('mouseenter', () => setCmdkActive(Array.from(res.querySelectorAll('[data-cmdk-item]')).indexOf(btn)));
+    btn.addEventListener('click', () => { closeCmdk(); run(); });
+    res.appendChild(btn);
+  };
+  const cmdkGroup = (res, label) => {
+    const h = document.createElement('p');
+    h.className = 'bg-slate-50/80 px-4 pt-2.5 pb-1 text-[10px] font-semibold tracking-wider text-slate-400 uppercase dark:bg-slate-950/40';
+    h.textContent = label;
+    res.appendChild(h);
+  };
   const loadCmdk = (q) => {
     const res = cmdkResults();
     if (!res) return;
-    const c = document.body.dataset.cluster || '';
-    const qs = new URLSearchParams({ q });
-    if (c) qs.set('cluster', c);
+    const needle = q.trim().toLowerCase();
     const seq = ++cmdkSeq;
-    fetch(`/api/search?${qs.toString()}`)
+    fetch(`/api/palette?${new URLSearchParams({ q }).toString()}`)
       .then((r) => r.json())
-      .then((items) => {
+      .then((data) => {
         if (seq !== cmdkSeq) return; // a newer query is in flight
         res.replaceChildren();
-        if (!items || items.length === 0) {
+        const pages = cmdkPages.filter(([name, , hint]) => !needle || `${name} ${hint}`.toLowerCase().includes(needle));
+        if (pages.length) {
+          cmdkGroup(res, 'Go to');
+          pages.forEach(([name, href, hint]) => cmdkRow(res, { title: name, sub: hint, right: '↵', run: () => { location.href = href; } }));
+        }
+        if (data.apps?.length) {
+          cmdkGroup(res, 'Apps');
+          data.apps.forEach((a) => cmdkRow(res, { dot: a.state, title: a.key, sub: a.where, right: a.version, run: () => { location.href = a.url; } }));
+        }
+        if (data.clusters?.length) {
+          cmdkGroup(res, 'Clusters');
+          data.clusters.forEach((c) => cmdkRow(res, { dot: c.state, badge: c.tier, title: c.name, sub: `${c.display} · ${c.state}`, right: 'open', run: () => { location.href = `/resources?cluster=${encodeURIComponent(c.name)}`; } }));
+        }
+        if (data.objects?.length) {
+          cmdkGroup(res, 'Flux objects');
+          data.objects.forEach((it) => cmdkRow(res, {
+            dot: it.state, badge: it.kind, title: `${it.namespace}/${it.name}`, sub: it.cluster, right: it.revision,
+            run: () => htmx.ajax('GET', it.url, { target: '#drawer', swap: 'innerHTML' }),
+          }));
+        }
+        if (!needle || 'toggle theme dark light'.includes(needle)) {
+          cmdkGroup(res, 'Actions');
+          cmdkRow(res, { title: 'Toggle light / dark theme', right: '', run: toggleTheme });
+        }
+        if (!res.childElementCount) {
           const p = document.createElement('p');
-          p.className = 'p-4 text-center text-xs text-slate-500';
-          p.textContent = 'No matching Flux objects.';
+          p.className = 'p-6 text-center text-xs text-slate-500';
+          p.textContent = 'Nothing matches. Try an app, a cluster, a version or a namespace.';
           res.appendChild(p);
           return;
         }
-        items.forEach((it) => {
-          const btn = document.createElement('button');
-          btn.type = 'button';
-          btn.className = 'flex w-full items-center justify-between gap-3 px-4 py-2.5 text-left focus:outline-none aria-selected:bg-indigo-50 dark:aria-selected:bg-indigo-500/15';
-          const left = document.createElement('div');
-          left.className = 'flex min-w-0 items-center gap-2';
-          const badge = document.createElement('span');
-          badge.className = 'rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-600 dark:bg-slate-800 dark:text-slate-300';
-          badge.textContent = it.kind;
-          const name = document.createElement('span');
-          name.className = 'truncate font-medium';
-          name.textContent = `${it.namespace}/${it.name}`;
-          left.append(badge, name);
-          const right = document.createElement('span');
-          right.className = 'shrink-0 font-mono text-xs text-slate-400';
-          right.textContent = `${it.state}${it.revision ? ' · ' + it.revision : ''}`;
-          btn.append(left, right);
-          btn.dataset.cmdkItem = '';
-          btn.setAttribute('role', 'option');
-          btn.addEventListener('mouseenter', () => setCmdkActive(Array.from(res.querySelectorAll('[data-cmdk-item]')).indexOf(btn)));
-          btn.addEventListener('click', () => {
-            closeCmdk();
-            htmx.ajax('GET', it.url, { target: '#drawer', swap: 'innerHTML' });
-          });
-          res.appendChild(btn);
-        });
         setCmdkActive(0);
       })
       .catch(() => {});

@@ -77,7 +77,7 @@ func TestMultiClusterViewsAndPromotions(t *testing.T) {
 	eng := authz.Identity{User: "alex", Groups: []string{"/k8s-engineers"}}
 
 	// 1. Overview shows cluster switcher, role pill, and staging attention panel.
-	res, body := doAsOIDC(srv, http.MethodGet, "/?cluster=staging", "", admin)
+	res, body := doAsOIDC(srv, http.MethodGet, "/resources?cluster=staging", "", admin)
 	if res.StatusCode != http.StatusOK {
 		t.Fatalf("overview status = %d", res.StatusCode)
 	}
@@ -259,7 +259,7 @@ func TestRemoteTargetKubeConfigGuardrails(t *testing.T) {
 	id := authz.Identity{User: "jared"}
 
 	// Overview table shows the remote badge.
-	_, body := doAsOIDC(srv, http.MethodGet, "/", "", id)
+	_, body := doAsOIDC(srv, http.MethodGet, "/resources", "", id)
 	assertContains(t, body, "spoke-apps", "↗ remote", "spoke-01-kubeconfig")
 
 	// Drawer shows remote target pill, skips live inventory auto-fetch & workload links, and explains diff skip.

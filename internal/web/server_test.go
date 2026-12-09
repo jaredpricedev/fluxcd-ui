@@ -200,7 +200,7 @@ func assertNotContains(t *testing.T, body string, unwanted ...string) {
 
 func TestIndex(t *testing.T) {
 	srv, _ := newTestServer(t, false)
-	res, body := get(t, srv, "/")
+	res, body := get(t, srv, "/resources")
 	if res.StatusCode != http.StatusOK {
 		t.Fatalf("status = %d", res.StatusCode)
 	}
@@ -223,22 +223,22 @@ func TestIndex(t *testing.T) {
 func TestFilters(t *testing.T) {
 	srv, _ := newTestServer(t, false)
 
-	_, body := get(t, srv, "/?status=failing")
+	_, body := get(t, srv, "/resources?status=failing")
 	assertContains(t, body, `value="failing" class="peer sr-only" checked`, ">podinfo<", "No matching objects.")
 	assertNotContains(t, body, ">grafana<")
 
-	_, body = get(t, srv, "/?ns=monitoring")
+	_, body = get(t, srv, "/resources?ns=monitoring")
 	assertContains(t, body, ">grafana<", `<option value="monitoring" selected>`)
 	assertNotContains(t, body, ">podinfo<")
 
-	_, body = get(t, srv, "/?q=FLEET")
+	_, body = get(t, srv, "/resources?q=FLEET")
 	assertContains(t, body, "ssh://git@example.com/fleet.git", `id="section-gitrepositories"`)
 	assertNotContains(t, body, ">podinfo<", ">grafana<")
 }
 
 func TestSectionsCollapseWhenFilteredEmpty(t *testing.T) {
 	srv, _ := newTestServer(t, false)
-	_, body := get(t, srv, "/?q=podinfo")
+	_, body := get(t, srv, "/resources?q=podinfo")
 	assertContains(t, body, `id="section-helmreleases" class="group/section overflow-hidden rounded-xl border border-slate-200 bg-white shadow-xs dark:border-slate-800 dark:bg-slate-900" open>`)
 	assertNotContains(t, body, `id="section-gitrepositories" class="group/section overflow-hidden rounded-xl border border-slate-200 bg-white shadow-xs dark:border-slate-800 dark:bg-slate-900" open>`)
 }
@@ -246,7 +246,7 @@ func TestSectionsCollapseWhenFilteredEmpty(t *testing.T) {
 func TestContentFragment(t *testing.T) {
 	srv, _ := newTestServer(t, false)
 	res, body := get(t, srv, "/fragments/content?q=podinfo&ns=&status=")
-	if got := res.Header.Get("Hx-Push-Url"); got != "/?q=podinfo" {
+	if got := res.Header.Get("Hx-Push-Url"); got != "/resources?q=podinfo" {
 		t.Errorf("HX-Push-Url = %q", got)
 	}
 	assertContains(t, body, `id="summary"`, `hx-swap-oob="true"`, ">podinfo<")
@@ -405,7 +405,7 @@ func TestStaticCountsAsReady(t *testing.T) {
 	}
 
 	// The Ready filter lists it, still with its own Static pill.
-	_, body = get(t, srv, "/?status=ready")
+	_, body = get(t, srv, "/resources?status=ready")
 	assertContains(t, body, ">ghcr<", "</span>Static</span>", ">grafana<")
 	assertNotContains(t, body, ">podinfo<")
 }
