@@ -187,10 +187,15 @@ func (s *Store) consumerStatus(ctx context.Context, oci *sourcev1.OCIRepository,
 }
 
 // sameVersion compares a chart version Helm reports with an OCI tag, which
-// spells SemVer build metadata with "_" instead of "+".
+// spells SemVer build metadata with "_" instead of "+". helm-controller
+// may append the artifact digest to the version (see StripChartDigest).
 func sameVersion(chartVersion, tag string) bool {
 	v, _ := SplitVersion(chartVersion)
-	return v != "" && (v == tag || v == strings.ReplaceAll(tag, "_", "+"))
+	if v == "" {
+		return false
+	}
+	plus := strings.ReplaceAll(tag, "_", "+")
+	return v == tag || v == plus || StripChartDigest(v) == plus
 }
 
 // Annotations returns the annotations of a Flux object.

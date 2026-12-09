@@ -352,5 +352,22 @@ func (s *Store) PromoteHelmReleaseChart(ctx context.Context, namespace, name, ve
 // OCIChartTag returns the OCI tag Helm pushes a chart version under: OCI tags
 // cannot hold "+", so Helm writes SemVer build metadata with "_".
 func OCIChartTag(version string) string {
-	return strings.ReplaceAll(version, "+", "_")
+	return strings.ReplaceAll(StripChartDigest(version), "+", "_")
+}
+
+// StripChartDigest removes the "+<digest>" helm-controller appends to the
+// version of a chart it takes from an OCIRepository (chartRef) whose tag
+// has no build metadata: "6.7.1+4d5bd3562f0b" is the chart tagged "6.7.1"
+// with digest sha256:4d5bd3562f0b...
+func StripChartDigest(version string) string {
+	base, meta, ok := strings.Cut(version, "+")
+	if !ok || len(meta) != 12 {
+		return version
+	}
+	for _, c := range meta {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return version
+		}
+	}
+	return base
 }
