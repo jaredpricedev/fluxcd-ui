@@ -7,6 +7,10 @@ A fast, air-gap-friendly, multi-cluster **Flux CD Control Plane** written in Go 
 - **Multi-Cluster Fleet Hub:** Manage `dev`, `staging`, and `prod` clusters from one UI via YAML config (`--clusters-config`), multi-context kubeconfig (`--kubeconfig-contexts`), or Kubernetes Secret auto-discovery (`--cluster-secret-namespace`).
 - **Native Keycloak OIDC & Group Gating:** Built-in OpenID Connect (PKCE, JWKS verification, AES-GCM encrypted session cookies, automatic refresh-token rotation, Keycloak `end_session_endpoint` sign-out). Gate the entire UI to authorized Kubernetes engineers (`--oidc-allowed-groups=k8s-engineers,k8s-admins`) and map Keycloak groups directly to **Admin / Operator / Viewer** role tiers with production promotion guards (`--authorization=groups`).
 - **OCI + SemVer Promotion Matrix (`/promotions`):** Side-by-side multi-cluster version matrix for `OCIRepository` and `HelmRelease` workloads with automatic SemVer bump classification (`patch`, `minor`, `major`, `digest`), pre-flight YAML previews, **OCI Registry v2 manifest re-tagging**, **GitOps Pull Requests** (GitHub, GitLab, Gitea), direct cluster patch, and **Cluster Freeze Windows** with auto-expiry timers.
+- **Release pipelines (`pipelines:`):** Chain clusters into stages in the order versions move (`dev1 → dev2 → staging → prod`, whatever your clusters are called). A stage can **auto-promote** a version that passed the previous stage, require a **soak** time there first, and require **approvals** (four-eyes, approver groups, expiry). Every promotion is **verified**; in a pipeline a version that fails is **rolled back automatically** and blocked from further automatic promotion.
+- **Scheduled freezes (`freezeWindows:`):** Recurring (`Fri 16:00 → Mon 08:00`, nightly) or one-off (holiday) freezes in a time zone, per cluster or tier, optionally only some namespaces, with a `freeze-exempt` annotation for objects that must keep moving.
+- **Environment comparison (`/compare`):** Why does it work in staging and not prod? Versions, digests, spec diff, Helm values diff (audited, permission-gated) and running container images side by side.
+- **Durable audit trail & SIEM forwarding:** The audit trail, approvals, rollouts and deployment history are kept in ConfigMaps in the release namespace (shared by replicas, kept across restarts), and audit entries can be shipped to stdout (`audit.logEntries`) or a webhook (`audit.webhook`).
 - **1-Click Root-Cause Diagnostics & Topology (`/topology`):** Automated causal failure tracing walking upstream sources, transitive `dependsOn` blockers, missing Secrets/ConfigMaps, Helm remediation locks (`Force Reconcile` / `Reset`), copyable `flux` CLI commands, and an interactive pan/zoom **SVG Lineage & Blast-Radius DAG**.
 - **Deep Troubleshooting Built In:**
   - Live **Kustomization source-vs-cluster diff** & **source artifact file browser**
@@ -25,6 +29,8 @@ Run the built-in 3-cluster (`dev`, `staging`, `prod`) demo fleet locally:
 make run ARGS="--demo --enable-actions"
 # Open http://localhost:8080
 ```
+
+The demo's `apps` pipeline promotes what passed dev into staging on its own: within a few minutes payments-api 1.5.0 is verified there, and checkout-ui 2.1.0, which crash-loops in staging, is rolled back and blocked (see `/promotions`). `/insights` shows 90 days of seeded deployment history.
 
 ## Deploying with Keycloak OIDC + Multi-Cluster Promotions
 
@@ -90,7 +96,68 @@ Clusters from `multiCluster.clusters` and from secret discovery are merged: a di
 
 Freezing a cluster suspends every Kustomization and HelmRelease that is not already suspended and marks each one with the `fluxcd-ui.jaredpricedev.io/freeze` annotation (reason, user, start, expiry). The freeze lives on those objects rather than in the UI process, so it survives pod restarts and is shared by every replica. Unfreezing resumes only the objects carrying the annotation; anything suspended before the freeze stays suspended. Suspending or resuming an object by hand takes it out of the freeze.
 
+A freeze can be limited to namespaces (glob patterns such as `team-*`): only their objects are suspended and only promotions into them are refused. Objects annotated `fluxcd-ui.jaredpricedev.io/freeze-exempt: "true"` are neither suspended nor blocked.
+
 Promotions into a frozen cluster are refused. A user allowed the `override-freeze` verb (admins under `authorization.mode: groups`, or the `<release>-freeze-override` ClusterRole under RBAC mode) can tick **Override freeze**; the override is written to the audit log.
+
+Recurring and one-off windows are configured with `freezeWindows` in the chart values (or the `freezeWindows:` key of `--clusters-config` / `--policy-config`):
+
+```yaml
+freezeWindows:
+  - name: weekend
+    reason: No production changes over the weekend
+    tiers: ["prod"]                 # and/or clusters: ["prod-*"]
+    start: "Fri 16:00"              # weekly; "18:00" / "08:00" is daily
+    end: "Mon 08:00"
+    timezone: Europe/London
+  - name: year-end
+    clusters: ["prod-eu", "prod-us"]
+    namespaces: ["payments", "team-*"]
+    from: "2026-12-23 18:00"        # one-off
+    until: "2027-01-04 08:00"
+    timezone: America/New_York
+```
+
+At the start of each occurrence the selected clusters are frozen by `schedule:<name>` until its end (wall-clock times follow daylight saving). A cluster already frozen by hand is left alone. Unfreezing a scheduled freeze by hand ends that occurrence early; the window freezes again at its next occurrence. The promotions page lists active and upcoming windows.
+
+### Release pipelines: auto-promotion, verification and rollback
+
+Stages are not hard-coded: list the clusters in the order versions move through them. An object skips stages whose cluster does not run it, so one pipeline serves apps deployed to only some clusters.
+
+```yaml
+pipelines:
+  - name: apps
+    match:
+      kinds: ["OCIRepository"]      # also namespaces and names (globs)
+    stages:
+      - cluster: dev1
+      - cluster: dev2
+        autoPromote: true           # promote as soon as dev1 passes
+        soak: 10m                   # healthy in dev1 for 10m first
+      - cluster: staging
+        autoPromote: true
+        soak: 1h
+      - cluster: prod
+        soak: 24h                   # "healthy in staging for 24h"
+        mode: git-pr                # cluster-patch (default), git-pr, oci-retag
+        approval: {required: true, minApprovals: 2, groups: ["k8s-admins"]}
+        verify: {timeout: 15m, healthyFor: 5m, failureGrace: 2m, rollback: true}
+```
+
+- **Passing a stage:** a version has passed a cluster when it is applied (for an `OCIRepository`, by every HelmRelease and Kustomization consuming it), Ready, its workloads are not crash-looping or failing to pull, and it has been so for the next stage's `soak` and at least the stage's own `verify.healthyFor`.
+- **Auto-promotion:** the release controller (one replica at a time, holding the `fluxcd-ui-release-controller` Lease) promotes a version that passed into the next `autoPromote` stage, unless that cluster is frozen. Into a stage with `approval.required` it opens a promotion request instead (requested by `pipeline:<name>`). A version is promoted automatically once per stage; after a rollback or a manual change, people decide. Annotate an object `fluxcd-ui.jaredpricedev.io/auto-promote: "false"` (or `"true"`) to override its stage, and `fluxcd-ui.jaredpricedev.io/pipeline: <name>` (or `none`) to choose its pipeline.
+- **Approvals:** promotions into such a stage — by hand or by the pipeline — become requests on the promotions page. The requester cannot approve their own request (unless `allowSelfApproval`), approvers must be in `groups` when set, and requests expire after `expiresAfter` (72h). An approved request is made as soon as its soak is met and its target is not frozen. Under `authorization.mode: groups` operators may request any promotion and approve non-prod ones; under RBAC the verbs are `request-promotion` and `approve`.
+- **Verification and rollback:** every promotion (manual, approved, automatic) is verified: the version must be applied and healthy for `healthyFor` within `timeout`, and may fail for at most `failureGrace`. In a pipeline stage a version that fails is rolled back to the previous one (even in a freeze, since it restores service), blocked from automatic promotion until someone clicks **Unblock**, and reported. Promotions outside pipelines are verified and recorded, not rolled back. Soak can be skipped by users allowed `override-gates`.
+
+Rollouts, blocked versions and requests are shown on `/promotions`, and every step is in the audit trail and the notifications.
+
+### Comparing environments
+
+`/compare?kind=helmreleases&ns=apps&name=payments-api&a=staging&b=prod` (or **Compare environments** under a promotions row, or in the object drawer) shows the object in every cluster, then two clusters side by side: status fields, a diff of the specs (status and server-managed metadata removed), the Helm values diff (loaded on request, only for users allowed `inspect` with `helmRelease.content.enabled`, and audited), and the container images and digests of the workloads it manages.
+
+### Audit trail and durable state
+
+With `POD_NAMESPACE` set (the chart does), the audit trail, promotion requests, rollouts and the deployment history are kept in ConfigMaps labelled `fluxcd-ui.jaredpricedev.io/state=true` in the release namespace, so they survive restarts and are shared by replicas. `audit.maxEntries` bounds the trail. `audit.logEntries: true` writes each entry as a JSON log line for a log shipper, and `audit.webhook.url` (with a bearer token from `audit.webhook.existingSecret`) POSTs each entry to a SIEM.
 
 ### Promoting HelmReleases that use `chartRef`
 
