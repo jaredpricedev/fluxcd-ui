@@ -248,6 +248,19 @@ service:
   type: ClusterIP
   port: 80
 
+# Prometheus metrics (fleet state, promotion requests, DORA metrics, HTTP
+# requests) on a port of their own, also exposed by the Service.
+metrics:
+  enabled: true
+  port: 9090
+  serviceMonitor:
+    # Create a Prometheus Operator ServiceMonitor scraping the metrics port.
+    enabled: false
+    interval: 30s
+    scrapeTimeout: ""
+    # Extra labels, e.g. the release label your Prometheus selects.
+    labels: {}
+
 ingress:
   enabled: false
   className: ""

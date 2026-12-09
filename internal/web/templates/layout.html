@@ -27,7 +27,7 @@
     {{- if .MultiCluster}}
     <div class="flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-100/80 p-0.5 dark:border-slate-800 dark:bg-slate-900" role="navigation" aria-label="Clusters">
       {{- range .Clusters}}
-      <a href="{{if eq $.ActiveNav "topology"}}/topology{{else if eq $.ActiveNav "promotions"}}/promotions{{else if eq $.ActiveNav "automation"}}/automation{{else if eq $.ActiveNav "audit"}}/audit{{else}}/{{end}}?cluster={{.Name}}"
+      <a href="{{if eq $.ActiveNav "topology"}}/topology{{else if eq $.ActiveNav "promotions"}}/promotions{{else if eq $.ActiveNav "insights"}}/insights{{else if eq $.ActiveNav "automation"}}/automation{{else if eq $.ActiveNav "audit"}}/audit{{else}}/{{end}}?cluster={{.Name}}"
          class="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition-colors {{if eq .Name $.Cluster}}bg-white text-slate-900 shadow-xs dark:bg-slate-800 dark:text-white{{else}}text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200{{end}}">
         <span class="size-1.5 rounded-full {{if .Freeze.Active}}bg-amber-500{{else if .Connected}}bg-emerald-500{{else}}bg-red-500{{end}}"></span>
         <span>{{.Name}}</span>
@@ -42,6 +42,7 @@
       <a href="/{{$cqs}}" class="rounded-lg px-2.5 py-1 font-medium transition-colors {{if eq .ActiveNav "overview"}}bg-indigo-50 text-indigo-700 dark:bg-indigo-500/15 dark:text-indigo-300{{else}}text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100{{end}}">Overview</a>
       <a href="/topology{{$cqs}}" class="rounded-lg px-2.5 py-1 font-medium transition-colors {{if eq .ActiveNav "topology"}}bg-indigo-50 text-indigo-700 dark:bg-indigo-500/15 dark:text-indigo-300{{else}}text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100{{end}}">Topology</a>
       <a href="/promotions{{$cqs}}" class="rounded-lg px-2.5 py-1 font-medium transition-colors {{if eq .ActiveNav "promotions"}}bg-indigo-50 text-indigo-700 dark:bg-indigo-500/15 dark:text-indigo-300{{else}}text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100{{end}}">Promotions</a>
+      <a href="/insights{{$cqs}}" class="rounded-lg px-2.5 py-1 font-medium transition-colors {{if eq .ActiveNav "insights"}}bg-indigo-50 text-indigo-700 dark:bg-indigo-500/15 dark:text-indigo-300{{else}}text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100{{end}}">Insights</a>
       <a href="/automation{{$cqs}}" class="rounded-lg px-2.5 py-1 font-medium transition-colors {{if eq .ActiveNav "automation"}}bg-indigo-50 text-indigo-700 dark:bg-indigo-500/15 dark:text-indigo-300{{else}}text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100{{end}}">Automation</a>
       <a href="/audit{{$cqs}}" class="rounded-lg px-2.5 py-1 font-medium transition-colors {{if eq .ActiveNav "audit"}}bg-indigo-50 text-indigo-700 dark:bg-indigo-500/15 dark:text-indigo-300{{else}}text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100{{end}}">Audit</a>
     </nav>

@@ -42,6 +42,15 @@ podLabels:
   team: platform
 extraArgs:
   - --log-level=debug
+metrics:
+  enabled: true
+  port: 9091
+  serviceMonitor:
+    enabled: true
+    interval: 1m
+    scrapeTimeout: 20s
+    labels:
+      release: kube-prometheus-stack
 ingress:
   enabled: true
   className: traefik

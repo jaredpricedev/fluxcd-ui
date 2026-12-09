@@ -14,6 +14,7 @@ A fast, air-gap-friendly, multi-cluster **Flux CD Control Plane** written in Go 
   - **Managed Workload & Pod drilldown** (Pod health, `CrashLoopBackOff`/`OOMKilled`/`ImagePullBackOff` container status, live & `--previous` Pod logs, and Rollout Restart)
   - **Flux Controller Health Strip** + filterable controller logs
   - Auto-discovered **Image Automation** (`ImageRepository`, `ImagePolicy`, `ImageUpdateAutomation`), **Notifications** (`Provider`, `Alert`, `Receiver`), and **Flux Operator** (`FluxInstance`, `ResourceSet`, `ResourceSetInputProvider`) on `/automation`
+- **Delivery Insights & Prometheus metrics:** DORA metrics per tier (deployment frequency, lead time for changes, change failure rate, time to restore) with Elite/High/Medium/Low levels on `/insights`, and a separate `/metrics` listener (`--metrics-addr`, default `:9090`; chart: `metrics.serviceMonitor.enabled`) exposing fleet state, frozen clusters, promotion requests, deployments, DORA gauges and UI request metrics.
 - **Operator UX:** Triage-first **Needs Attention** panel, `Cmd+K` fuzzy command palette, deep-linkable `?inspect=` drawer with wide-mode toggle, Watchlist favorites, Bulk Reconcile/Suspend/Resume, and live **Operator Audit Trail** (`/audit`).
 
 ## Instant Local Preview (No Cluster Needed)
