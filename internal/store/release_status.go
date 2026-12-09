@@ -32,6 +32,10 @@ type ReleaseStatus struct {
 	// update for an OCIRepository, the Helm release's deployment for a
 	// HelmRelease.
 	DeployedAt time.Time
+	// ConsumersReadySince is when the last of the consumers (of an
+	// OCIRepository) became Ready: a consumer that failed or was still
+	// applying the version makes the soak start when it recovers.
+	ConsumersReadySince time.Time
 	// Pending reports consumers (of an OCIRepository) still rolling out the
 	// version.
 	Pending []string
@@ -50,16 +54,19 @@ func (r ReleaseStatus) Failed() bool {
 	return r.State == flux.StateFailed || len(r.Problems) > 0
 }
 
-// HealthySince is when the version became healthy: the later of its
-// arrival and the object becoming Ready. It is zero while not healthy.
+// HealthySince is when the version became healthy: the latest of its
+// arrival, the object becoming Ready and its consumers becoming Ready. It is zero while not healthy.
 func (r ReleaseStatus) HealthySince() time.Time {
 	if !r.Healthy() {
 		return time.Time{}
 	}
-	if r.DeployedAt.After(r.ReadySince) {
-		return r.DeployedAt
+	since := r.DeployedAt
+	for _, t := range []time.Time{r.ReadySince, r.ConsumersReadySince} {
+		if t.After(since) {
+			since = t
+		}
 	}
-	return r.ReadySince
+	return since
 }
 
 // Summary describes the status in one line.
@@ -147,6 +154,10 @@ func (s *Store) consumerStatus(ctx context.Context, oci *sourcev1.OCIRepository,
 			rs.Problems = append(rs.Problems, label+": "+cmp.Or(d.Status.Message, "failed"))
 		case !applied || d.Status.State != flux.StateReady:
 			rs.Pending = append(rs.Pending, label)
+		default:
+			if c := apimeta.FindStatusCondition(d.Conditions, meta.ReadyCondition); c != nil && c.LastTransitionTime.After(rs.ConsumersReadySince) {
+				rs.ConsumersReadySince = c.LastTransitionTime.Time
+			}
 		}
 		if d.Status.State != flux.StateSuspended {
 			for _, c := range s.workloadProblems(ctx, obj, d) {
