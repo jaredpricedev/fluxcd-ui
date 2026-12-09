@@ -1,9 +1,6 @@
 {{define "topology-page" -}}
 {{- template "page-head" .}}
 {{- $cqs := ""}}{{if .MultiCluster}}{{$cqs = printf "?cluster=%s" .Cluster}}{{end}}
-{{- $camp := ""}}{{if .MultiCluster}}{{$camp = printf "&cluster=%s" .Cluster}}{{end}}
-{{- $nsamp := ""}}{{if .Namespace}}{{$nsamp = printf "&ns=%s" .Namespace}}{{end}}
-{{- $ownamp := ""}}{{if .Owners}}{{$ownamp = "&owners=1"}}{{end}}
 <body class="min-h-full bg-slate-50 text-slate-900 antialiased dark:bg-slate-950 dark:text-slate-100" hx-ext="sse" sse-connect="/events" data-cluster="{{.Cluster}}">
   <header class="sticky top-0 z-20 border-b border-slate-200 bg-white/90 backdrop-blur dark:border-slate-800 dark:bg-slate-950/90">
     {{- template "topbar" .}}
@@ -14,9 +11,9 @@
         <div class="flex flex-wrap items-center gap-2.5">
           <h1 class="text-lg font-semibold">GitOps Lineage &amp; Blast-Radius Topology</h1>
           <div class="inline-flex rounded-lg border border-slate-200 bg-slate-100/80 p-0.5 text-xs dark:border-slate-700 dark:bg-slate-900">
-            <a href="/topology?view=dag{{$camp}}{{$nsamp}}{{$ownamp}}{{if .Focus}}&focus={{.Focus}}{{end}}{{if .Query}}&q={{.Query}}{{end}}{{if .OnlyFailing}}&failing=1{{end}}{{if .ShowAll}}&all=1{{end}}"
+            <a href="/topology?view=dag{{if $.MultiCluster}}&cluster={{$.Cluster}}{{end}}{{if $.Namespace}}&ns={{$.Namespace}}{{end}}{{if $.Owners}}&owners=1{{end}}{{if $.Focus}}&focus={{$.Focus}}{{end}}{{if $.Query}}&q={{$.Query}}{{end}}{{if $.OnlyFailing}}&failing=1{{end}}{{if $.ShowAll}}&all=1{{end}}"
                class="rounded-md px-2.5 py-1 font-medium transition-colors {{if ne .ViewMode "map"}}bg-white text-indigo-700 shadow-xs dark:bg-slate-800 dark:text-indigo-300{{else}}text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200{{end}}">DAG View</a>
-            <a href="/topology?view=map{{$camp}}{{$nsamp}}{{$ownamp}}"
+            <a href="/topology?view=map{{if $.MultiCluster}}&cluster={{$.Cluster}}{{end}}{{if $.Namespace}}&ns={{$.Namespace}}{{end}}{{if $.Owners}}&owners=1{{end}}"
                class="rounded-md px-2.5 py-1 font-medium transition-colors {{if eq .ViewMode "map"}}bg-white text-indigo-700 shadow-xs dark:bg-slate-800 dark:text-indigo-300{{else}}text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200{{end}}">Stacks Map{{with .Graph}} ({{len .Groups}}){{end}}</a>
           </div>
         </div>
@@ -66,14 +63,14 @@
           <span class="size-1.5 rounded-full bg-emerald-500"></span>{{.Graph.ReadyCount}} Ready
         </span>
         {{- if gt .Graph.Failing 0}}
-        <a href="/topology?failing=1{{$camp}}{{$nsamp}}{{$ownamp}}" class="inline-flex items-center gap-1.5 rounded-full bg-red-50 px-2.5 py-0.5 font-semibold text-red-700 ring-1 ring-red-600/20 ring-inset hover:bg-red-100 dark:bg-red-500/15 dark:text-red-300">
+        <a href="/topology?failing=1{{if $.MultiCluster}}&cluster={{$.Cluster}}{{end}}{{if $.Namespace}}&ns={{$.Namespace}}{{end}}{{if $.Owners}}&owners=1{{end}}" class="inline-flex items-center gap-1.5 rounded-full bg-red-50 px-2.5 py-0.5 font-semibold text-red-700 ring-1 ring-red-600/20 ring-inset hover:bg-red-100 dark:bg-red-500/15 dark:text-red-300">
           <span class="size-1.5 rounded-full bg-red-500"></span>{{.Graph.Failing}} Failing
         </a>
         {{- else}}
         <span class="inline-flex items-center gap-1.5 rounded-full bg-slate-100 px-2.5 py-0.5 text-slate-500 dark:bg-slate-800 dark:text-slate-400">0 Failing</span>
         {{- end}}
         {{- if gt .Graph.Blasted 0}}
-        <a href="/topology?failing=1{{$camp}}{{$nsamp}}{{$ownamp}}" class="inline-flex items-center gap-1.5 rounded-full bg-amber-50 px-2.5 py-0.5 font-medium text-amber-800 ring-1 ring-amber-600/20 ring-inset hover:bg-amber-100 dark:bg-amber-500/15 dark:text-amber-300">
+        <a href="/topology?failing=1{{if $.MultiCluster}}&cluster={{$.Cluster}}{{end}}{{if $.Namespace}}&ns={{$.Namespace}}{{end}}{{if $.Owners}}&owners=1{{end}}" class="inline-flex items-center gap-1.5 rounded-full bg-amber-50 px-2.5 py-0.5 font-medium text-amber-800 ring-1 ring-amber-600/20 ring-inset hover:bg-amber-100 dark:bg-amber-500/15 dark:text-amber-300">
           {{.Graph.Blasted}} in blast radius
         </a>
         {{- end}}
@@ -110,7 +107,7 @@
       </div>
       <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4" data-topology-stack-list>
         {{- range .Graph.Groups}}
-        <a href="/topology?focus={{.ID}}{{$camp}}{{$nsamp}}{{$ownamp}}"
+        <a href="/topology?focus={{.ID}}{{if $.MultiCluster}}&cluster={{$.Cluster}}{{end}}{{if $.Namespace}}&ns={{$.Namespace}}{{end}}{{if $.Owners}}&owners=1{{end}}"
            data-stack-item="{{.Label}} {{.Namespace}} {{.KindSummary}} {{.SearchTerms}}"
            data-stack-errors="{{if or (gt .Failing 0) (gt .Blasted 0)}}1{{else}}0{{end}}"
            data-stack-held="{{if gt .Held 0}}1{{else}}0{{end}}"
@@ -143,8 +140,8 @@
     <div class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-indigo-200 bg-indigo-50/70 px-4 py-2 text-xs text-indigo-900 dark:border-indigo-500/30 dark:bg-indigo-500/10 dark:text-indigo-200">
       <span>Large cluster ({{.Graph.TotalNodes}} objects): auto-focused on <strong>{{.Graph.FocusedLabel}}</strong> so the DAG renders at 60fps. Pick any stack on the left, open the <strong>Stacks Map</strong>, or search above.</span>
       <div class="flex items-center gap-3">
-        <a href="/topology?view=map{{$camp}}{{$nsamp}}{{$ownamp}}" class="font-semibold underline hover:no-underline">Open Stacks Map</a>
-        <a href="/topology?all=1{{$camp}}{{$nsamp}}{{$ownamp}}" class="font-semibold underline hover:no-underline">Show all {{.Graph.TotalNodes}} objects</a>
+        <a href="/topology?view=map{{if $.MultiCluster}}&cluster={{$.Cluster}}{{end}}{{if $.Namespace}}&ns={{$.Namespace}}{{end}}{{if $.Owners}}&owners=1{{end}}" class="font-semibold underline hover:no-underline">Open Stacks Map</a>
+        <a href="/topology?all=1{{if $.MultiCluster}}&cluster={{$.Cluster}}{{end}}{{if $.Namespace}}&ns={{$.Namespace}}{{end}}{{if $.Owners}}&owners=1{{end}}" class="font-semibold underline hover:no-underline">Show all {{.Graph.TotalNodes}} objects</a>
       </div>
     </div>
     {{- end}}
@@ -156,11 +153,11 @@
           <div class="flex items-center justify-between text-xs">
             <span class="font-semibold text-slate-700 dark:text-slate-200">Stacks ({{len .Graph.Groups}})</span>
             <div class="flex items-center gap-2">
-              <a href="/topology?view=map{{$camp}}{{$nsamp}}{{$ownamp}}" class="font-medium text-slate-500 hover:text-indigo-600 dark:text-slate-400">Map</a>
+              <a href="/topology?view=map{{if $.MultiCluster}}&cluster={{$.Cluster}}{{end}}{{if $.Namespace}}&ns={{$.Namespace}}{{end}}{{if $.Owners}}&owners=1{{end}}" class="font-medium text-slate-500 hover:text-indigo-600 dark:text-slate-400">Map</a>
               {{- if gt .Graph.Blasted 0}}
-              <a href="/topology?failing=1{{$camp}}{{$nsamp}}{{$ownamp}}" class="font-medium text-red-600 hover:underline dark:text-red-400">Blast ({{.Graph.Blasted}})</a>
+              <a href="/topology?failing=1{{if $.MultiCluster}}&cluster={{$.Cluster}}{{end}}{{if $.Namespace}}&ns={{$.Namespace}}{{end}}{{if $.Owners}}&owners=1{{end}}" class="font-medium text-red-600 hover:underline dark:text-red-400">Blast ({{.Graph.Blasted}})</a>
               {{- end}}
-              <a href="/topology?all=1{{$camp}}{{$nsamp}}{{$ownamp}}" class="font-medium text-indigo-600 hover:underline dark:text-indigo-400">All</a>
+              <a href="/topology?all=1{{if $.MultiCluster}}&cluster={{$.Cluster}}{{end}}{{if $.Namespace}}&ns={{$.Namespace}}{{end}}{{if $.Owners}}&owners=1{{end}}" class="font-medium text-indigo-600 hover:underline dark:text-indigo-400">All</a>
             </div>
           </div>
           <input type="search" data-topology-stack-filter placeholder="Filter stacks… (/)" class="w-full rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs placeholder:text-slate-400 focus:border-indigo-500 focus:bg-white focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:focus:bg-slate-900">
@@ -175,7 +172,7 @@
           <li data-stack-item="{{.Label}} {{.Namespace}} {{.KindSummary}} {{.SearchTerms}}"
               data-stack-errors="{{if or (gt .Failing 0) (gt .Blasted 0)}}1{{else}}0{{end}}"
               data-stack-held="{{if gt .Held 0}}1{{else}}0{{end}}">
-            <a href="/topology?focus={{.ID}}{{$camp}}{{$nsamp}}{{$ownamp}}"
+            <a href="/topology?focus={{.ID}}{{if $.MultiCluster}}&cluster={{$.Cluster}}{{end}}{{if $.Namespace}}&ns={{$.Namespace}}{{end}}{{if $.Owners}}&owners=1{{end}}"
                class="block px-3 py-2 transition-colors {{if .Selected}}bg-indigo-50 text-indigo-900 dark:bg-indigo-500/15 dark:text-indigo-100{{else}}hover:bg-slate-50 dark:hover:bg-slate-800/50{{end}}">
               <div class="flex items-center justify-between gap-2">
                 <span class="flex min-w-0 items-center gap-2">
@@ -272,7 +269,7 @@
                   <text x="55" y="20" class="text-[10px]">❄</text>
                   {{- end}}
                   <text x="{{add .W -30}}" y="20" text-anchor="end" class="fill-slate-400 font-mono text-[10px]">{{.Revision}}</text>
-                  <g data-focus-url="/topology?focus={{.ID}}{{$camp}}{{$nsamp}}{{$ownamp}}" class="cursor-pointer">
+                  <g data-focus-url="/topology?focus={{.ID}}{{if $.MultiCluster}}&cluster={{$.Cluster}}{{end}}{{if $.Namespace}}&ns={{$.Namespace}}{{end}}{{if $.Owners}}&owners=1{{end}}" class="cursor-pointer">
                     <title>Focus this stack</title>
                     <rect x="{{add .W -25}}" y="7" width="18" height="18" rx="4" class="fill-transparent hover:fill-indigo-100 dark:hover:fill-indigo-500/20"/>
                     <text x="{{add .W -16}}" y="20" text-anchor="middle" class="fill-slate-400 text-[12px] hover:fill-indigo-600 dark:hover:fill-indigo-400">⌖</text>

@@ -82,6 +82,15 @@ func TestMultiClusterViewsAndPromotions(t *testing.T) {
 		t.Fatalf("topology status = %d", res.StatusCode)
 	}
 	assertContains(t, body, `id="topology-svg"`, `id="topology-minimap-svg"`, `id="topology-inspector"`, "data-lineage=", "billing-app", "billing-oci", "Blast radius only", "Applies edges")
+	if strings.Contains(body, "%26cluster%3d") {
+		t.Fatalf("topology hrefs double-encoded &cluster= query separator")
+	}
+
+	res, body = doAsOIDC(srv, http.MethodGet, "/topology?focus=ocirepositories/flux-system/billing-oci&cluster=staging", "", admin)
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("topology focus status = %d", res.StatusCode)
+	}
+	assertContains(t, body, `id="topology-svg"`, "billing-oci", "billing-app")
 
 	res, body = doAsOIDC(srv, http.MethodGet, "/topology?cluster=staging&view=map", "", admin)
 	if res.StatusCode != http.StatusOK {
