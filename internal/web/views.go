@@ -324,6 +324,7 @@ func (s *Server) handlePromoteExecute(w http.ResponseWriter, r *http.Request) {
 			s.render(w, http.StatusInternalServerError, "toast", toast{Error: true, Message: "Requesting the promotion failed: " + err.Error()})
 			return
 		}
+		s.notifyRequest(r, req, created)
 		msg := fmt.Sprintf("Promotion of %s %s into %s requested: it needs %d approval(s)", req.Target(), req.Version, req.To, req.MinApprovals)
 		if len(req.Groups) > 0 {
 			msg += " from " + strings.Join(req.Groups, ", ")
@@ -372,12 +373,14 @@ func (s *Server) handlePromoteExecute(w http.ResponseWriter, r *http.Request) {
 	detail, err := rel.Exec.Execute(r.Context(), plan, mode, id.User, forceFrozen)
 	if err != nil {
 		s.recordAudit(r, toCluster, "promote", ref.String(), mode, audit.StatusError, err)
+		s.notifyPromotion(r, plan, mode, "", err)
 		s.render(w, http.StatusInternalServerError, "toast", toast{Error: true, Message: "Promotion failed: " + err.Error()})
 		return
 	}
 	detail = gateNote + detail
 	rel.Promoted(r.Context(), plan, mode, release.TriggerManual, cmp.Or(id.User, "anonymous"))
 	s.recordAudit(r, toCluster, "promote", ref.String(), detail, audit.StatusOK, nil)
+	s.notifyPromotion(r, plan, mode, detail, nil)
 	w.Header().Set("HX-Refresh", "true")
 	s.render(w, http.StatusOK, "toast", toast{Message: detail})
 }
@@ -473,6 +476,7 @@ func (s *Server) handleRequestAction(w http.ResponseWriter, r *http.Request) {
 		s.render(w, status, "toast", toast{Error: true, Message: err.Error()})
 		return
 	}
+	s.notifyRequestAction(r, req, action, comment, msg)
 	w.Header().Set("HX-Refresh", "true")
 	s.render(w, http.StatusOK, "toast", toast{Message: msg})
 }
@@ -521,6 +525,7 @@ func (s *Server) handleClusterFreeze(w http.ResponseWriter, r *http.Request) {
 		detail = fmt.Sprintf("Frozen namespaces %s of %s (%d resources suspended): %s", strings.Join(fs.Namespaces, ", "), name, len(fs.Targets), fs.Reason)
 	}
 	s.recordAudit(r, name, "freeze", "cluster/"+name, detail, audit.StatusOK, nil)
+	s.notifyFreeze(r, name, fs)
 	w.Header().Set("HX-Refresh", "true")
 	s.render(w, http.StatusOK, "toast", toast{Message: detail})
 }
@@ -557,6 +562,7 @@ func (s *Server) handleClusterUnfreeze(w http.ResponseWriter, r *http.Request) {
 	}
 	detail := fmt.Sprintf("Unfroze %s (%d resources resumed).", name, n)
 	s.recordAudit(r, name, "unfreeze", "cluster/"+name, detail, audit.StatusOK, nil)
+	s.notifyUnfreeze(r, name, n)
 	w.Header().Set("HX-Refresh", "true")
 	s.render(w, http.StatusOK, "toast", toast{Message: detail})
 }

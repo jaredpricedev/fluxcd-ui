@@ -29,6 +29,7 @@ import (
 	"github.com/jaredpricedev/fluxcd-ui/internal/cluster"
 	"github.com/jaredpricedev/fluxcd-ui/internal/diff"
 	"github.com/jaredpricedev/fluxcd-ui/internal/flux"
+	"github.com/jaredpricedev/fluxcd-ui/internal/notify"
 	"github.com/jaredpricedev/fluxcd-ui/internal/promote"
 	"github.com/jaredpricedev/fluxcd-ui/internal/release"
 	"github.com/jaredpricedev/fluxcd-ui/internal/state"
@@ -110,6 +111,9 @@ type Options struct {
 	// Release runs pipelines, gates and promotion requests. When nil, a
 	// gate-less one (no pipelines, requests kept in memory) is used.
 	Release *release.Service
+	// Notifier, when set, sends freezes, promotions and approvals to Slack,
+	// Teams, webhooks or Flux's notification-controller.
+	Notifier *notify.Notifier
 }
 
 // Server is the HTTP handler of the UI.
