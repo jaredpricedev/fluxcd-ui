@@ -109,3 +109,42 @@ func TestGitHubPRPromoter(t *testing.T) {
 		t.Fatalf("branch=%q title=%q", createdBranch, prTitle)
 	}
 }
+
+func TestOCIPromoterHeadAndInspectManifest(t *testing.T) {
+	var headCalls, getCalls int
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v2/org/app/manifests/", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodHead:
+			headCalls++
+			w.Header().Set("Docker-Content-Digest", "sha256:9999aaaa")
+			w.Header().Set("Last-Modified", "Wed, 09 Dec 2026 12:00:00 GMT")
+			w.WriteHeader(http.StatusOK)
+		case http.MethodGet:
+			getCalls++
+			w.Header().Set("Docker-Content-Digest", "sha256:9999aaaa")
+			_, _ = w.Write([]byte(`{"schemaVersion":2,"annotations":{"org.opencontainers.image.revision":"commit-abc","org.opencontainers.image.created":"2026-12-09T12:00:00Z"}}`))
+		}
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	host := strings.TrimPrefix(srv.URL, "http://")
+	p := NewOCIPromoter(OCIConfig{Insecure: true})
+
+	head, err := p.HeadManifest(context.Background(), "oci://"+host+"/org/app", "1.0.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if headCalls != 1 || getCalls != 0 || head.Digest != "sha256:9999aaaa" || head.LastModified.IsZero() {
+		t.Fatalf("HeadManifest = %+v (head=%d get=%d)", head, headCalls, getCalls)
+	}
+
+	inspected, err := p.InspectManifest(context.Background(), "oci://"+host+"/org/app", head.Digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if getCalls != 1 || inspected.Revision != "commit-abc" || inspected.Created.IsZero() {
+		t.Fatalf("InspectManifest = %+v (get=%d)", inspected, getCalls)
+	}
+}

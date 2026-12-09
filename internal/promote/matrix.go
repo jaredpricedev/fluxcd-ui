@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/blang/semver/v4"
 	helmv2 "github.com/fluxcd/helm-controller/api/v2"
@@ -48,6 +49,12 @@ type Cell struct {
 	RolloutNote  string
 	Blocked      string // a version blocked from automatic promotion
 	Request      string // an open promotion request into this cell ("1.2.0 awaiting approval 0/1")
+
+	// Freeze-gate state (for mode: freeze-gate OCIRepository stages).
+	GateHeld          bool   // OCIRepository is managed by a freeze-gate hold
+	GateState         string // "held" or "releasing"
+	GatePendingDigest string // newer digest waiting in registry (from OCI HEAD)
+	GateWarning       string // e.g. controller owns spec.suspend in managedFields
 }
 
 // MatrixRow is one promotable OCIRepository or HelmRelease tracked across clusters.
@@ -97,7 +104,11 @@ type Plan struct {
 	GitBranch      string
 	GitPath        string
 	ProposedYAML   string
-	AvailableModes []string // "oci-retag", "git-pr", "cluster-patch"
+	AvailableModes []string // "oci-retag", "git-pr", "cluster-patch", "freeze-gate"
+	// Freeze-gate release fields (when targeting a mode: freeze-gate stage).
+	SourceObjectName string        // matched OCIRepository name in FromCluster (may differ by suffix)
+	PendingDigest    string        // primary's waiting registry digest (from OCI HEAD), if known
+	FetchTimeout     time.Duration // max time OCIRepository stays unsuspended waiting for fetch
 }
 
 // BuildMatrix scans all connected clusters in mgr and aligns OCIRepositories

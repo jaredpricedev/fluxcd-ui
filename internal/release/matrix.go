@@ -1,6 +1,7 @@
 package release
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"strconv"
@@ -9,6 +10,7 @@ import (
 	"github.com/jaredpricedev/fluxcd-ui/internal/cluster"
 	"github.com/jaredpricedev/fluxcd-ui/internal/flux"
 	"github.com/jaredpricedev/fluxcd-ui/internal/promote"
+	"github.com/jaredpricedev/fluxcd-ui/internal/store"
 )
 
 // AnnotateMatrix makes a promotion matrix follow the release pipelines: a
@@ -28,6 +30,7 @@ func (s *Service) AnnotateMatrix(ctx context.Context, m *promote.Matrix) {
 	if s.Requests != nil {
 		requests, _ = s.Requests.List(ctx)
 	}
+	gateRecords := s.loadGateRecords(ctx)
 	pending := 0
 	for ri := range m.Rows {
 		row := &m.Rows[ri]
@@ -73,6 +76,54 @@ func (s *Service) AnnotateMatrix(ctx context.Context, m *promote.Matrix) {
 			c.AutoPromote = ref.Stage().AutoPromote
 			if v, err := strconv.ParseBool(strings.TrimSpace(ann[AnnotationAutoPromote])); err == nil {
 				c.AutoPromote = v
+			}
+			if ref.Stage().Mode == ModeFreezeGate && row.KindID == "ocirepositories" {
+				if toCl, ok := s.Clusters.Get(c.Cluster); ok && toCl.Store != nil {
+					if toInfo, err := toCl.Store.OCIRepo(ctx, row.Namespace, row.Name); err == nil {
+						if toInfo.GateHold != nil {
+							c.GateHeld = true
+							c.GateState = toInfo.GateHold.State
+						}
+						if toInfo.SuspendOwner != "" {
+							c.GateWarning = toInfo.SuspendOwner + " owns spec.suspend in managedFields"
+						}
+						srcCluster, _ := s.freezeGateSourceStage(ref, row.Namespace, row.Name)
+						srcName := ref.Stage().SourceName(row.Name)
+						var srcInfo *store.OCIRepoInfo
+						if srcCl, ok := s.Clusters.Get(srcCluster); ok && srcCl.Store != nil {
+							if si, err := srcCl.Store.OCIRepo(ctx, row.Namespace, srcName); err == nil {
+								srcInfo = &si
+							}
+						}
+						eval := s.evalGatePending(ctx, toCl, toInfo, srcInfo, ref.Stage(), gateRecords[stageKey(row.Key, c.Cluster)])
+						c.GatePendingDigest = eval.pendingDigest
+						if eval.pending {
+							ver := cmp.Or(toInfo.Version, toInfo.Tag, "1.0.0")
+							dig := eval.pendingDigest
+							if srcInfo != nil {
+								ver = cmp.Or(srcInfo.Version, ver)
+								if dig == "" {
+									dig = srcInfo.Digest
+								}
+							}
+							c.Behind, c.BumpType = true, "digest"
+							c.PromoteFrom, c.PromoteVer, c.PromoteDig = srcCluster, ver, dig
+							c.PromoteLabel = artifactLabel(ver, dig)
+							pending++
+						}
+					}
+				}
+				if c.Behind {
+					for _, b := range blocked[row.Key] {
+						if b.Matches(c.PromoteVer, c.PromoteDig) {
+							c.Blocked = b.Shown() + " failed verification in " + b.Cluster + ": " + b.Reason
+						}
+					}
+				}
+				if st, ok := s.StageStatusCtx(ctx, row.Key, c.Cluster); ok {
+					c.StageNote = st.Message
+				}
+				continue
 			}
 			for j := ref.Index - 1; j >= 0; j-- {
 				si, ok := byCluster[ref.Pipeline.Stages[j].Cluster]

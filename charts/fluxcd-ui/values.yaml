@@ -70,8 +70,26 @@ multiCluster:
 #         soak: 1h
 #       - cluster: prod
 #         soak: 24h
-#         mode: git-pr                # cluster-patch (default), git-pr, oci-retag
+#         mode: git-pr                # cluster-patch (default), git-pr, oci-retag, freeze-gate
 #         approval: {required: true, minApprovals: 2, groups: ["k8s-admins"]}
+#   # Example freeze-gate pipeline (holds primary's OCIRepository suspended until
+#   # backup proves the change, then resumes for 1 fetch and re-holds):
+#   - name: per-cluster-builds
+#     match:
+#       kinds: ["OCIRepository"]
+#       namespaces: ["flux-system"]
+#     stages:
+#       - cluster: dev2               # backup cluster (receives builds first)
+#       - cluster: dev1               # primary cluster (held at OCIRepository)
+#         autoPromote: true
+#         soak: 30m
+#         mode: freeze-gate
+#         freezeGate:
+#           sourceSuffix: "-dev2"     # optional: map object names across clusters
+#           targetSuffix: "-dev1"
+#           buildSkew: 15m            # max CI skew when commit metadata is absent
+#           fetchTimeout: 2m          # max time unsuspended while fetching 1 build
+#         approval: {required: true, minApprovals: 1, groups: ["k8s-admins"]}
 pipelines: []
 
 # Scheduled freeze windows: the clusters they select are frozen (Kustomizations

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	sourcev1 "github.com/fluxcd/source-controller/api/v1"
 
@@ -21,6 +22,7 @@ type Executor struct {
 	Clusters *cluster.Manager
 	OCI      *promote.OCIPromoter
 	Git      *promote.GitPRPromoter
+	Now      func() time.Time
 }
 
 // OCIReady and GitReady report which modes are configured.
@@ -108,6 +110,45 @@ func (e *Executor) Execute(ctx context.Context, plan *promote.Plan, mode, user s
 		default:
 			return "", fmt.Errorf("direct patch unsupported for %s", plan.Kind)
 		}
+	case ModeFreezeGate:
+		if plan.KindID != "ocirepositories" {
+			return "", fmt.Errorf("freeze-gate mode only supports OCIRepository (got %s)", plan.Kind)
+		}
+		toInfo, err := toCl.Store.OCIRepo(ctx, plan.Namespace, plan.Name)
+		if err != nil {
+			return "", fmt.Errorf("reading target %s in %s: %w", ref, plan.ToCluster, err)
+		}
+		nowFn := e.Now
+		if nowFn == nil {
+			nowFn = time.Now
+		}
+		now := nowFn().UTC()
+		fetchTimeout := cmp.Or(plan.FetchTimeout, 2*time.Minute)
+		var pipeline string
+		if toInfo.GateHold != nil {
+			pipeline = toInfo.GateHold.Pipeline
+		}
+		hold := &store.GateHoldState{
+			State:          store.GateStateReleasing,
+			Pipeline:       pipeline,
+			SourceCluster:  plan.FromCluster,
+			SourceObject:   plan.Namespace + "/" + cmp.Or(plan.SourceObjectName, plan.Name),
+			PreviousDigest: toInfo.Digest,
+			TargetDigest:   plan.PendingDigest,
+			BackupDigest:   plan.FromDigest,
+			StartedAt:      now,
+			Deadline:       now.Add(fetchTimeout),
+			By:             user,
+		}
+		if err := toCl.Store.SetGateHold(ctx, plan.Namespace, plan.Name, hold, false); err != nil {
+			return "", fmt.Errorf("releasing freeze-gate on %s in %s: %w", ref, plan.ToCluster, err)
+		}
+		_ = toCl.Store.RequestReconcile(ctx, []store.ObjectRef{ref})
+		if plan.PendingDigest != "" {
+			detail = fmt.Sprintf("Released freeze-gate on %s in %s (fetching %s; will re-hold automatically)", ref, plan.ToCluster, flux.ShortRevision(plan.PendingDigest))
+		} else {
+			detail = fmt.Sprintf("Released freeze-gate on %s in %s (fetching build proven in %s; will re-hold automatically)", ref, plan.ToCluster, plan.FromCluster)
+		}
 	default:
 		return "", fmt.Errorf("unknown promotion mode %q", mode)
 	}
@@ -176,10 +217,14 @@ type DirectPatchError struct {
 }
 
 func (e *DirectPatchError) Error() string {
-	return fmt.Sprintf("%s in %s is applied by Kustomization %s, which would undo a direct patch at its next reconciliation "+
-		"(and keep a pinned digest after its source moves on): promote it with the oci-retag or git-pr mode, "+
+	ownerDesc := "Kustomization " + e.Owner
+	if rest, ok := strings.CutPrefix(e.Owner, "flux-operator:"); ok {
+		ownerDesc = "Flux Operator resource " + rest
+	}
+	return fmt.Sprintf("%s in %s is applied by %s, which would undo a direct patch at its next reconciliation "+
+		"(and keep a pinned digest after its source moves on): promote it with the oci-retag or git-pr mode (or freeze-gate), "+
 		"or annotate it kustomize.toolkit.fluxcd.io/reconcile: disabled to change it in the cluster",
-		e.Target, e.Cluster, e.Owner)
+		e.Target, e.Cluster, ownerDesc)
 }
 
 // CheckDirectPatch returns a *DirectPatchError when a direct patch of the

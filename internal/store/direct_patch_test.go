@@ -152,3 +152,109 @@ func TestHelmReleaseStatusSplitsTheChartDigest(t *testing.T) {
 		}
 	}
 }
+
+func TestFluxOperatorDirectPatchOwnerAndGateHold(t *testing.T) {
+	scheme, err := flux.NewScheme()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const rev = "1.0.0@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(
+		&sourcev1.OCIRepository{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "flux-system", Name: "by-operator",
+				Labels: map[string]string{
+					"fluxcd.controlplane.io/name":      "apps",
+					"fluxcd.controlplane.io/namespace": "flux-system",
+				},
+			},
+		},
+		&sourcev1.OCIRepository{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "flux-system", Name: "operator-disabled",
+				Labels:      map[string]string{"resourceset.fluxcd.controlplane.io/name": "apps"},
+				Annotations: map[string]string{"fluxcd.controlplane.io/reconcile": "disabled"},
+			},
+		},
+		&sourcev1.OCIRepository{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: "flux-system", Name: "held-app",
+				ManagedFields: []metav1.ManagedFieldsEntry{{
+					Manager:    "kustomize-controller",
+					Operation:  metav1.ManagedFieldsOperationApply,
+					APIVersion: "source.toolkit.fluxcd.io/v1",
+					FieldsType: "FieldsV1",
+					FieldsV1:   &metav1.FieldsV1{Raw: []byte(`{"f:spec":{"f:suspend":{}}}`)},
+				}},
+			},
+			Spec: sourcev1.OCIRepositorySpec{URL: "oci://reg.example/org/app", Reference: &sourcev1.OCIRepositoryRef{Tag: "1.0.0"}},
+			Status: sourcev1.OCIRepositoryStatus{Artifact: &fluxmeta.Artifact{
+				Revision:       rev,
+				LastUpdateTime: metav1.NewTime(time.Now().Add(-5 * time.Minute)),
+				Metadata:       map[string]string{"org.opencontainers.image.revision": "abc1234"},
+			}},
+		},
+		&kustomizev1.Kustomization{
+			ObjectMeta: om("flux-system", "held-app"),
+			Spec:       kustomizev1.KustomizationSpec{SourceRef: kustomizev1.CrossNamespaceSourceReference{Kind: sourcev1.OCIRepositoryKind, Name: "held-app"}},
+			Status: kustomizev1.KustomizationStatus{
+				LastAppliedRevision: rev,
+				Conditions:          []metav1.Condition{{Type: fluxmeta.ReadyCondition, Status: metav1.ConditionTrue, LastTransitionTime: metav1.NewTime(time.Now().Add(-5 * time.Minute))}},
+			},
+		},
+	).Build()
+
+	st := New(c, NewBroker(time.Millisecond), "ocirepositories", "kustomizations")
+	ctx := context.Background()
+
+	_, owner, blocked := st.DirectPatchOwner(ctx, "ocirepositories", "flux-system", "by-operator")
+	if !blocked || owner != "flux-operator:flux-system/apps" {
+		t.Fatalf("Flux Operator DirectPatchOwner = %q, %v; want blocked flux-operator:flux-system/apps", owner, blocked)
+	}
+	_, owner, blocked = st.DirectPatchOwner(ctx, "ocirepositories", "flux-system", "operator-disabled")
+	if blocked || owner != "flux-operator:flux-system/apps" {
+		t.Fatalf("Flux Operator disabled DirectPatchOwner = %q, %v; want unblocked", owner, blocked)
+	}
+
+	// suspendFieldOwner detects kustomize-controller / flux-operator owning spec.suspend.
+	if got := suspendFieldOwner([]metav1.ManagedFieldsEntry{{
+		Manager:  "kustomize-controller",
+		FieldsV1: &metav1.FieldsV1{Raw: []byte(`{"f:spec":{"f:suspend":{}}}`)},
+	}}); got != "kustomize-controller" {
+		t.Fatalf("suspendFieldOwner(kustomize-controller) = %q", got)
+	}
+	if got := suspendFieldOwner([]metav1.ManagedFieldsEntry{{
+		Manager:  "flux-operator",
+		FieldsV1: &metav1.FieldsV1{Raw: []byte(`{"f:spec":{"f:url":{}}}`)},
+	}}); got != "" {
+		t.Fatalf("suspendFieldOwner without f:suspend = %q, want empty", got)
+	}
+
+	before, err := st.OCIRepo(ctx, "flux-system", "held-app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if before.RevisionMeta != "abc1234" {
+		t.Fatalf("before hold: RevisionMeta=%q", before.RevisionMeta)
+	}
+
+	// Gate-hold suspends OCIRepository and still reports Healthy() via
+	// ReleaseStatus when downstream Kustomization applied its cached artifact.
+	if err := st.SetGateHold(ctx, "flux-system", "held-app", &GateHoldState{State: GateStateHeld, Pipeline: "p"}, true); err != nil {
+		t.Fatal(err)
+	}
+	info, err := st.OCIRepo(ctx, "flux-system", "held-app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info.Suspended || info.GateHold == nil || info.GateHold.State != GateStateHeld {
+		t.Fatalf("unexpected OCIRepo hold state: %+v", info)
+	}
+	rs, err := st.ReleaseStatus(ctx, "ocirepositories", "flux-system", "held-app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rs.Healthy() {
+		t.Fatalf("gate-held OCIRepository with healthy consumer should be Healthy(), got state=%s summary=%s", rs.State, rs.Summary())
+	}
+}

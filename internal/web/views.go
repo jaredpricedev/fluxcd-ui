@@ -254,7 +254,7 @@ func (s *Server) handlePromotePreview(w http.ResponseWriter, r *http.Request) {
 	}
 	q := r.URL.Query()
 	rel := s.opts.Release
-	plan, err := rel.Exec.Plan(r.Context(), q.Get("kind"), q.Get("ns"), q.Get("name"), q.Get("from"), q.Get("to"))
+	plan, err := rel.Plan(r.Context(), q.Get("kind"), q.Get("ns"), q.Get("name"), q.Get("from"), q.Get("to"))
 	data := promotePreviewData{Plan: plan, Err: err, Actions: s.opts.Actions}
 	if err == nil {
 		data.Gate = rel.Gate(r.Context(), plan)
@@ -267,12 +267,14 @@ func (s *Server) handlePromotePreview(w http.ResponseWriter, r *http.Request) {
 		data.CanPromote = s.opts.Actions && s.allowedCtx(ctx, r, verb, ref)
 		data.CanOverrideFreeze = data.CanPromote && plan.ToFrozen && !data.Gate.NeedsApproval() && s.allowedCtx(ctx, r, authz.VerbOverrideFreeze, ref)
 		data.CanOverrideGates = data.CanPromote && !data.Gate.NeedsApproval() && !data.Gate.SoakMet() && s.allowedCtx(ctx, r, authz.VerbOverrideGates, ref)
-		if err := rel.Exec.CheckDirectPatch(r.Context(), plan); err != nil {
-			errors.As(err, &data.DirectPatch)
-			if data.DirectPatch != nil {
-				shown := *plan // the executor refuses it anyway; do not offer it
-				shown.AvailableModes = slices.DeleteFunc(slices.Clone(plan.AvailableModes), func(m string) bool { return m == release.ModeClusterPatch })
-				data.Plan = &shown
+		if !plan.Offers(release.ModeFreezeGate) {
+			if err := rel.Exec.CheckDirectPatch(r.Context(), plan); err != nil {
+				errors.As(err, &data.DirectPatch)
+				if data.DirectPatch != nil {
+					shown := *plan // the executor refuses it anyway; do not offer it
+					shown.AvailableModes = slices.DeleteFunc(slices.Clone(plan.AvailableModes), func(m string) bool { return m == release.ModeClusterPatch })
+					data.Plan = &shown
+				}
 			}
 		}
 	}
@@ -302,7 +304,7 @@ func (s *Server) handlePromoteExecute(w http.ResponseWriter, r *http.Request) {
 	forceGates := r.FormValue("override_gates") == "1"
 
 	rel := s.opts.Release
-	plan, err := rel.Exec.Plan(r.Context(), kindID, ns, name, fromCluster, toCluster)
+	plan, err := rel.Plan(r.Context(), kindID, ns, name, fromCluster, toCluster)
 	if err != nil {
 		s.render(w, http.StatusBadRequest, "toast", toast{Error: true, Message: err.Error()})
 		return

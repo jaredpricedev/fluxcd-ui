@@ -32,6 +32,9 @@ type ReleaseStatus struct {
 	// update for an OCIRepository, the Helm release's deployment for a
 	// HelmRelease.
 	DeployedAt time.Time
+	// RevisionMeta is org.opencontainers.image.revision from the OCI artifact's
+	// metadata when present (used by freeze-gate to match commits across clusters).
+	RevisionMeta string
 	// Pending reports consumers (of an OCIRepository) still rolling out the
 	// version.
 	Pending []string
@@ -115,6 +118,18 @@ func (s *Store) ReleaseStatus(ctx context.Context, kindID, namespace, name strin
 		rs.Version, rs.Digest = SplitVersion(detail.Revision)
 		if o.Status.Artifact != nil {
 			rs.DeployedAt = o.Status.Artifact.LastUpdateTime.Time
+			if md := o.Status.Artifact.Metadata; md != nil {
+				rs.RevisionMeta = strings.TrimSpace(md["org.opencontainers.image.revision"])
+			}
+		}
+		// A gate-held OCIRepository is intentionally suspended right after
+		// fetching its artifact while its consumers continue reconciling it.
+		// Judge its health by the cached artifact and its consumers.
+		if o.Spec.Suspend && ParseGateHold(o.Annotations) != nil && o.Status.Artifact != nil {
+			rs.State = flux.StateReady
+			if rs.ReadySince.IsZero() {
+				rs.ReadySince = rs.DeployedAt
+			}
 		}
 		s.consumerStatus(ctx, o, &rs)
 	case *helmv2.HelmRelease:

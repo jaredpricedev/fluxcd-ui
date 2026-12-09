@@ -34,6 +34,11 @@ const (
 	ModeClusterPatch = "cluster-patch"
 	ModeGitPR        = "git-pr"
 	ModeOCIRetag     = "oci-retag"
+	// ModeFreezeGate holds the target cluster's OCIRepository suspended until
+	// the upstream (backup) cluster proves a change, then releases it just long
+	// enough to fetch one build and re-holds it. Built for per-cluster OCI
+	// builds on overwritten tags (e.g. "1.0.0") without changing the builder.
+	ModeFreezeGate = "freeze-gate"
 )
 
 // Policy is the release configuration, loaded from --policy-config (and the
@@ -69,10 +74,38 @@ type Stage struct {
 	// stage before it may be promoted here.
 	Soak metav1.Duration `json:"soak,omitzero"`
 	// Mode is how promotions into this stage are made: cluster-patch
-	// (default), git-pr or oci-retag.
-	Mode     string   `json:"mode,omitempty"`
-	Approval Approval `json:"approval,omitzero"`
-	Verify   Verify   `json:"verify,omitzero"`
+	// (default), git-pr, oci-retag or freeze-gate.
+	Mode       string     `json:"mode,omitempty"`
+	Approval   Approval   `json:"approval,omitzero"`
+	Verify     Verify     `json:"verify,omitzero"`
+	FreezeGate FreezeGate `json:"freezeGate,omitzero"`
+}
+
+// FreezeGate configures a stage with mode: freeze-gate.
+type FreezeGate struct {
+	// SourceSuffix and TargetSuffix map a target OCIRepository name to its
+	// paired backup OCIRepository name when object names include the cluster
+	// (e.g. targetSuffix: "-primary", sourceSuffix: "-backup"). Empty matches
+	// by exact name.
+	SourceSuffix string `json:"sourceSuffix,omitempty"`
+	TargetSuffix string `json:"targetSuffix,omitempty"`
+	// BuildSkew is the maximum expected CI timing skew between backup and
+	// primary builds when org.opencontainers.image.revision is not present on
+	// the artifacts (default 15m). Primary builds newer than backup's arrival
+	// plus BuildSkew are held back until backup picks them up and soaks them.
+	BuildSkew metav1.Duration `json:"buildSkew,omitzero"`
+	// FetchTimeout bounds how long primary's OCIRepository stays unsuspended
+	// while waiting for source-controller to pull a build before re-holding
+	// (default 2m).
+	FetchTimeout metav1.Duration `json:"fetchTimeout,omitzero"`
+}
+
+// SourceName returns the paired backup object name for targetName.
+func (s Stage) SourceName(targetName string) string {
+	if s.FreezeGate.TargetSuffix != "" && strings.HasSuffix(targetName, s.FreezeGate.TargetSuffix) {
+		return strings.TrimSuffix(targetName, s.FreezeGate.TargetSuffix) + s.FreezeGate.SourceSuffix
+	}
+	return targetName
 }
 
 // Approval requires promotions into a stage to be approved first.
@@ -156,8 +189,21 @@ func (p *Policy) Normalize() error {
 			}
 			seen[st.Cluster] = true
 			st.Mode = cmp.Or(st.Mode, ModeClusterPatch)
-			if !slices.Contains([]string{ModeClusterPatch, ModeGitPR, ModeOCIRetag}, st.Mode) {
+			if !slices.Contains([]string{ModeClusterPatch, ModeGitPR, ModeOCIRetag, ModeFreezeGate}, st.Mode) {
 				errs = append(errs, fmt.Errorf("pipeline %q stage %s: unknown mode %q", pl.Name, st.Cluster, st.Mode))
+			}
+			if st.Mode == ModeFreezeGate {
+				if st.FreezeGate.BuildSkew.Duration <= 0 {
+					st.FreezeGate.BuildSkew.Duration = 15 * time.Minute
+				}
+				if st.FreezeGate.FetchTimeout.Duration <= 0 {
+					st.FreezeGate.FetchTimeout.Duration = 2 * time.Minute
+				}
+				// Overwritten tags have no previous tag to roll back to;
+				// re-holding and alerting is the safe default.
+				if st.Verify.Rollback == nil {
+					st.Verify.Rollback = new(false)
+				}
 			}
 			if st.Approval.Required && st.Approval.MinApprovals <= 0 {
 				st.Approval.MinApprovals = 1

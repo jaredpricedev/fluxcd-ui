@@ -1,0 +1,663 @@
+package release
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+
+	sourcev1 "github.com/fluxcd/source-controller/api/v1"
+
+	"github.com/jaredpricedev/fluxcd-ui/internal/audit"
+	"github.com/jaredpricedev/fluxcd-ui/internal/authz"
+	"github.com/jaredpricedev/fluxcd-ui/internal/cluster"
+	"github.com/jaredpricedev/fluxcd-ui/internal/flux"
+	"github.com/jaredpricedev/fluxcd-ui/internal/promote"
+	"github.com/jaredpricedev/fluxcd-ui/internal/state"
+	"github.com/jaredpricedev/fluxcd-ui/internal/store"
+)
+
+const (
+	freezeGateKey   = "release/freeze-gate"
+	headCacheTTL    = 30 * time.Second
+	maxManifestCache = 500
+)
+
+type cachedHead struct {
+	meta    promote.OCIManifestMeta
+	fetched time.Time
+}
+
+// gateRecord persists per-object freeze-gate observations across leader
+// handovers and restarts.
+type gateRecord struct {
+	LastReleasedBackupDigest  string    `json:"lastReleasedBackupDigest,omitempty"`
+	LastReleasedPrimaryDigest string    `json:"lastReleasedPrimaryDigest,omitempty"`
+	LastReleasedAt            time.Time `json:"lastReleasedAt,omitzero"`
+	ObservedPrimaryDigest     string    `json:"observedPrimaryDigest,omitempty"`
+	ObservedPrimaryAt         time.Time `json:"observedPrimaryAt,omitzero"`
+}
+
+// Plan previews promoting an object from one cluster to another. For stages
+// with mode: freeze-gate, it pairs the target OCIRepository with its backup
+// OCIRepository (applying freezeGate name suffix mapping), queries OCI HEAD
+// when configured, and produces a freeze-gate release plan (even if the backup
+// cluster is offline, allowing audited break-glass release).
+func (s *Service) Plan(ctx context.Context, kindID, ns, name, from, to string) (*promote.Plan, error) {
+	if kindID == "ocirepositories" {
+		if ref, ok := s.StageOf(ctx, kindID, sourcev1.OCIRepositoryKind, ns, name, to); ok && ref.Stage().Mode == ModeFreezeGate {
+			return s.planFreezeGate(ctx, ref, ns, name, from, to)
+		}
+	}
+	return s.Exec.Plan(ctx, kindID, ns, name, from, to)
+}
+
+func (s *Service) planFreezeGate(ctx context.Context, ref StageRef, ns, name, from, to string) (*promote.Plan, error) {
+	stage := ref.Stage()
+	toCl, ok := s.Clusters.Get(to)
+	if !ok || toCl.Store == nil {
+		return nil, fmt.Errorf("target cluster %q unavailable", to)
+	}
+	toInfo, err := toCl.Store.OCIRepo(ctx, ns, name)
+	if err != nil {
+		return nil, fmt.Errorf("reading target OCIRepository %s/%s in %s: %w", ns, name, to, err)
+	}
+	if from == "" && ref.Index > 0 {
+		from = ref.Pipeline.Stages[ref.Index-1].Cluster
+	}
+	srcName := stage.SourceName(name)
+	fromVer, fromDig := cmp.Or(toInfo.Version, toInfo.Tag, "1.0.0"), ""
+	if fromCl, ok := s.Clusters.Get(from); ok && fromCl.Store != nil {
+		if srcInfo, err := fromCl.Store.OCIRepo(ctx, ns, srcName); err == nil {
+			fromVer = cmp.Or(srcInfo.Version, srcInfo.Tag, fromVer)
+			fromDig = srcInfo.Digest
+		}
+	}
+
+	var pendingDigest string
+	if head, err := s.headPrimary(ctx, toInfo.URL, cmp.Or(toInfo.Tag, "1.0.0"), toInfo.Digest, true); err == nil && head.Digest != "" && head.Digest != toInfo.Digest {
+		pendingDigest = head.Digest
+	}
+
+	fromLabel := fromVer
+	if pendingDigest != "" {
+		fromLabel = artifactLabel(fromVer, pendingDigest)
+	} else if fromDig != "" {
+		fromLabel = artifactLabel(fromVer, fromDig)
+	}
+	toLabel := artifactLabel(cmp.Or(toInfo.Version, toInfo.Tag, "none"), toInfo.Digest)
+
+	yamlNote := fmt.Sprintf(`# Freeze-gate release for OCIRepository %s/%s in %s:
+# 1. Resume spec.suspend: false (annotation gate-hold state -> releasing)
+# 2. Request immediate reconcile of %s:%s
+# 3. Re-suspend spec.suspend: true as soon as the new artifact digest is fetched
+apiVersion: source.toolkit.fluxcd.io/v1
+kind: OCIRepository
+metadata:
+  name: %s
+  namespace: %s
+  annotations:
+    %s: '{"state":"releasing"}'
+spec:
+  url: %s
+  suspend: false # temporarily resumed for one fetch, then re-held
+`, ns, name, to, cmp.Or(toInfo.URL, "oci://..."), cmp.Or(toInfo.Tag, "1.0.0"), name, ns, store.GateHoldAnnotation, toInfo.URL)
+	if pendingDigest != "" {
+		yamlNote += fmt.Sprintf("# Expected primary digest from registry HEAD: %s\n", pendingDigest)
+	}
+
+	return &promote.Plan{
+		KindID:           "ocirepositories",
+		Kind:             sourcev1.OCIRepositoryKind,
+		Namespace:        ns,
+		Name:             name,
+		FromCluster:      from,
+		ToCluster:        to,
+		ToTier:           toCl.Config.Tier,
+		ToFrozen:         s.Clusters.FreezeOf(to).Covers(ns) && !cluster.FreezeExempt(toInfo.Annotations),
+		OCIURL:           toInfo.URL,
+		FromVersion:      fromVer,
+		FromDigest:       fromDig,
+		ToVersion:        toInfo.Version,
+		ToDigest:         toInfo.Digest,
+		FromLabel:        fromLabel,
+		ToLabel:          toLabel,
+		BumpType:         "digest",
+		ProposedYAML:     yamlNote,
+		AvailableModes:   []string{ModeFreezeGate},
+		SourceObjectName: srcName,
+		PendingDigest:    pendingDigest,
+		FetchTimeout:     cmp.Or(stage.FreezeGate.FetchTimeout.Duration, 2*time.Minute),
+	}, nil
+}
+
+// headPrimary queries the OCI registry for the latest manifest digest of
+// ociURL:tag using a lightweight HEAD request (cached briefly unless fresh).
+// When the digest differs from currentDigest, it also inspects the tiny
+// manifest JSON (cached immutably by digest) to read
+// org.opencontainers.image.revision and org.opencontainers.image.created.
+func (s *Service) headPrimary(ctx context.Context, ociURL, tag, currentDigest string, fresh bool) (promote.OCIManifestMeta, error) {
+	if !s.Exec.OCIReady() || ociURL == "" {
+		return promote.OCIManifestMeta{}, errors.New("OCI registry client not configured")
+	}
+	tag = cmp.Or(tag, "1.0.0")
+	cacheKey := ociURL + ":" + tag
+	now := s.now()
+	var head promote.OCIManifestMeta
+	hit := false
+	if !fresh {
+		s.ctl.mu.Lock()
+		if c, ok := s.ctl.headCache[cacheKey]; ok && now.Sub(c.fetched) < headCacheTTL {
+			head, hit = c.meta, true
+		}
+		s.ctl.mu.Unlock()
+	}
+	if !hit {
+		var err error
+		head, err = s.Exec.OCI.HeadManifest(ctx, ociURL, tag)
+		if err != nil {
+			return promote.OCIManifestMeta{}, err
+		}
+		s.ctl.mu.Lock()
+		if s.ctl.headCache == nil {
+			s.ctl.headCache = map[string]cachedHead{}
+		}
+		s.ctl.headCache[cacheKey] = cachedHead{meta: head, fetched: now}
+		s.ctl.mu.Unlock()
+	}
+
+	if head.Digest != "" && head.Digest != currentDigest && head.Revision == "" && head.Created.IsZero() {
+		digKey := ociURL + "@" + head.Digest
+		s.ctl.mu.Lock()
+		inspected, ok := s.ctl.manifestCache[digKey]
+		s.ctl.mu.Unlock()
+		if !ok {
+			if m, err := s.Exec.OCI.InspectManifest(ctx, ociURL, head.Digest); err == nil {
+				inspected = m
+				s.ctl.mu.Lock()
+				if s.ctl.manifestCache == nil {
+					s.ctl.manifestCache = map[string]promote.OCIManifestMeta{}
+				}
+				if len(s.ctl.manifestCache) >= maxManifestCache {
+					clear(s.ctl.manifestCache)
+				}
+				s.ctl.manifestCache[digKey] = m
+				s.ctl.mu.Unlock()
+			}
+		}
+		if inspected.Revision != "" {
+			head.Revision = inspected.Revision
+		}
+		if !inspected.Created.IsZero() {
+			head.Created = inspected.Created
+		}
+	}
+	return head, nil
+}
+
+func (s *Service) loadGateRecords(ctx context.Context) map[string]gateRecord {
+	var doc map[string]gateRecord
+	if s.State != nil {
+		if _, err := state.GetJSON(ctx, s.State, freezeGateKey, &doc); err != nil && !errors.Is(err, state.ErrNotFound) {
+			s.Log.Warn("reading freeze-gate state", "err", err)
+		}
+	}
+	if doc == nil {
+		doc = map[string]gateRecord{}
+	}
+	return doc
+}
+
+func (s *Service) updateGateRecord(ctx context.Context, key string, fn func(*gateRecord)) {
+	if s.State == nil {
+		return
+	}
+	err := state.UpdateJSON(ctx, s.State, freezeGateKey, func(doc *map[string]gateRecord, _ bool) (bool, error) {
+		if *doc == nil {
+			*doc = map[string]gateRecord{}
+		}
+		cur := (*doc)[key]
+		next := cur
+		fn(&next)
+		if next == cur {
+			return false, nil
+		}
+		(*doc)[key] = next
+		return true, nil
+	})
+	if err != nil {
+		s.Log.Warn("updating freeze-gate state", "key", key, "err", err)
+	}
+}
+
+// reconcileFreezeGates runs on the leader during Reconcile():
+//  1. Completes any in-flight "releasing" OCIRepositories (re-holding them as
+//     soon as source-controller pulls the new digest, or on timeout).
+//  2. Auto-enrolls OCIRepositories in mode: freeze-gate stages into the "held"
+//     state (spec.suspend: true + gate-hold annotation).
+//  3. Detects pending builds via OCI HEAD (with backup-driven fallback), checks
+//     backup soak/health + commit/skew correlation, and releases or requests
+//     approval.
+func (s *Service) reconcileFreezeGates(ctx context.Context, activeStages, activeObjects, activeCandidates map[string]bool) {
+	if len(s.Policy.Pipelines) == 0 {
+		return
+	}
+	// Check whether any pipeline has a freeze-gate stage before doing work.
+	hasGate := false
+	for _, pl := range s.Policy.Pipelines {
+		for i, st := range pl.Stages {
+			if i > 0 && st.Mode == ModeFreezeGate {
+				hasGate = true
+				break
+			}
+		}
+	}
+	if !hasGate {
+		return
+	}
+
+	rollouts, _ := s.Rollouts.List(ctx)
+	requests, _ := s.Requests.List(ctx)
+	records := s.loadGateRecords(ctx)
+
+	seenClusters := map[string]bool{}
+	for _, pl := range s.Policy.Pipelines {
+		for _, st := range pl.Stages {
+			if st.Mode != ModeFreezeGate || seenClusters[st.Cluster] {
+				continue
+			}
+			seenClusters[st.Cluster] = true
+			toCl, ok := s.Clusters.Get(st.Cluster)
+			if !ok || toCl.Store == nil {
+				continue
+			}
+			repos, err := toCl.Store.ListOCIRepos(ctx)
+			if err != nil {
+				continue
+			}
+			for _, toInfo := range repos {
+				ref, ok := s.Policy.Lookup("ocirepositories", sourcev1.OCIRepositoryKind, toInfo.Namespace, toInfo.Name, st.Cluster, toInfo.Annotations)
+				if !ok || ref.Index == 0 || ref.Stage().Mode != ModeFreezeGate {
+					continue
+				}
+				stage := ref.Stage()
+				objKey := "ocirepositories/" + toInfo.Namespace + "/" + toInfo.Name
+				sk := stageKey(objKey, st.Cluster)
+				activeStages[sk] = true
+				activeObjects[sk] = true
+
+				// Find paired backup cluster (nearest earlier stage).
+				srcCluster, srcStage := s.freezeGateSourceStage(ref, toInfo.Namespace, toInfo.Name)
+				srcName := stage.SourceName(toInfo.Name)
+				if srcCluster != "" {
+					activeObjects[stageKey("ocirepositories/"+toInfo.Namespace+"/"+srcName, srcCluster)] = true
+				}
+
+				if toInfo.SuspendOwner != "" {
+					warnKey := sk + "@suspend-owner@" + toInfo.SuspendOwner
+					activeCandidates[warnKey] = true
+					s.warnOnce(warnKey, Event{
+						Type: EventPromotionFailed, Severity: "warning",
+						Title:     fmt.Sprintf("%s in %s: controller owns spec.suspend", toInfo.Name, st.Cluster),
+						Text:      fmt.Sprintf("%s owns spec.suspend in managedFields and may un-suspend this gate-held OCIRepository on its next reconciliation.", toInfo.SuspendOwner),
+						Cluster:   st.Cluster, Tier: toCl.Config.Tier, Kind: sourcev1.OCIRepositoryKind, Namespace: toInfo.Namespace, Name: toInfo.Name, By: pipelineBy(ref.Pipeline.Name),
+					})
+				}
+
+				// 1. Finish any in-flight release (re-hold as soon as fetched or timed out).
+				if toInfo.GateHold != nil && toInfo.GateHold.State == store.GateStateReleasing {
+					msg := s.finishGateRelease(ctx, toCl, toInfo, stage, ref.Pipeline.Name)
+					s.setStatus(objKey, st.Cluster, StageStatus{Pipeline: ref.Pipeline.Name, Auto: true, Message: msg})
+					continue
+				}
+
+				// 2. Auto-hold enrollment (unless freeze-exempt).
+				if cluster.FreezeExempt(toInfo.Annotations) {
+					s.setStatus(objKey, st.Cluster, StageStatus{Pipeline: ref.Pipeline.Name, Auto: false, Message: "exempt from freeze-gate"})
+					continue
+				}
+				if toInfo.GateHold == nil || !toInfo.Suspended {
+					hold := &store.GateHoldState{
+						State:         store.GateStateHeld,
+						Pipeline:      ref.Pipeline.Name,
+						SourceCluster: srcCluster,
+						SourceObject:  toInfo.Namespace + "/" + srcName,
+						By:            pipelineBy(ref.Pipeline.Name),
+					}
+					if err := toCl.Store.SetGateHold(ctx, toInfo.Namespace, toInfo.Name, hold, true); err != nil {
+						s.Log.Warn("enrolling OCIRepository into freeze-gate hold", "cluster", st.Cluster, "object", objKey, "err", err)
+						continue
+					}
+					s.audit(pipelineBy(ref.Pipeline.Name), nil, st.Cluster, "gate-hold", sourcev1.OCIRepositoryKind+" "+toInfo.Namespace+"/"+toInfo.Name,
+						"Held OCIRepository under freeze-gate pipeline "+ref.Pipeline.Name, audit.StatusOK, nil)
+					toInfo.Suspended = true
+					toInfo.GateHold = hold
+				}
+
+				// 3. Evaluate pending build and backup proof.
+				auto := stage.AutoPromote
+				if v, err := strconv.ParseBool(strings.TrimSpace(toInfo.Annotations[AnnotationAutoPromote])); err == nil {
+					auto = v
+				}
+				msg := s.reconcileOneFreezeGate(ctx, toCl, toInfo, ref, srcCluster, srcStage, srcName, auto, rollouts, requests, records[sk], activeCandidates)
+				s.setStatus(objKey, st.Cluster, StageStatus{Pipeline: ref.Pipeline.Name, Auto: auto, Message: msg})
+			}
+		}
+	}
+}
+
+func (s *Service) freezeGateSourceStage(ref StageRef, ns, targetName string) (string, Stage) {
+	stage := ref.Stage()
+	srcName := stage.SourceName(targetName)
+	for j := ref.Index - 1; j >= 0; j-- {
+		cand := ref.Pipeline.Stages[j]
+		if cl, ok := s.Clusters.Get(cand.Cluster); ok && cl.Store != nil {
+			if _, err := cl.Store.OCIRepo(context.Background(), ns, srcName); err == nil {
+				return cand.Cluster, cand
+			}
+		}
+	}
+	if ref.Index > 0 {
+		return ref.Pipeline.Stages[ref.Index-1].Cluster, ref.Pipeline.Stages[ref.Index-1]
+	}
+	return "", Stage{}
+}
+
+// finishGateRelease completes a "releasing" OCIRepository: as soon as
+// source-controller fetches a new digest (or FetchTimeout expires), it
+// immediately re-suspends the OCIRepository so primary never stays ungated.
+func (s *Service) finishGateRelease(ctx context.Context, toCl *cluster.Cluster, toInfo store.OCIRepoInfo, stage Stage, pipeline string) string {
+	now := s.now().UTC()
+	hold := toInfo.GateHold
+	objKey := "ocirepositories/" + toInfo.Namespace + "/" + toInfo.Name
+	sk := stageKey(objKey, toCl.Config.Name)
+	targetRef := sourcev1.OCIRepositoryKind + " " + toInfo.Namespace + "/" + toInfo.Name
+
+	rehold := func(reason string) error {
+		next := &store.GateHoldState{
+			State:         store.GateStateHeld,
+			Pipeline:      cmp.Or(hold.Pipeline, pipeline),
+			SourceCluster: hold.SourceCluster,
+			SourceObject:  hold.SourceObject,
+			By:            cmp.Or(hold.By, pipelineBy(pipeline)),
+		}
+		if err := toCl.Store.SetGateHold(ctx, toInfo.Namespace, toInfo.Name, next, true); err != nil {
+			s.Log.Warn("re-holding OCIRepository after release", "cluster", toCl.Config.Name, "object", objKey, "err", err)
+			return err
+		}
+		s.audit(next.By, nil, toCl.Config.Name, "gate-hold", targetRef, reason, audit.StatusOK, nil)
+		return nil
+	}
+
+	if toInfo.Digest != "" && toInfo.Digest != hold.PreviousDigest {
+		reason := fmt.Sprintf("Fetched %s and re-held OCIRepository", flux.ShortRevision(toInfo.Digest))
+		_ = rehold(reason)
+		s.updateGateRecord(ctx, sk, func(r *gateRecord) {
+			if hold.BackupDigest != "" {
+				r.LastReleasedBackupDigest = hold.BackupDigest
+			}
+			r.LastReleasedPrimaryDigest = toInfo.Digest
+			r.LastReleasedAt = now
+		})
+		// Update active rollout to verify the actual pulled digest.
+		if all, err := s.Rollouts.List(ctx); err == nil {
+			for _, ro := range all {
+				if ro.Active() && ro.Object() == objKey && ro.Cluster == toCl.Config.Name && ro.Mode == ModeFreezeGate {
+					_ = s.Rollouts.Update(ctx, ro.ID, func(x *Rollout) {
+						x.Digest = toInfo.Digest
+						x.Label = artifactLabel(cmp.Or(toInfo.Version, x.Version), toInfo.Digest)
+					})
+					break
+				}
+			}
+		}
+		if hold.TargetDigest != "" && toInfo.Digest != hold.TargetDigest {
+			driftMsg := fmt.Sprintf("Expected %s when releasing %s in %s, but source-controller pulled %s (tag was overwritten during the fetch window).",
+				flux.ShortRevision(hold.TargetDigest), toInfo.Name, toCl.Config.Name, flux.ShortRevision(toInfo.Digest))
+			s.audit(cmp.Or(hold.By, pipelineBy(pipeline)), nil, toCl.Config.Name, "gate-drift", targetRef, driftMsg, audit.StatusError, errors.New("digest changed during fetch"))
+			s.emit(Event{
+				Type: EventPromotionFailed, Severity: "warning",
+				Title:   fmt.Sprintf("Overwritten-tag drift on %s in %s", toInfo.Name, toCl.Config.Name),
+				Text:    driftMsg,
+				Cluster: toCl.Config.Name, Tier: toCl.Config.Tier, Kind: sourcev1.OCIRepositoryKind, Namespace: toInfo.Namespace, Name: toInfo.Name, By: hold.By,
+			})
+		}
+		return "fetched " + flux.ShortRevision(toInfo.Digest) + " and re-held"
+	}
+
+	deadline := hold.Deadline
+	if deadline.IsZero() && !hold.StartedAt.IsZero() {
+		deadline = hold.StartedAt.Add(cmp.Or(stage.FreezeGate.FetchTimeout.Duration, 2*time.Minute))
+	}
+	if !deadline.IsZero() && now.After(deadline) {
+		_ = rehold("Fetch timed out without a new digest; re-held OCIRepository")
+		s.backoff(sk+"@fetch-timeout", "fetch timed out")
+		return "fetch timed out; re-held"
+	}
+	return "releasing: waiting for source-controller to pull new build"
+}
+
+type gateEval struct {
+	pending       bool
+	pendingDigest string
+	waitReason    string
+	usedHead      bool
+}
+
+// evalGatePending decides whether primary's held OCIRepository has a pending
+// build to release, using OCI HEAD when available and falling back to
+// backup-driven detection when registry credentials are not configured.
+func (s *Service) evalGatePending(ctx context.Context, toCl *cluster.Cluster, toInfo store.OCIRepoInfo, srcInfo *store.OCIRepoInfo, stage Stage, rec gateRecord) gateEval {
+	sk := stageKey("ocirepositories/"+toInfo.Namespace+"/"+toInfo.Name, toCl.Config.Name)
+	skew := cmp.Or(stage.FreezeGate.BuildSkew.Duration, 15*time.Minute)
+	now := s.now().UTC()
+
+	// Path A: OCI HEAD digest check (preferred when registry credentials exist).
+	if head, err := s.headPrimary(ctx, toInfo.URL, cmp.Or(toInfo.Tag, "1.0.0"), toInfo.Digest, false); err == nil && head.Digest != "" {
+		if head.Digest == toInfo.Digest {
+			// Primary matches registry; keep backup baseline in sync.
+			if srcInfo != nil && srcInfo.Digest != "" && rec.LastReleasedBackupDigest != srcInfo.Digest {
+				s.updateGateRecord(ctx, sk, func(r *gateRecord) {
+					r.LastReleasedBackupDigest = srcInfo.Digest
+					r.LastReleasedPrimaryDigest = toInfo.Digest
+				})
+			}
+			return gateEval{pending: false, usedHead: true}
+		}
+		// Track when we first saw this pending primary digest change.
+		observedAt := rec.ObservedPrimaryAt
+		if rec.ObservedPrimaryDigest != head.Digest {
+			observedAt = now
+			s.updateGateRecord(ctx, sk, func(r *gateRecord) {
+				r.ObservedPrimaryDigest = head.Digest
+				r.ObservedPrimaryAt = now
+			})
+		}
+		if srcInfo == nil {
+			return gateEval{pending: true, pendingDigest: head.Digest, usedHead: true, waitReason: "backup cluster unavailable"}
+		}
+		// Exact commit correlation when org.opencontainers.image.revision is present.
+		if srcInfo.RevisionMeta != "" && head.Revision != "" && srcInfo.RevisionMeta != head.Revision {
+			return gateEval{
+				pending: true, pendingDigest: head.Digest, usedHead: true,
+				waitReason: fmt.Sprintf("waiting for backup: primary commit %s differs from backup commit %s", flux.ShortRevision(head.Revision), flux.ShortRevision(srcInfo.RevisionMeta)),
+			}
+		}
+		// Build-skew check: primary build must not be newer than backup's arrival + BuildSkew.
+		primaryTS := head.Created
+		if primaryTS.IsZero() {
+			primaryTS = head.LastModified
+		}
+		if !primaryTS.IsZero() && !srcInfo.LastUpdateTime.IsZero() && primaryTS.After(srcInfo.LastUpdateTime.Add(skew)) {
+			return gateEval{
+				pending: true, pendingDigest: head.Digest, usedHead: true,
+				waitReason: "waiting for backup: primary has a newer build than backup",
+			}
+		}
+		// Mid-soak stability check: if primary's registry digest changed AFTER
+		// backup pulled its artifact (+ skew), wait for backup to pull the new build.
+		if rec.ObservedPrimaryDigest != "" && rec.ObservedPrimaryDigest != head.Digest && !srcInfo.LastUpdateTime.IsZero() && observedAt.After(srcInfo.LastUpdateTime.Add(skew)) {
+			return gateEval{
+				pending: true, pendingDigest: head.Digest, usedHead: true,
+				waitReason: "waiting for backup: primary tag changed while backup was soaking",
+			}
+		}
+		return gateEval{pending: true, pendingDigest: head.Digest, usedHead: true}
+	}
+
+	// Path B: Backup-driven fallback (no OCI registry credentials or HEAD unavailable).
+	if srcInfo == nil || srcInfo.Digest == "" {
+		return gateEval{pending: false}
+	}
+	if rec.LastReleasedBackupDigest == "" {
+		// On initial adoption, only mark pending if backup is clearly newer than primary.
+		if !srcInfo.LastUpdateTime.IsZero() && !toInfo.LastUpdateTime.IsZero() && srcInfo.LastUpdateTime.After(toInfo.LastUpdateTime.Add(skew)) {
+			return gateEval{pending: true}
+		}
+		s.updateGateRecord(ctx, sk, func(r *gateRecord) {
+			r.LastReleasedBackupDigest = srcInfo.Digest
+			r.LastReleasedPrimaryDigest = toInfo.Digest
+		})
+		return gateEval{pending: false}
+	}
+	if srcInfo.Digest == rec.LastReleasedBackupDigest {
+		return gateEval{pending: false}
+	}
+	return gateEval{pending: true}
+}
+
+func (s *Service) reconcileOneFreezeGate(
+	ctx context.Context,
+	toCl *cluster.Cluster,
+	toInfo store.OCIRepoInfo,
+	ref StageRef,
+	srcCluster string,
+	srcStage Stage,
+	srcName string,
+	auto bool,
+	rollouts []Rollout,
+	requests []Request,
+	rec gateRecord,
+	activeCandidates map[string]bool,
+) string {
+	stage := ref.Stage()
+	objKey := "ocirepositories/" + toInfo.Namespace + "/" + toInfo.Name
+	by := pipelineBy(ref.Pipeline.Name)
+
+	var srcInfo *store.OCIRepoInfo
+	if srcCl, ok := s.Clusters.Get(srcCluster); ok && srcCl.Store != nil {
+		if info, err := srcCl.Store.OCIRepo(ctx, toInfo.Namespace, srcName); err == nil {
+			srcInfo = &info
+		}
+	}
+
+	eval := s.evalGatePending(ctx, toCl, toInfo, srcInfo, stage, rec)
+	if !eval.pending {
+		return "held · up to date"
+	}
+	if eval.waitReason != "" {
+		return eval.waitReason
+	}
+	if srcInfo == nil {
+		return fmt.Sprintf("held · backup %s/%s unavailable in %s", toInfo.Namespace, srcName, srcCluster)
+	}
+
+	version := cmp.Or(srcInfo.Version, srcInfo.Tag, "1.0.0")
+	trackDigest := cmp.Or(eval.pendingDigest, srcInfo.Digest)
+	shown := artifactLabel(version, trackDigest)
+	candKey := objKey + "|" + toCl.Config.Name + "@" + version + "@" + trackDigest
+	activeCandidates[candKey] = true
+
+	if b, blocked := s.Rollouts.BlockedVersion(ctx, objKey, version, trackDigest); blocked {
+		return fmt.Sprintf("%s is blocked: it failed verification in %s (%s)", shown, b.Cluster, b.Reason)
+	}
+	if eval.pendingDigest != "" && srcInfo.Digest != "" {
+		if b, blocked := s.Rollouts.BlockedVersion(ctx, objKey, version, srcInfo.Digest); blocked {
+			return fmt.Sprintf("%s is blocked: it failed verification in %s (%s)", shown, b.Cluster, b.Reason)
+		}
+	}
+	for _, r := range rollouts {
+		if r.Active() && r.Object() == objKey && r.Cluster == toCl.Config.Name {
+			return fmt.Sprintf("waiting for the rollout of %s in %s to be verified", r.Shown(), r.Cluster)
+		}
+	}
+	if s.Clusters.FreezeOf(toCl.Config.Name).Covers(toInfo.Namespace) {
+		return fmt.Sprintf("%s is frozen; %s waits for the freeze to end", toCl.Config.Name, shown)
+	}
+
+	need := stage.Soak.Duration
+	if !srcStage.Verify.Disabled {
+		need = max(need, cmp.Or(srcStage.Verify.HealthyFor.Duration, defaultVerify.HealthyFor.Duration))
+	}
+	rs, healthy, err := s.sourceHealth(ctx, "ocirepositories", toInfo.Namespace, srcName, srcCluster, srcInfo.Version, srcInfo.Digest)
+	switch {
+	case err != nil:
+		return fmt.Sprintf("cannot judge %s in %s: %v", srcName, srcCluster, err)
+	case !rs.Healthy():
+		return fmt.Sprintf("%s is not healthy in %s: %s", srcName, srcCluster, rs.Summary())
+	case healthy < need:
+		return fmt.Sprintf("soaking in %s: healthy for %s of %s", srcCluster, FormatDuration(healthy), FormatDuration(need))
+	}
+
+	if !auto {
+		return fmt.Sprintf("ready to release (%s healthy in %s for %s)", srcName, srcCluster, FormatDuration(healthy))
+	}
+
+	s.ctl.mu.Lock()
+	retry := s.ctl.retryAt[candKey]
+	s.ctl.mu.Unlock()
+	if s.now().Before(retry) {
+		return "retrying at " + retry.Format(time.Kitchen)
+	}
+
+	plan, err := s.planFreezeGate(ctx, ref, toInfo.Namespace, toInfo.Name, srcCluster, toCl.Config.Name)
+	if err != nil {
+		return s.backoff(candKey, "cannot plan release: "+err.Error())
+	}
+
+	if stage.Approval.Required {
+		for _, r := range requests {
+			if r.KindID == "ocirepositories" && r.Namespace == toInfo.Namespace && r.Name == toInfo.Name && r.To == toCl.Config.Name &&
+				sameArtifact(r.Version, cmp.Or(r.TargetDigest, r.Digest), version, trackDigest) {
+				return fmt.Sprintf("release of %s requested (%s)", shown, r.Status)
+			}
+		}
+		g := s.Gate(ctx, plan)
+		req, created, err := s.Request(ctx, plan, ModeFreezeGate, g, authz.Identity{User: by}, by)
+		if err != nil {
+			return s.backoff(candKey, "cannot request release: "+err.Error())
+		}
+		if created {
+			s.emit(Event{
+				Type: EventRequest, Severity: "info",
+				Title:   fmt.Sprintf("%s %s passed %s and awaits approval to release in %s", toInfo.Name, shown, srcCluster, toCl.Config.Name),
+				Text:    fmt.Sprintf("Request %s needs %d approval(s)%s.", req.ID, req.MinApprovals, groupsNote(req.Groups)),
+				Cluster: toCl.Config.Name, Tier: toCl.Config.Tier, Kind: sourcev1.OCIRepositoryKind, Namespace: toInfo.Namespace, Name: toInfo.Name, Version: shown, By: by,
+			})
+		}
+		return fmt.Sprintf("release of %s requested (%s)", shown, req.Status)
+	}
+
+	detail, err := s.Exec.Execute(ctx, plan, ModeFreezeGate, by, false)
+	if err != nil {
+		s.audit(by, nil, toCl.Config.Name, "auto-promote", sourcev1.OCIRepositoryKind+" "+toInfo.Namespace+"/"+toInfo.Name, shown, audit.StatusError, err)
+		return s.backoff(candKey, "release failed: "+err.Error())
+	}
+	s.audit(by, nil, toCl.Config.Name, "auto-promote", sourcev1.OCIRepositoryKind+" "+toInfo.Namespace+"/"+toInfo.Name,
+		fmt.Sprintf("passed %s (healthy %s): %s", srcCluster, FormatDuration(healthy), detail), audit.StatusOK, nil)
+	s.emit(Event{
+		Type: EventAutoPromotion, Severity: "info",
+		Title:   fmt.Sprintf("Released %s in %s", toInfo.Name, toCl.Config.Name),
+		Text:    fmt.Sprintf("%s passed %s (healthy for %s). %s", shown, srcCluster, FormatDuration(healthy), detail),
+		Cluster: toCl.Config.Name, Tier: toCl.Config.Tier, Kind: sourcev1.OCIRepositoryKind, Namespace: toInfo.Namespace, Name: toInfo.Name, Version: shown, By: by,
+	})
+	s.Promoted(ctx, plan, ModeFreezeGate, TriggerAuto, by)
+	// If the cluster updated synchronously (e.g. demo hook / tests), re-hold immediately.
+	if updated, err := toCl.Store.OCIRepo(ctx, toInfo.Namespace, toInfo.Name); err == nil && updated.GateHold != nil && updated.GateHold.State == store.GateStateReleasing && updated.Digest != toInfo.Digest {
+		return s.finishGateRelease(ctx, toCl, updated, stage, ref.Pipeline.Name)
+	}
+	return fmt.Sprintf("releasing %s (proven in %s)", shown, srcCluster)
+}

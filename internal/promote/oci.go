@@ -39,6 +39,108 @@ func NewOCIPromoter(cfg OCIConfig) *OCIPromoter {
 // Ready reports whether registry promotion is configured.
 func (p *OCIPromoter) Ready() bool { return p != nil }
 
+// OCIManifestMeta holds lightweight metadata returned by an OCI registry HEAD
+// (or manifest inspect) without downloading image/artifact layers.
+type OCIManifestMeta struct {
+	Digest       string
+	LastModified time.Time
+	Revision     string // org.opencontainers.image.revision annotation, when inspected
+	Created      time.Time
+}
+
+// HeadManifest queries the registry for the current digest and Last-Modified
+// timestamp of ref in ociURL using a lightweight HTTP HEAD request. If the
+// registry does not support HEAD or omits Docker-Content-Digest, it falls back
+// to GET on the manifest descriptor (still without downloading any blobs).
+func (p *OCIPromoter) HeadManifest(ctx context.Context, ociURL, ref string) (OCIManifestMeta, error) {
+	registry, repo, err := parseOCIURL(ociURL)
+	if err != nil {
+		return OCIManifestMeta{}, err
+	}
+	if ref == "" {
+		return OCIManifestMeta{}, errors.New("manifest ref is required")
+	}
+	scheme := "https"
+	if p.cfg.Insecure {
+		scheme = "http"
+	}
+	endpoint := fmt.Sprintf("%s://%s/v2/%s/manifests/%s", scheme, registry, repo, url.PathEscape(ref))
+	req, err := http.NewRequestWithContext(ctx, http.MethodHead, endpoint, nil)
+	if err != nil {
+		return OCIManifestMeta{}, err
+	}
+	req.Header.Set("Accept", acceptManifestHeaders)
+	resp, err := p.doWithAuth(ctx, req, nil)
+	if err != nil {
+		return OCIManifestMeta{}, fmt.Errorf("HEAD OCI manifest %s:%s: %w", ociURL, ref, err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusOK {
+		meta := OCIManifestMeta{Digest: strings.TrimSpace(resp.Header.Get("Docker-Content-Digest"))}
+		if lm := strings.TrimSpace(resp.Header.Get("Last-Modified")); lm != "" {
+			if t, err := http.ParseTime(lm); err == nil {
+				meta.LastModified = t.UTC()
+			}
+		}
+		if meta.Digest != "" {
+			return meta, nil
+		}
+	} else if resp.StatusCode != http.StatusMethodNotAllowed {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return OCIManifestMeta{}, fmt.Errorf("HEAD OCI manifest %s:%s: registry returned %s: %s", ociURL, ref, resp.Status, strings.TrimSpace(string(body)))
+	}
+
+	// Fallback: GET manifest JSON (small descriptor, no layers).
+	raw, _, digest, err := p.fetchManifest(ctx, endpoint)
+	if err != nil {
+		return OCIManifestMeta{}, fmt.Errorf("fetching OCI manifest %s:%s: %w", ociURL, ref, err)
+	}
+	meta := OCIManifestMeta{Digest: strings.TrimSpace(digest)}
+	populateManifestAnnotations(&meta, raw)
+	return meta, nil
+}
+
+// InspectManifest fetches the small OCI manifest JSON for ref (typically a
+// digest) and extracts OCI standard annotations such as
+// org.opencontainers.image.revision and org.opencontainers.image.created.
+func (p *OCIPromoter) InspectManifest(ctx context.Context, ociURL, ref string) (OCIManifestMeta, error) {
+	registry, repo, err := parseOCIURL(ociURL)
+	if err != nil {
+		return OCIManifestMeta{}, err
+	}
+	if ref == "" {
+		return OCIManifestMeta{}, errors.New("manifest ref is required")
+	}
+	scheme := "https"
+	if p.cfg.Insecure {
+		scheme = "http"
+	}
+	endpoint := fmt.Sprintf("%s://%s/v2/%s/manifests/%s", scheme, registry, repo, url.PathEscape(ref))
+	raw, _, digest, err := p.fetchManifest(ctx, endpoint)
+	if err != nil {
+		return OCIManifestMeta{}, fmt.Errorf("inspecting OCI manifest %s@%s: %w", ociURL, ref, err)
+	}
+	meta := OCIManifestMeta{Digest: strings.TrimSpace(digest)}
+	populateManifestAnnotations(&meta, raw)
+	return meta, nil
+}
+
+func populateManifestAnnotations(meta *OCIManifestMeta, raw []byte) {
+	var doc struct {
+		Annotations map[string]string `json:"annotations"`
+	}
+	if json.Unmarshal(raw, &doc) != nil || len(doc.Annotations) == 0 {
+		return
+	}
+	meta.Revision = strings.TrimSpace(doc.Annotations["org.opencontainers.image.revision"])
+	if created := strings.TrimSpace(doc.Annotations["org.opencontainers.image.created"]); created != "" {
+		if t, err := time.Parse(time.RFC3339, created); err == nil {
+			meta.Created = t.UTC()
+		}
+	}
+}
+
 // Retag copies the manifest identified by srcRef (tag or sha256 digest) in
 // ociURL (e.g. "oci://ghcr.io/org/platform-manifests") onto dstTag.
 func (p *OCIPromoter) Retag(ctx context.Context, ociURL, srcRef, dstTag string) (string, error) {

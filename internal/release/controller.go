@@ -89,6 +89,8 @@ type controllerState struct {
 	retryAt       map[string]time.Time   // object|cluster@version@digest: failed auto-promotions back off
 	health        map[string]observedHealth
 	warned        map[string]bool // object|cluster@version@digest: warned that it cannot be promoted
+	headCache     map[string]cachedHead
+	manifestCache map[string]promote.OCIManifestMeta
 	lastTick      time.Time
 }
 
@@ -222,7 +224,12 @@ func (s *Service) Reconcile(ctx context.Context) {
 	m := promote.BuildMatrix(ctx, s.Clusters, s.Exec.OCIReady(), s.Exec.GitReady())
 	s.observe(ctx, m)
 	s.verifyRollouts(ctx)
-	s.autoPromote(ctx, m)
+	activeStages := map[string]bool{}
+	activeObjects := map[string]bool{}
+	activeCandidates := map[string]bool{}
+	s.autoPromote(ctx, m, activeStages, activeObjects, activeCandidates)
+	s.reconcileFreezeGates(ctx, activeStages, activeObjects, activeCandidates)
+	s.pruneControllerState(activeStages, activeObjects, activeCandidates)
 	s.saveStageStatus(ctx)
 	s.ctl.mu.Lock()
 	s.ctl.lastTick = s.now()
@@ -265,17 +272,24 @@ func (s *Service) startRollout(ctx context.Context, d Deployment, plan *promote.
 		})
 		return
 	}
+	rolloutDigest := d.Digest
+	if d.Mode == ModeFreezeGate {
+		// In per-cluster kmbldr builds, backup's digest differs from primary's;
+		// verify primary against primary's pending digest (or the newly fetched
+		// digest updated by finishGateRelease).
+		rolloutDigest = plan.PendingDigest
+	}
 	r := Rollout{
 		ID: d.ID, Started: d.Time,
 		KindID: d.KindID, Kind: d.Kind, Namespace: d.Namespace, Name: d.Name,
 		Cluster: d.Cluster, Tier: d.Tier, Pipeline: d.Pipeline,
-		Version: d.Version, Digest: d.Digest, PreviousVersion: plan.ToVersion, PreviousDigest: plan.ToDigest,
+		Version: d.Version, Digest: rolloutDigest, PreviousVersion: plan.ToVersion, PreviousDigest: plan.ToDigest,
 		Label: d.Label, PreviousLabel: labelOf(plan.ToVersion, plan.ToLabel),
 		Mode: d.Mode, Trigger: d.Trigger, By: d.By,
 		Timeout:      cmp.Or(v.Timeout.Duration, defaultVerify.Timeout.Duration),
 		HealthyFor:   cmp.Or(v.HealthyFor.Duration, defaultVerify.HealthyFor.Duration),
 		FailureGrace: cmp.Or(v.FailureGrace.Duration, defaultVerify.FailureGrace.Duration),
-		Rollback:     inPipeline && v.RollbackEnabled() && rollbackOf == "" && plan.ToVersion != "",
+		Rollback:     inPipeline && v.RollbackEnabled() && rollbackOf == "" && plan.ToVersion != "" && d.Mode != ModeFreezeGate,
 		RollbackOf:   rollbackOf,
 		Message:      "waiting for " + d.Cluster + " to apply " + d.Shown(),
 	}
@@ -323,6 +337,14 @@ func (s *Service) verify(ctx context.Context, r Rollout) {
 		// another artifact than this one and the one before was re-tagged.
 		arrived = rs.Digest == r.Digest
 		movedOn = !arrived && rs.Digest != r.PreviousDigest
+	} else if r.Mode == ModeFreezeGate {
+		switch {
+		case r.Digest != "" && rs.Digest != "":
+			arrived = rs.Digest == r.Digest
+			movedOn = !arrived && rs.Digest != r.PreviousDigest
+		case r.Digest == "" && rs.Digest != "":
+			arrived = rs.Digest != r.PreviousDigest
+		}
 	}
 	if !arrived {
 		running := cmp.Or(rs.Version, "nothing")
@@ -494,7 +516,7 @@ func (s *Service) rollback(ctx context.Context, r Rollout) (string, error) {
 // autoPromote promotes every version that passed a pipeline stage into the
 // next stage that promotes automatically, or requests the promotion where
 // that stage needs approval.
-func (s *Service) autoPromote(ctx context.Context, m *promote.Matrix) {
+func (s *Service) autoPromote(ctx context.Context, m *promote.Matrix, activeStages, activeObjects, activeCandidates map[string]bool) {
 	if len(s.Policy.Pipelines) == 0 {
 		return
 	}
@@ -510,9 +532,6 @@ func (s *Service) autoPromote(ctx context.Context, m *promote.Matrix) {
 	if err != nil {
 		return
 	}
-	activeStages := map[string]bool{}
-	activeObjects := map[string]bool{}
-	activeCandidates := map[string]bool{}
 	for _, row := range m.Rows {
 		cells := map[string]promote.Cell{}
 		for _, c := range row.Cells {
@@ -531,6 +550,10 @@ func (s *Service) autoPromote(ctx context.Context, m *promote.Matrix) {
 				continue
 			}
 			stage := ref.Stage()
+			if stage.Mode == ModeFreezeGate {
+				// Freeze-gate stages are reconciled by reconcileFreezeGates.
+				continue
+			}
 			auto := stage.AutoPromote
 			if v, err := strconv.ParseBool(strings.TrimSpace(ann[AnnotationAutoPromote])); err == nil {
 				auto = v
@@ -561,7 +584,6 @@ func (s *Service) autoPromote(ctx context.Context, m *promote.Matrix) {
 			s.setStatus(row.Key, target.Cluster, StageStatus{Pipeline: ref.Pipeline.Name, Auto: true, Message: msg})
 		}
 	}
-	s.pruneControllerState(activeStages, activeObjects, activeCandidates)
 }
 
 type candidate struct {

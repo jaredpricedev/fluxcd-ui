@@ -58,8 +58,14 @@ type Request struct {
 	From      string `json:"from"`
 	To        string `json:"to"`
 	ToTier    string `json:"toTier"`
-	Version   string `json:"version"`
-	Digest    string `json:"digest,omitempty"`
+	// SourceName is the paired object name in From when it differs from Name
+	// (for freeze-gate stages with sourceSuffix/targetSuffix).
+	SourceName string `json:"sourceName,omitempty"`
+	Version    string `json:"version"`
+	Digest     string `json:"digest,omitempty"`
+	// TargetDigest pins the target cluster's expected pending registry digest
+	// for freeze-gate stages (where backup and primary have different digests).
+	TargetDigest string `json:"targetDigest,omitempty"`
 	// PreviousVersion is what the target ran when the request was made.
 	PreviousVersion string `json:"previousVersion,omitempty"`
 	// Label and PreviousLabel are what people read for the versions when
@@ -287,6 +293,23 @@ func (rs *Requests) Cancel(ctx context.Context, reqID string, id authz.Identity)
 		}
 		r.Status = RequestCancelled
 		r.Decided = &Decision{User: id.User, Time: rs.now().UTC()}
+		return nil
+	})
+}
+
+// Supersede marks an open request as superseded (e.g. when a freeze-gate
+// target's overwritten tag changed in the registry before the approval ran).
+func (rs *Requests) Supersede(ctx context.Context, reqID, reason string) (Request, error) {
+	return rs.update(ctx, reqID, func(r *Request) error {
+		if !r.Status.Open() {
+			return fmt.Errorf("request is %s", r.Status)
+		}
+		if r.activeClaim(rs.now()) {
+			return ErrRequestExecuting
+		}
+		r.Status = RequestSuperseded
+		r.Result = reason
+		r.Waiting = ""
 		return nil
 	})
 }

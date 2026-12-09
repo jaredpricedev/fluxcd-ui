@@ -67,6 +67,9 @@ func (s *Service) SetClock(now func() time.Time) {
 	s.Requests.now = now
 	s.History.now = now
 	s.Rollouts.now = now
+	if s.Exec != nil {
+		s.Exec.Now = now
+	}
 }
 
 func (s *Service) audit(user string, groups []string, cluster, action, target, detail string, status audit.Status, err error) {
@@ -246,7 +249,8 @@ func (s *Service) Gate(ctx context.Context, plan *promote.Plan) Gate {
 	}
 	g.Stage = ref
 	if ref.Stage().Soak.Duration > 0 {
-		g.Source, g.HealthyFor, g.SourceErr = s.sourceHealth(ctx, plan.KindID, plan.Namespace, plan.Name, plan.FromCluster, plan.FromVersion, plan.FromDigest)
+		srcName := cmp.Or(plan.SourceObjectName, plan.Name)
+		g.Source, g.HealthyFor, g.SourceErr = s.sourceHealth(ctx, plan.KindID, plan.Namespace, srcName, plan.FromCluster, plan.FromVersion, plan.FromDigest)
 	}
 	return g
 }
@@ -269,8 +273,10 @@ func (s *Service) Request(ctx context.Context, plan *promote.Plan, mode string, 
 		From:            plan.FromCluster,
 		To:              plan.ToCluster,
 		ToTier:          plan.ToTier,
+		SourceName:      plan.SourceObjectName,
 		Version:         plan.FromVersion,
 		Digest:          plan.FromDigest,
+		TargetDigest:    plan.PendingDigest,
 		PreviousVersion: plan.ToVersion,
 		Label:           labelOf(plan.FromVersion, plan.FromLabel),
 		PreviousLabel:   labelOf(plan.ToVersion, plan.ToLabel),
@@ -341,18 +347,48 @@ func (s *Service) TryExecute(ctx context.Context, req Request) (Request, string,
 	if req.Status != RequestApproved {
 		return req, "", fmt.Errorf("request is %s", req.Status)
 	}
-	plan, err := s.Exec.PlanVersion(ctx, req.KindID, req.Namespace, req.Name, req.From, req.To, req.Version, req.Digest)
+	var plan *promote.Plan
+	var err error
+	if req.Mode == ModeFreezeGate {
+		plan, err = s.Plan(ctx, req.KindID, req.Namespace, req.Name, req.From, req.To)
+	} else {
+		plan, err = s.Exec.PlanVersion(ctx, req.KindID, req.Namespace, req.Name, req.From, req.To, req.Version, req.Digest)
+	}
 	if err != nil {
 		_ = s.Requests.SetWaiting(ctx, req.ID, err.Error())
 		return req, "Approved; waiting: " + err.Error(), nil
 	}
 	plan.FromLabel = req.Shown()
-	// Already there: the same version, or the same digest under another tag
-	// (an environment tag moved by oci-retag).
-	if plan.ToVersion == req.Version && (req.Digest == "" || plan.ToDigest == "" || plan.ToDigest == req.Digest) ||
-		req.Digest != "" && plan.ToDigest == req.Digest {
-		req, err = s.Requests.Finish(ctx, req.ID, req.To+" already runs "+req.Shown(), false)
-		return req, "Approved; " + req.To + " already runs " + req.Shown() + ".", err
+	if req.Mode == ModeFreezeGate {
+		// Digest-pinned approval safety: if primary's overwritten tag changed in
+		// the registry since this request was created, supersede the request
+		// instead of releasing an unapproved build.
+		if req.TargetDigest != "" {
+			if plan.ToDigest == req.TargetDigest {
+				req, err = s.Requests.Finish(ctx, req.ID, req.To+" already runs "+req.Shown(), false)
+				return req, "Approved; " + req.To + " already runs " + req.Shown() + ".", err
+			}
+			if plan.PendingDigest != "" && plan.PendingDigest != req.TargetDigest {
+				why := fmt.Sprintf("primary tag was overwritten since approval was requested (expected %s, registry now has %s)",
+					flux.ShortRevision(req.TargetDigest), flux.ShortRevision(plan.PendingDigest))
+				req, err = s.Requests.Supersede(ctx, req.ID, why)
+				s.audit("fluxcd-ui", nil, req.To, "promote", req.Target(), "Approved request "+req.ID+" superseded: "+why, audit.StatusDenied, errors.New(why))
+				s.emit(Event{
+					Type: EventPromotionFailed, Severity: "warning",
+					Title: fmt.Sprintf("Approved release of %s to %s superseded", req.Name, req.To), Text: why,
+					Cluster: req.To, Tier: req.ToTier, Kind: req.Kind, Namespace: req.Namespace, Name: req.Name, Version: req.Version, By: req.RequestedBy,
+				})
+				return req, "", errors.Join(errors.New(why), err)
+			}
+		}
+	} else {
+		// Already there: the same version, or the same digest under another tag
+		// (an environment tag moved by oci-retag).
+		if plan.ToVersion == req.Version && (req.Digest == "" || plan.ToDigest == "" || plan.ToDigest == req.Digest) ||
+			req.Digest != "" && plan.ToDigest == req.Digest {
+			req, err = s.Requests.Finish(ctx, req.ID, req.To+" already runs "+req.Shown(), false)
+			return req, "Approved; " + req.To + " already runs " + req.Shown() + ".", err
+		}
 	}
 	if plan.ToFrozen {
 		why := "waiting for the freeze on " + req.To + " to end"
@@ -407,6 +443,15 @@ func (s *Service) TryExecute(ctx context.Context, req Request) (Request, string,
 		Cluster: req.To, Tier: req.ToTier, Kind: req.Kind, Namespace: req.Namespace, Name: req.Name, Version: req.Version, By: by,
 	})
 	s.Promoted(ctx, plan, req.Mode, TriggerApproval, by)
+	if req.Mode == ModeFreezeGate {
+		if toCl, ok := s.Clusters.Get(req.To); ok && toCl.Store != nil {
+			if updated, gerr := toCl.Store.OCIRepo(ctx, req.Namespace, req.Name); gerr == nil && updated.GateHold != nil && updated.GateHold.State == store.GateStateReleasing && updated.Digest != updated.GateHold.PreviousDigest {
+				if ref, ok := s.StageOf(ctx, req.KindID, req.Kind, req.Namespace, req.Name, req.To); ok {
+					s.finishGateRelease(ctx, toCl, updated, ref.Stage(), ref.Pipeline.Name)
+				}
+			}
+		}
+	}
 	return req, detail, err
 }
 
