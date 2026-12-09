@@ -1125,4 +1125,3 @@ func sourceVersion(label string) string {
 	}
 	return label
 }
-
