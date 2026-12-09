@@ -74,6 +74,8 @@ func TestVersionLabel(t *testing.T) {
 		"1.4.2@sha256:abcdef0123456789": "1.4.2",
 		"v3.2.0":                        "v3.2.0",
 		"main@sha1:0123456789abcdef":    flux.ShortRevision("main@sha1:0123456789abcdef"),
+		"staging@sha256:38bfe0194521a5": "sha256:38bfe01",
+		"sha256:38bfe0194521a5":         "sha256:38bfe01",
 		"":                              "",
 	} {
 		if got := versionLabel(in); got != want {
@@ -395,5 +397,33 @@ func TestUndeclaredWorkloadFoldsAppName(t *testing.T) {
 	}
 	if !a.runsOn("shop-east") || !a.runsOn("shop-west") {
 		t.Errorf("web-shop runs on %v, want shop-east and shop-west", a.Targets)
+	}
+}
+
+// An artifact promoted by re-tagging is one version wherever it runs: the
+// version it was pushed as when its source says so, whichever tag or digest
+// each deployment applied.
+func TestNameVersionsByDigest(t *testing.T) {
+	const a, b = "sha256:1900858dd5b95cfc68d9", "sha256:38bfe0194521a59bc82a"
+	dep := func(cluster, rev string) *appDeployment {
+		return &appDeployment{Cluster: cluster, Namespace: "flux-system", SourceKind: "OCIRepository", SourceName: "web-app",
+			Revision: rev, Version: versionLabel(rev), Digest: revisionDigest(rev)}
+	}
+	deps := []*appDeployment{
+		dep("dev1", "dev1@"+a),       // its source is labelled 1.3.0
+		dep("dev2", "dev2@"+a),       // same digest, source not labelled
+		dep("staging", "staging@"+b), // older artifact, source labelled 1.1.0
+		dep("prod", "prod@"+a),       // source labelled, but it applied another digest
+	}
+	labels := map[string]flux.Row{
+		"dev1/OCIRepository/flux-system/web-app":    {Revision: "dev1@" + a, Label: "1.3.0@sha1:451484e"},
+		"staging/OCIRepository/flux-system/web-app": {Revision: "staging@" + b, Label: "1.1.0@sha1:0463e1b"},
+		"prod/OCIRepository/flux-system/web-app":    {Revision: "prod@sha256:ffff", Label: "1.4.0"},
+	}
+	nameVersions(deps, labels)
+	for i, want := range []string{"1.3.0", "1.3.0", "1.1.0", "1.3.0"} {
+		if deps[i].Version != want {
+			t.Errorf("%s: version %q, want %q", deps[i].Cluster, deps[i].Version, want)
+		}
 	}
 }

@@ -194,6 +194,7 @@ type appDeployment struct {
 	Local      bool
 	Version    string
 	Revision   string
+	Digest     string // the artifact digest in Revision, when it has one
 	State      flux.State
 	Reason     string
 	Message    string
@@ -366,6 +367,7 @@ func (s *Server) buildFleet(ctx context.Context) *fleet {
 	srcs := s.fleetSources()
 	f := &fleet{byKey: map[string]*fleetApp{}, namer: newAppNamer(srcs)}
 	var deps []*appDeployment
+	labels := map[string]flux.Row{} // OCI sources with a version label, by cluster/kind/ns/name
 	configured := map[string]bool{}
 	for _, src := range srcs {
 		configured[src.Info.Name] = true
@@ -418,6 +420,9 @@ func (s *Server) buildFleet(ctx context.Context) *fleet {
 				default:
 					if k.GVK.Group == "source.toolkit.fluxcd.io" {
 						fc.Sources++
+					}
+					if row.Label != "" {
+						labels[src.Info.Name+"/"+k.GVK.Kind+"/"+row.Namespace+"/"+row.Name] = row
 					}
 					continue
 				}
@@ -473,6 +478,7 @@ func (s *Server) buildFleet(ctx context.Context) *fleet {
 	}
 	f.Workloads = len(workloads)
 
+	nameVersions(deps, labels)
 	for _, d := range deps {
 		d.App = f.namer.key(d.Name)
 		a := f.byKey[d.App]
@@ -509,6 +515,7 @@ func newDeployment(ci cluster.Info, k flux.Kind, row flux.Row, t *fleetTarget) *
 		Local:      t.Local,
 		Revision:   row.Revision,
 		Version:    versionLabel(row.Revision),
+		Digest:     revisionDigest(row.Revision),
 		State:      row.Status.State,
 		Reason:     row.Status.Reason,
 		Message:    row.Status.Message,
@@ -620,6 +627,11 @@ func versionLabel(rev string) string {
 	}
 	if looksLikeVersion(rev) {
 		return rev
+	}
+	// An environment tag ("staging@sha256:…") says where, not what: the
+	// digest does.
+	if d := revisionDigest(rev); d != "" {
+		return d[:min(len(d), len("sha256:")+7)]
 	}
 	return flux.ShortRevision(rev)
 }
@@ -1070,3 +1082,47 @@ func (f *fleet) appNamer(s *Server) *appNamer {
 	}
 	return newAppNamer(s.fleetSources())
 }
+
+// nameVersions gives deployments that applied an environment tag
+// ("staging@sha256:…") the version their OCI source was pushed as, and
+// deployments of the same artifact one name: a digest promoted from tag to
+// tag is one version wherever it runs.
+func nameVersions(deps []*appDeployment, labels map[string]flux.Row) {
+	byDigest := map[string]string{}
+	for _, d := range deps {
+		if src, ok := labels[d.Cluster+"/"+d.SourceKind+"/"+cmp.Or(d.SourceNS, d.Namespace)+"/"+d.SourceName]; ok &&
+			d.Digest != "" && revisionDigest(src.Revision) == d.Digest {
+			d.Version = sourceVersion(src.Label)
+		}
+		if d.Digest != "" && looksLikeVersion(d.Version) {
+			byDigest[d.Digest] = cmp.Or(byDigest[d.Digest], d.Version)
+		}
+	}
+	for _, d := range deps {
+		if v := byDigest[d.Digest]; v != "" && !looksLikeVersion(d.Version) {
+			d.Version = v
+		}
+	}
+}
+
+// revisionDigest is the artifact digest a revision names: "sha256:…" in
+// "1.4.2@sha256:…", "staging@sha256:…" or a bare digest.
+func revisionDigest(rev string) string {
+	if _, d, ok := strings.Cut(rev, "@"); ok {
+		rev = d
+	}
+	if strings.HasPrefix(rev, "sha256:") {
+		return rev
+	}
+	return ""
+}
+
+// sourceVersion is the version an OCI label names: "1.3.0" in
+// "1.3.0@sha1:451484e", else the label.
+func sourceVersion(label string) string {
+	if v, _, ok := strings.Cut(label, "@"); ok && looksLikeVersion(v) {
+		return v
+	}
+	return label
+}
+
