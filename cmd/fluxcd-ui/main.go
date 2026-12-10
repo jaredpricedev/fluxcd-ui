@@ -5,6 +5,7 @@ package main
 
 import (
 	"context"
+	"crypto/fips140"
 	"errors"
 	"flag"
 	"fmt"
@@ -503,7 +504,8 @@ func run(cfg appConfig, log *slog.Logger) error {
 	}
 	go func() {
 		log.Info("listening", "addr", cfg.addr, "version", version, "demo", cfg.demoMode,
-			"actions", cfg.webOpts.Actions, "authorization", cfg.authorization, "oidc", cfg.webOpts.OIDCEnabled)
+			"actions", cfg.webOpts.Actions, "authorization", cfg.authorization, "oidc", cfg.webOpts.OIDCEnabled,
+			"fips140", fips140.Enabled())
 		if err := httpSrv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
 			errs <- err
 		}

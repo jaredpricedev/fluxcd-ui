@@ -220,6 +220,15 @@ spec:
                   name: {{ . }}
                   key: token
             {{- end }}
+            {{- if or .Values.caBundle.configMap .Values.caBundle.secret }}
+            # Go adds the certificates in these directories to the system
+            # roots (the image's bundle file is still read).
+            - name: SSL_CERT_DIR
+              value: /etc/fluxcd-ui/ca
+            {{- end }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
           ports:
             - name: http
               containerPort: 8080
@@ -254,6 +263,14 @@ spec:
               mountPath: /etc/fluxcd-ui-policy
               readOnly: true
             {{- end }}
+            {{- if or .Values.caBundle.configMap .Values.caBundle.secret }}
+            - name: ca-bundle
+              mountPath: /etc/fluxcd-ui/ca
+              readOnly: true
+            {{- end }}
+            {{- with .Values.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
       volumes:
         - name: tmp
           emptyDir:
@@ -267,6 +284,22 @@ spec:
         - name: policy
           configMap:
             name: {{ include "fluxcd-ui.fullname" . }}-policy
+        {{- end }}
+        {{- if and .Values.caBundle.configMap .Values.caBundle.secret }}
+        {{- fail "caBundle: set configMap or secret, not both" }}
+        {{- end }}
+        {{- with .Values.caBundle.configMap }}
+        - name: ca-bundle
+          configMap:
+            name: {{ . }}
+        {{- end }}
+        {{- with .Values.caBundle.secret }}
+        - name: ca-bundle
+          secret:
+            secretName: {{ . }}
+        {{- end }}
+        {{- with .Values.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
         {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:

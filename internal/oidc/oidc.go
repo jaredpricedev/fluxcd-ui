@@ -153,7 +153,10 @@ func New(ctx context.Context, cfg Config, log *slog.Logger) (*Provider, error) {
 	if err != nil {
 		return nil, err
 	}
-	aead, err := cipher.NewGCM(block)
+	// The AEAD draws each cookie's nonce itself and puts it in front of
+	// the ciphertext, as FIPS 140-3 asks (GODEBUG=fips140=only refuses
+	// nonces the caller makes); cookies sealed before keep that layout.
+	aead, err := cipher.NewGCMWithRandomNonce(block)
 	if err != nil {
 		return nil, err
 	}
@@ -789,9 +792,7 @@ func (p *Provider) writeCookie(w http.ResponseWriter, r *http.Request, name stri
 	if err != nil {
 		return
 	}
-	nonce := make([]byte, p.aead.NonceSize())
-	_, _ = rand.Read(nonce)
-	sealed := p.aead.Seal(nonce, nonce, raw, nil)
+	sealed := p.aead.Seal(nil, nil, raw, nil)
 	secure := r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") || strings.HasPrefix(p.cfg.PublicURL, "https://")
 	http.SetCookie(w, &http.Cookie{
 		Name:     name,
@@ -813,11 +814,10 @@ func (p *Provider) readCookie(r *http.Request, name string, dst any) error {
 	if err != nil {
 		return err
 	}
-	ns := p.aead.NonceSize()
-	if len(sealed) < ns {
+	if len(sealed) < p.aead.Overhead() {
 		return errors.New("cookie too short")
 	}
-	plain, err := p.aead.Open(nil, sealed[:ns], sealed[ns:], nil)
+	plain, err := p.aead.Open(nil, nil, sealed, nil)
 	if err != nil {
 		return err
 	}

@@ -69,11 +69,15 @@ multiCluster:
       gitPath: clusters/dev/
       # Workload clusters this management cluster's Flux deploys to through
       # spec.kubeConfig.secretRef. Optional: they name and place targets on
-      # the fleet map; an unlisted target is named after its Secret.
+      # the fleet map; an unlisted target is named after its Secret, or after
+      # its namespace (minus "cluster-") when the Secret has a generic name
+      # such as "kubeconfig". Give such a Secret as namespace/name.
       workloads:
         - name: dev-usw2
           secretRef: dev-usw2-kubeconfig
           region: us-west-2
+        - name: dev-east
+          secretRef: cluster-dev-east/kubeconfig
     - name: staging
       displayName: Staging (us-east)
       tier: staging
@@ -155,7 +159,7 @@ pipelines:
         verify: {timeout: 15m, healthyFor: 5m, failureGrace: 2m, rollback: true}
 ```
 
-- **Passing a stage:** a version has passed a cluster when it is applied (for an `OCIRepository`, by every HelmRelease and Kustomization consuming it), Ready, its workloads are not crash-looping or failing to pull, and it has been so for the next stage's `soak` and at least the stage's own `verify.healthyFor`.
+- **Passing a stage:** a version has passed a cluster when it is applied (for an `OCIRepository`, by every HelmRelease and Kustomization consuming it, and by the HelmReleases those Kustomizations applied), Ready, its workloads are not crash-looping or failing to pull, and it has been so for the next stage's `soak` and at least the stage's own `verify.healthyFor`. A Kustomization is Ready once it has applied its objects (and without `spec.wait` does not wait for them), so the HelmReleases in its inventory are judged too: one failing fails the version, one that is not Ready or has not acted on its new spec yet keeps it rolling out.
 - **Auto-promotion:** the release controller (one replica at a time, holding the `fluxcd-ui-release-controller` Lease) promotes a version that passed into the next `autoPromote` stage, unless that cluster is frozen. Into a stage with `approval.required` it opens a promotion request instead (requested by `pipeline:<name>`). A version is promoted automatically once per stage; after a rollback or a manual change, people decide. Annotate an object `fluxcd-ui.jaredpricedev.io/auto-promote: "false"` (or `"true"`) to override its stage, and `fluxcd-ui.jaredpricedev.io/pipeline: <name>` (or `none`) to choose its pipeline.
 - **Approvals:** promotions into such a stage — by hand or by the pipeline — become requests on the promotions page. The requester cannot approve their own request (unless `allowSelfApproval`), approvers must be in `groups` when set, and requests expire after `expiresAfter` (72h). An approved request is made as soon as its soak is met and its target is not frozen. Under `authorization.mode: groups` operators may request any promotion and approve non-prod ones; under RBAC the verbs are `request-promotion` and `approve`.
 - **Verification and rollback:** every promotion (manual, approved, automatic) is verified: the version must be applied and healthy for `healthyFor` within `timeout`, and may fail for at most `failureGrace`. In a pipeline stage a version that fails is rolled back to the previous one (even in a freeze, since it restores service), blocked from automatic promotion until someone clicks **Unblock**, and reported. Promotions outside pipelines are verified and recorded, not rolled back. Soak can be skipped by users allowed `override-gates`.
@@ -186,39 +190,55 @@ With `oci-retag`, each cluster's OCIRepository follows its own tag (`ociTag`: `d
 
 #### Freeze-gate mode (per-cluster builds on overwritten tags)
 
-When CI builds a separate OCI artifact per cluster (baking environment-specific values into each build) and overwrites the same tag (such as `1.0.0`), `oci-retag` cannot copy the backup cluster's digest onto the primary cluster. `mode: freeze-gate` gates promotion from a backup cluster to a primary cluster with **zero changes to your builder**:
+When CI builds a separate OCI artifact per environment (baking its values into each build) and overwrites the same tag, `oci-retag` cannot copy the backup environment's digest onto the primary. `mode: freeze-gate` gates promotion from a backup to a primary environment with **no change to the builder**.
+
+The layout it is made for, as kmbldr produces it on each management cluster:
+
+- a **variant source** per app and environment, `OCIRepository <app>-<ver>-<env>` following tag `<ver>-<env>` (`payments-2.0.0-dev1` on `2.0.0-dev1`), applied by one **Kustomization per workload cluster** (`payments-dev1-east`, … with no `kubeConfig`) plus `<app>-shared`;
+- those Kustomizations create **HelmReleases in `cluster-<name>` namespaces** that carry `spec.kubeConfig` (a Secret named `kubeconfig` in each) and take their chart from **chart sources** `<app>-app-<chart version>` and `<app>-config-1.0.0` through a cross-namespace `chartRef`.
+
+fluxcd-ui folds all of these into one app (`payments`), shows the workload clusters the HelmReleases deploy to, and pairs the backup and primary variants (`payments-2.0.0-dev2` → `payments-2.0.0-dev1`) into one lane.
 
 ```yaml
 pipelines:
-  - name: per-cluster-builds
+  - name: apps
     match:
       kinds: ["OCIRepository"]
       namespaces: ["flux-system"]
+      # Match the variant sources only: payments-[0-9]*-dev[12] matches
+      # payments-2.0.0-dev1 but not the chart sources payments-app-3.4.1 or
+      # payments-config-1.0.0, which a broader glob (payments-*, *-dev*) would
+      # also gate. Globs are path.Match patterns.
+      names: ["payments-[0-9]*-dev[12]", "orders-[0-9]*-dev[12]"]
     stages:
-      - cluster: dev2                 # backup cluster (receives builds first)
-      - cluster: dev1                 # primary cluster (held at OCIRepository)
+      - cluster: dev2                 # backup: gets every build first
+      - cluster: dev1                 # primary: its variant sources are held
         autoPromote: true
         soak: 30m
         mode: freeze-gate
         freezeGate:
-          sourceSuffix: "-dev2"       # optional: map cluster-suffixed names
+          sourceSuffix: "-dev2"       # payments-2.0.0-dev1 is proven by payments-2.0.0-dev2
           targetSuffix: "-dev1"
-          buildSkew: 15m              # max CI skew when commit metadata is absent
-          fetchTimeout: 2m            # max time unsuspended while fetching 1 build
+          buildSkew: 10m              # see below; must stay under soak
+          fetchTimeout: 2m            # longest the source is unsuspended to fetch one build
+        verify: {rollback: true}      # optional, see "Rollback" below
         approval: {required: true, minApprovals: 1, groups: ["k8s-admins"]}
 ```
 
 How it works:
 
-- **Hold at `OCIRepository`, keep delivery active:** fluxcd-ui enrolls each matching `OCIRepository` in the target cluster with `spec.suspend: true` and a separate `fluxcd-ui.jaredpricedev.io/gate-hold` annotation (independent of cluster freeze windows). Kustomizations and HelmReleases stay **unsuspended**, so drift correction, `valuesFrom`/`substituteFrom` rotations, and Helm remediation continue running 24/7 against the last proven artifact.
-- **Hybrid pending-build detection:**
-  - When OCI registry credentials are configured (`promotion.oci.existingSecret` / `--oci-username`), fluxcd-ui issues lightweight `HEAD` requests to detect primary's pending digest without downloading tarballs, inspects the manifest JSON for `org.opencontainers.image.revision` (enforcing exact commit equality between backup and primary when present), and enforces `buildSkew` + mid-soak stability checks when commit metadata is absent.
-  - Without registry credentials, it falls back automatically to backup-driven detection (persisting the last released backup digest in durable state).
-- **Crash-safe seconds-long release window:** When backup passes soak (and any required approvals are granted), fluxcd-ui transitions `gate-hold` from `held` → `releasing` (`spec.suspend: false`), requests an immediate reconcile, and **re-suspends the `OCIRepository` as soon as `source-controller` pulls the new digest** (or when `fetchTimeout` expires). Even if fluxcd-ui restarts mid-release, the next leader finishes re-holding. Downstream Kustomizations/HelmReleases are then verified healthy while the `OCIRepository` is already re-held.
-- **Digest-pinned approvals & break-glass:** High-stakes approval requests pin primary's expected registry digest; if CI overwrites the tag before an approver approves, the request is superseded instead of releasing an untested build. If the backup cluster is offline during an emergency, admins with `override-gates` can still trigger an audited manual release from `/promotions`.
+- **Hold at the `OCIRepository`, keep delivery running:** fluxcd-ui enrolls each matching `OCIRepository` in the primary with `spec.suspend: true` and a `fluxcd-ui.jaredpricedev.io/gate-hold` annotation (independent of freeze windows). Kustomizations and HelmReleases stay **unsuspended**, so drift correction, `valuesFrom`/`substituteFrom` rotations and Helm remediation keep running against the last proven build. A source that follows no tag (only a digest or SemVer range) is not gated: its status says so.
+- **Finding the waiting build:**
+  - With registry credentials (`promotion.oci.existingSecret` / `--oci-username`), fluxcd-ui sends a `HEAD` for the primary's own tag to learn the digest waiting there, without downloading it, and reads the manifest's `org.opencontainers.image.revision`: when both builds carry it, the commits must be equal. Freeze-gate only reads the registry, so give it a **read-only (pull) robot account**; push rights are needed only for `oci-retag`. Bearer tokens are cached per repository until they expire.
+  - Without credentials, it falls back to the backup: it releases when the backup has soaked a build it has not released before (the last one is kept in durable state).
+- **`buildSkew`, when the builds carry no commit:** the backup must have pulled its build no more than `buildSkew` before the primary's build was made. A backup that pulled earlier than that runs an older build than the one waiting at the primary, so the gate waits ("waiting for backup") until the backup pulls the new one and soaks it. The build is dated by its `org.opencontainers.image.created` annotation, else the registry's `Last-Modified`, else **when fluxcd-ui first saw its digest**, which is never earlier than the push, so a late first sight only keeps the build held. Set `buildSkew` to the longest time CI takes between pushing the backup's and the primary's build of one commit, and keep it under `soak` (fluxcd-ui logs a warning otherwise): a skew as long as the soak would let a build through that the backup never ran.
+- **A release lasts seconds:** when the backup has soaked (and approvals are granted), the hold goes `held` → `releasing` (`spec.suspend: false`), fluxcd-ui requests a reconcile and **re-suspends the `OCIRepository` as soon as source-controller has pulled the new digest** (or after `fetchTimeout`). A restarted or new leader finishes the re-hold. The Kustomizations and HelmReleases are then verified while the source is already held.
+- **Rollback (opt-in):** the tag names the failed build, so there is no previous tag to go back to. With `verify.rollback: true` a build that fails verification is rolled back by pinning `spec.ref.digest` to the digest the primary ran before (the tag stays): the gate opens to fetch it once and holds again, the failed build stays blocked, the stage shows "rolled back: pinned to … until the next release", and the next release removes the pin. A Kustomization applying the source does not set `spec.ref.digest`, so it leaves the pin alone. This needs a registry that keeps a manifest after its tag moves on; one that deletes untagged manifests leaves nothing to fetch, and the gate then holds on the failed build after `fetchTimeout`. Without `rollback: true` the gate re-holds and alerts.
+- **Digest-pinned approvals and break-glass:** an approval request pins the digest waiting at the primary; if CI overwrites the tag before it is approved, the request is superseded rather than releasing an untested build. If the backup is offline in an emergency, users allowed `override-gates` can still make an audited manual release from `/promotions`.
 - **Operational notes:**
-  - Because `source-controller` stores cached artifacts on an `emptyDir` by default, back `source-controller`'s `/data` volume with a small PVC (e.g. via a Flux Operator `FluxInstance` kustomize patch) so cached tarballs survive pod restarts while `OCIRepository` sources are held.
-  - fluxcd-ui checks `managedFields` and displays a warning if `kustomize-controller` or `flux-operator` owns `spec.suspend` (which happens if your manifests explicitly emit `spec.suspend: false`).
+  - source-controller keeps artifacts on an `emptyDir` by default: back its `/data` with a small PVC (e.g. a Flux Operator `FluxInstance` kustomize patch) so cached artifacts survive restarts while sources are held.
+  - fluxcd-ui warns when `kustomize-controller` or `flux-operator` owns `spec.suspend` (your manifests set `spec.suspend: false` explicitly), as it would undo the hold.
+  - The release controller reads each Kustomization and HelmRelease list once per pass, so a pass stays fast at fleet size: on two management clusters of 103 OCIRepositories, 144 Kustomizations and 244 HelmReleases each, a pass takes well under a second and the main pages render in under 200 ms (see `internal/web/scale_test.go`).
 
 ### Comparing environments
 
@@ -301,12 +321,27 @@ Flux events have no `warning` severity (warnings are sent as `info`), and the no
 
 The flags are `--notify-slack-webhook-url`, `--notify-teams-webhook-url`, `--notify-webhook-url`, `--notify-webhook-token` (or the `NOTIFY_SLACK_WEBHOOK_URL`, `NOTIFY_TEAMS_WEBHOOK_URL`, `NOTIFY_WEBHOOK_URL` and `NOTIFY_WEBHOOK_TOKEN` environment variables), `--notify-flux-url`, `--notify-events`, `--notify-diagnoses` and `--public-url`.
 
+### Private CAs
+
+To trust a private CA for what fluxcd-ui calls over TLS (the OCI registry, the Git provider, the OIDC issuer, notification webhooks), name a ConfigMap (for example one trust-manager keeps) or Secret of PEM certificates in `caBundle`. The chart mounts it under `/etc/fluxcd-ui/ca` and sets `SSL_CERT_DIR`, so Go trusts it alongside the image's system roots. To replace the system roots with a full bundle instead, mount it with `extraVolumes` / `extraVolumeMounts` and set `SSL_CERT_FILE` in `extraEnv`. Workload cluster API servers are trusted through their kubeconfig.
+
+```yaml
+caBundle:
+  configMap: corp-ca-bundle
+```
+
+### FIPS 140-3
+
+`make docker-build-fips` builds the image against Go's certified cryptographic module (`GOFIPS140=v1.0.0`) on Red Hat UBI 9 (`FIPS_BASE_IMAGE`), with `GODEBUG=fips140=on`, and tags it `<tag>-fips`. The binary is static and does not use the system OpenSSL. At start fluxcd-ui logs `fips140=true`. `make test-fips` runs the tests against the module with `GODEBUG=fips140=only`, which refuses any algorithm FIPS 140-3 does not approve.
+
 ## Building & Testing
 
 ```sh
-make build        # compiles Tailwind CSS v4 + bin/fluxcd-ui
-make test         # runs unit & HTTP handler test suite
-make docker-build # builds multi-arch container image
+make build             # compiles Tailwind CSS v4 + bin/fluxcd-ui
+make test              # runs unit & HTTP handler test suite
+make test-fips         # the tests against Go's FIPS module, approved algorithms only
+make docker-build      # builds the container image (distroless)
+make docker-build-fips # the FIPS image on UBI 9
 ```
 
 ## License

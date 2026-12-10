@@ -42,10 +42,14 @@ multiCluster:
   #     gitRepo: jaredpricedev/fleet-infra
   #     gitPath: clusters/dev/
   #     # Workload clusters this cluster's Flux deploys to via spec.kubeConfig.secretRef.
+  #     # A Secret with a generic name (one "kubeconfig" per cluster-<name>
+  #     # namespace) is given as namespace/name.
   #     workloads:
   #       - name: dev-usw2
   #         secretRef: dev-usw2-kubeconfig
   #         region: us-west-2
+  #       - name: dev-east
+  #         secretRef: cluster-dev-east/kubeconfig
   clusters: []
   # Auto-discover remote clusters from kubeconfig Secrets in a namespace.
   secretDiscovery:
@@ -251,6 +255,33 @@ notifications:
 logLevel: info
 logFormat: json
 extraArgs: []
+
+# Trust a private CA for what the UI calls over TLS: the OCI registry, the
+# Git provider, the OIDC issuer, notification webhooks. Name a ConfigMap
+# (say one trust-manager keeps) or a Secret holding PEM certificates; each
+# key is mounted as a file under /etc/fluxcd-ui/ca and SSL_CERT_DIR points
+# there, so Go trusts them alongside the image's system roots. To replace
+# the system roots with a full bundle instead, mount it with extraVolumes
+# and extraVolumeMounts and set SSL_CERT_FILE in extraEnv.
+# (Workload cluster API servers are trusted through their kubeconfig.)
+caBundle:
+  configMap: ""
+  secret: ""
+
+# Extra environment variables for the container, e.g.
+#   - name: SSL_CERT_FILE
+#     value: /etc/pki/custom/ca-bundle.crt
+extraEnv: []
+# Extra volumes for the pod, and where the container mounts them, e.g.
+#   extraVolumes:
+#     - name: ca-bundle
+#       configMap: {name: corp-ca-bundle}
+#   extraVolumeMounts:
+#     - name: ca-bundle
+#       mountPath: /etc/pki/custom
+#       readOnly: true
+extraVolumes: []
+extraVolumeMounts: []
 
 podAnnotations: {}
 podLabels: {}

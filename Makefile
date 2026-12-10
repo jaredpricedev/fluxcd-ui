@@ -5,6 +5,9 @@ TAG ?= dev
 CONTAINER_TOOL ?= docker
 
 TAILWIND_VERSION ?= v4.3.3
+# FIPS 140-3 builds: Go's certified cryptographic module, on Red Hat UBI 9.
+FIPS_MODULE ?= v1.0.0
+FIPS_BASE_IMAGE ?= registry.access.redhat.com/ubi9/ubi-minimal:latest
 HTMX_VERSION ?= 2.0.11
 HTMX_SSE_VERSION ?= 2.2.4
 
@@ -17,10 +20,14 @@ JS_DIR := internal/web/static/js
 TAILWIND_OS := $(if $(filter Darwin,$(shell uname -s)),macos,linux)
 TAILWIND_ARCH := $(if $(filter arm64 aarch64,$(shell uname -m)),arm64,x64)
 
-.PHONY: build tailwind css css-watch run test vet lint docker-build helm-lint vendor-js clean
+.PHONY: build build-fips tailwind css css-watch run test test-fips vet lint docker-build docker-build-fips helm-lint vendor-js clean
 
 build: css
 	CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=$(VERSION)" -o $(BIN)/fluxcd-ui ./cmd/fluxcd-ui
+
+# The binary runs in FIPS mode (GODEBUG fips140=on is its default).
+build-fips: css
+	CGO_ENABLED=0 GOFIPS140=$(FIPS_MODULE) go build -trimpath -ldflags "-s -w -X main.version=$(VERSION)" -o $(BIN)/fluxcd-ui-fips ./cmd/fluxcd-ui
 
 $(TAILWIND):
 	mkdir -p $(BIN)
@@ -42,6 +49,10 @@ run: css
 test:
 	go test ./...
 
+# Runs the tests against the FIPS module with only approved algorithms allowed.
+test-fips:
+	GOFIPS140=$(FIPS_MODULE) GODEBUG=fips140=only go test ./...
+
 vet:
 	go vet ./...
 
@@ -50,6 +61,11 @@ lint:
 
 docker-build:
 	$(CONTAINER_TOOL) build --build-arg VERSION=$(VERSION) --build-arg TAILWIND_VERSION=$(TAILWIND_VERSION) -t $(IMAGE):$(TAG) .
+
+docker-build-fips:
+	$(CONTAINER_TOOL) build --build-arg VERSION=$(VERSION) --build-arg TAILWIND_VERSION=$(TAILWIND_VERSION) \
+		--build-arg GOFIPS140=$(FIPS_MODULE) --build-arg GODEBUG=fips140=on --build-arg BASE_IMAGE=$(FIPS_BASE_IMAGE) \
+		-t $(IMAGE):$(TAG)-fips .
 
 helm-lint:
 	helm lint charts/fluxcd-ui

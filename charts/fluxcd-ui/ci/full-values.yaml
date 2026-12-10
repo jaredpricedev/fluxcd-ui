@@ -72,3 +72,14 @@ tolerations:
     operator: Equal
     value: platform
     effect: NoSchedule
+caBundle:
+  configMap: corp-ca-bundle
+extraEnv:
+  - name: HTTPS_PROXY
+    value: http://proxy.corp.example:3128
+extraVolumes:
+  - name: scratch
+    emptyDir: {}
+extraVolumeMounts:
+  - name: scratch
+    mountPath: /var/scratch
