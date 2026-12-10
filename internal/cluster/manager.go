@@ -64,7 +64,9 @@ type WorkloadConfig struct {
 	Name        string `json:"name" yaml:"name"`
 	DisplayName string `json:"displayName,omitempty" yaml:"displayName,omitempty"`
 	// SecretRef is the kubeconfig Secret the Kustomizations and
-	// HelmReleases name in spec.kubeConfig.secretRef.name.
+	// HelmReleases name in spec.kubeConfig.secretRef.name. When every
+	// target's Secret has the same generic name ("kubeconfig", one in each
+	// cluster-<name> namespace), give it as namespace/name.
 	SecretRef string `json:"secretRef" yaml:"secretRef"`
 	Region    string `json:"region,omitempty" yaml:"region,omitempty"`
 }

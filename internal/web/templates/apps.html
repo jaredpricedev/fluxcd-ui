@@ -69,7 +69,7 @@
                   <span class="grid size-8 shrink-0 place-items-center rounded-lg text-sm font-semibold uppercase {{if .Health.Failed}}bg-red-50 text-red-600 dark:bg-red-500/10 dark:text-red-400{{else if .Health.Progressing}}bg-sky-50 text-sky-600 dark:bg-sky-500/10 dark:text-sky-300{{else}}bg-indigo-50 text-indigo-600 dark:bg-indigo-500/10 dark:text-indigo-300{{end}}">{{first .Key}}</span>
                   <span class="min-w-0">
                     <span class="block truncate font-semibold group-hover:text-indigo-600 dark:group-hover:text-indigo-400">{{.Key}}</span>
-                    <span class="block truncate text-[11px] text-slate-500">{{join .Kinds " · "}} · {{join .Namespaces ", "}}</span>
+                    <span class="block truncate text-[11px] text-slate-500" title="{{join .Namespaces ", "}}">{{join .Kinds " · "}} · {{.NamespaceSummary}}</span>
                   </span>
                 </a>
                 <div class="mt-1.5 flex flex-wrap items-center gap-1 pl-10">
@@ -83,7 +83,22 @@
               {{- range .Columns}}
               {{- $col := .}}
               <td class="px-4 py-3">
-                {{- if .Deps}}
+                {{- if .Delivery}}
+                <p class="flex items-center gap-2" title="{{with .DeliverySource}}{{.}}: {{end}}{{len .Delivery}} delivery Kustomization{{if gt (len .Delivery) 1}}s{{end}}">
+                  <span class="size-2 shrink-0 rounded-full {{dotClass .DeliveryHealth.Worst}}"></span>
+                  <span class="font-mono text-[13px] font-semibold">{{or .Version "—"}}</span>
+                  {{- $targets := .Targets}}
+                  <span class="text-[11px] text-slate-500">{{len $targets}} workload cluster{{if ne (len $targets) 1}}s{{end}}</span>
+                </p>
+                <ul class="mt-1 flex flex-wrap gap-x-2.5 gap-y-1 pl-4">
+                  {{- range $targets}}
+                  <li><button type="button" hx-get="{{(index .Deps 0).DrawerURL}}" hx-target="#drawer" hx-swap="innerHTML" class="inline-flex items-center gap-1 text-[11px] text-slate-500 hover:text-indigo-600 dark:hover:text-indigo-400" title="{{.Title}}"><span class="size-1.5 rounded-full {{dotClass .State}}"></span>{{.Name}}</button></li>
+                  {{- end}}
+                </ul>
+                {{- with $a.StageIn $col.Cluster.Name}}{{with .Transition}}{{if .Active}}
+                <p class="mt-1 text-[11px] font-medium {{transClass .Kind}}">{{.Label}}{{if .SoakText}} · {{.SoakPct}}%{{end}}</p>
+                {{- end}}{{end}}{{end}}
+                {{- else if .Deps}}
                 <ul class="space-y-1.5">
                   {{- range .Deps}}
                   <li>
@@ -141,7 +156,7 @@
         <span class="grid size-14 place-items-center rounded-2xl text-2xl font-semibold uppercase shadow-sm {{if $a.Health.Failed}}bg-gradient-to-br from-red-500 to-rose-600 text-white{{else if $a.Health.Progressing}}bg-gradient-to-br from-sky-500 to-indigo-500 text-white{{else}}bg-gradient-to-br from-indigo-500 to-violet-600 text-white{{end}}">{{first $a.Key}}</span>
         <div>
           <h1 class="text-2xl font-semibold tracking-tight">{{$a.Key}}</h1>
-          <p class="mt-0.5 text-sm text-slate-500">{{join $a.Kinds " · "}} · {{len $a.Deployments}} deployment{{if ne (len $a.Deployments) 1}}s{{end}} · namespaces {{join $a.Namespaces ", "}}{{with $a.Targets}} · runs on {{join . ", "}}{{end}}</p>
+          <p class="mt-0.5 text-sm text-slate-500"><span title="{{join $a.Namespaces ", "}}">{{join $a.Kinds " · "}} · {{len $a.Deployments}} deployment{{if ne (len $a.Deployments) 1}}s{{end}} · namespaces {{$a.NamespaceSummary}}</span>{{with $a.Targets}} · runs on {{len .}} workload cluster{{if ne (len .) 1}}s{{end}}{{end}}</p>
           <div class="mt-2 flex flex-wrap items-center gap-1.5">
             {{- if $a.Health.Failed}}<span class="chip bg-red-50 text-red-700 ring-red-200 dark:bg-red-500/10 dark:text-red-300 dark:ring-red-500/30">● {{$a.Health.Failed}} failing</span>{{else if $a.Health.Progressing}}<span class="chip bg-sky-50 text-sky-700 ring-sky-200 dark:bg-sky-500/10 dark:text-sky-300 dark:ring-sky-500/30">● progressing</span>{{else}}<span class="chip bg-emerald-50 text-emerald-700 ring-emerald-200 dark:bg-emerald-500/10 dark:text-emerald-300 dark:ring-emerald-500/30">● healthy</span>{{end}}
             {{- if $a.Drift}}<span class="chip bg-violet-50 text-violet-700 ring-violet-200 dark:bg-violet-500/10 dark:text-violet-300 dark:ring-violet-500/30">versions {{join $a.Versions " · "}}</span>{{end}}
@@ -206,8 +221,22 @@
             </li>
             {{- end}}
           </ul>
-          {{- else}}
+          {{- else if not .Delivery}}
           <p class="px-4 py-6 text-center text-xs text-slate-400">Not deployed from this cluster.</p>
+          {{- end}}
+          {{- if .Delivery}}{{$col := .}}
+          <div class="border-t border-slate-100 bg-slate-50/60 px-4 py-2.5 dark:border-slate-800/80 dark:bg-slate-900/40">
+            <p class="text-[11px] text-slate-500">Delivered by {{len .Delivery}} Kustomization{{if gt (len .Delivery) 1}}s{{end}} on {{.Cluster.Name}}{{with .DeliverySource}} from <span class="font-mono text-slate-700 dark:text-slate-300">{{.}}</span>{{end}}</p>
+            <div class="mt-1.5 flex flex-wrap gap-1">
+              {{- range .Delivery}}
+              <button type="button" hx-get="{{.DrawerURL}}" hx-target="#drawer" hx-swap="innerHTML" title="{{.Namespace}}/{{.Name}} · {{.State}}{{with .Message}}: {{.}}{{end}}"
+                class="inline-flex items-center gap-1 rounded-md bg-white px-1.5 py-0.5 text-[11px] ring-1 ring-slate-200 ring-inset hover:ring-indigo-300 dark:bg-slate-900 dark:ring-slate-700"><span class="size-1.5 rounded-full {{dotClass .State}}"></span>{{.Name}}</button>
+              {{- end}}
+            </div>
+            {{- range .Delivery}}{{if and .Message (ne (printf "%s" .State) "Ready")}}
+            <p class="mt-1.5 line-clamp-2 text-xs {{messageClass .State}}"><span class="font-medium">{{.Name}}:</span> {{.Message}}</p>
+            {{- end}}{{end}}
+          </div>
           {{- end}}
         </div>
         {{- end}}

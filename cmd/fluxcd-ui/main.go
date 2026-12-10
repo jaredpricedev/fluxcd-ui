@@ -119,7 +119,7 @@ func main() {
 	flag.StringVar(&cfg.secretNS, "cluster-secret-namespace", "", "namespace to discover remote cluster kubeconfig Secrets from")
 	flag.StringVar(&cfg.secretSelector, "cluster-secret-selector", "fluxcd-ui.jaredpricedev.io/cluster=true", "label selector for remote cluster kubeconfig Secrets")
 	flag.BoolVar(&cfg.demoMode, "demo", false, "run with a realistic 3-cluster (dev/staging/prod) in-memory demo fleet")
-	flag.BoolVar(&cfg.demoGateMode, "demo-gate", false, "run a live 2-cluster (dev1 -> dev2) OCIRepository freeze-gate demo with overwritten 1.0.0 digests, soak, and approvals")
+	flag.BoolVar(&cfg.demoGateMode, "demo-gate", false, "run a live freeze-gate demo in the shape of a kmbldr fleet: dev2 proves each build, dev1 is held until dev2 has soaked it (variant sources <app>-<ver>-<env>, Kustomizations on the management clusters, HelmReleases in cluster-<name> namespaces)")
 
 	// Promotion flags (OCI Registry v2 & GitOps PR).
 	flag.StringVar(&cfg.ociCfg.Username, "oci-username", os.Getenv("OCI_USERNAME"), "OCI registry username for direct tag promotion")
@@ -231,7 +231,7 @@ func run(cfg appConfig, log *slog.Logger) error {
 	)
 
 	if cfg.demoGateMode {
-		log.Info("starting in live dev1 -> dev2 freeze-gate demo mode (overwritten 1.0.0 digests)")
+		log.Info("starting the live freeze-gate demo: dev2 proves, dev1 is held")
 		gateDemo, err = demo.BuildGateDemo(broker, auditLog, log)
 		if err != nil {
 			return err

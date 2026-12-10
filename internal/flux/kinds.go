@@ -54,6 +54,9 @@ type Row struct {
 	// RemoteTarget is the name of spec.kubeConfig.secretRef when a Kustomization
 	// or HelmRelease deploys to a remote cluster instead of the local one.
 	RemoteTarget string
+	// AppliedBy is "namespace/name" of the Kustomization that applied the
+	// object, from the labels kustomize-controller sets on what it applies.
+	AppliedBy string
 }
 
 // Detail is one object in the detail drawer.

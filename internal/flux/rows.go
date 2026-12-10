@@ -278,10 +278,16 @@ func newDetail(obj client.Object, suspended bool, observedGeneration int64, cond
 		requestedAt = t
 	}
 
+	var appliedBy string
+	if lbl := obj.GetLabels(); lbl[KustomizeNameLabel] != "" {
+		appliedBy = cmp.Or(lbl[KustomizeNamespaceLabel], obj.GetNamespace()) + "/" + lbl[KustomizeNameLabel]
+	}
+
 	return Detail{
 		Row: Row{
 			Namespace: obj.GetNamespace(),
 			Name:      obj.GetName(),
+			AppliedBy: appliedBy,
 			Status:    computeStatus(suspended, obj.GetGeneration(), observedGeneration, conds),
 			Updated:   updated,
 			Pending:   requested != "" && requested != lastHandledReconcileAt && !suspended,
@@ -293,6 +299,12 @@ func newDetail(obj client.Object, suspended bool, observedGeneration int64, cond
 		ObservedGeneration: observedGeneration,
 	}
 }
+
+// The labels kustomize-controller sets on every object it applies.
+const (
+	KustomizeNameLabel      = "kustomize.toolkit.fluxcd.io/name"
+	KustomizeNamespaceLabel = "kustomize.toolkit.fluxcd.io/namespace"
+)
 
 // LatestSnapshot returns the release snapshot with the highest version.
 // Snapshots.Latest sorts in place, which would mutate the shared cached object.

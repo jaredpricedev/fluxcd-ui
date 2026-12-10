@@ -23,7 +23,11 @@ import (
 
 // Cell represents one workload's deployed version in a single cluster.
 type Cell struct {
-	Cluster      string
+	Cluster string
+	// Object is the object's name in this cluster when it differs from the
+	// row's: a freeze-gate source paired by name suffix (x-2.0.0-dev2 in
+	// the row of x-2.0.0-dev1).
+	Object       string
 	Tier         string
 	Present      bool
 	Version      string // SemVer / tag e.g. "6.15.0"
@@ -70,6 +74,17 @@ type MatrixRow struct {
 	LatestVer string
 	Cells     []Cell
 	HasDrift  bool // true when environments are running different versions
+}
+
+// ObjectName is the row's object name in cell c's cluster.
+func (r MatrixRow) ObjectName(c Cell) string { return cmp.Or(c.Object, r.Name) }
+
+// ObjectKey is the row's object key in cell c's cluster.
+func (r MatrixRow) ObjectKey(c Cell) string {
+	if c.Object == "" {
+		return r.Key
+	}
+	return r.KindID + "/" + r.Namespace + "/" + c.Object
 }
 
 // Matrix is the multi-cluster App x Environment promotion view.

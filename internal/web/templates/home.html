@@ -181,7 +181,7 @@
             </div>
             <div class="flex shrink-0 items-center gap-1">
               {{- with .Connected}}<a href="/resources?cluster={{.}}" class="chip chip-slate hover:text-indigo-600" title="Also connected to fluxcd-ui">↗ open</a>{{end}}
-              <span class="text-xs font-semibold tabular-nums text-slate-500">{{len .Apps}}</span>
+              <span class="text-xs font-semibold tabular-nums text-slate-500" title="{{.AppCount}} apps · {{len .Apps}} deployments">{{.AppCount}}</span>
             </div>
           </div>
           <div class="mt-2.5">{{template "health-bar" .Health}}</div>
@@ -189,11 +189,11 @@
           <ul class="mt-2.5 space-y-1">
             {{- range .Chips 4}}
             <li>
-              <button type="button" hx-get="{{.DrawerURL}}" hx-target="#drawer" hx-swap="innerHTML" class="flex w-full items-center gap-2 rounded-md px-1.5 py-0.5 text-left text-xs hover:bg-slate-100 dark:hover:bg-slate-800">
+              <a href="{{.URL}}" class="flex w-full items-center gap-2 rounded-md px-1.5 py-0.5 text-left text-xs hover:bg-slate-100 dark:hover:bg-slate-800">
                 <span class="size-1.5 shrink-0 rounded-full {{dotClass .State}}"></span>
-                <span class="min-w-0 flex-1 truncate">{{.Name}}{{if ne .Namespace "flux-system"}}<span class="text-slate-400"> · {{.Namespace}}</span>{{end}}</span>
+                <span class="min-w-0 flex-1 truncate">{{.App}}{{if gt .Deps 1}}<span class="text-slate-400"> · {{.Deps}} releases</span>{{end}}</span>
                 <span class="shrink-0 font-mono text-[11px] text-slate-500">{{.Version}}</span>
-              </button>
+              </a>
             </li>
             {{- end}}
           </ul>

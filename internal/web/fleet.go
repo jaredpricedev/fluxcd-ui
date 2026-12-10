@@ -137,21 +137,57 @@ type fleetTarget struct {
 	Apps      []*appDeployment
 }
 
-// AppNames returns the distinct app names deployed to the target, failing
-// ones first.
-func (t *fleetTarget) Chips(limit int) []*appDeployment {
-	out := slices.Clone(t.Apps)
-	slices.SortStableFunc(out, func(a, b *appDeployment) int {
+// targetChip is an app on a target: its worst deployment there.
+type targetChip struct {
+	App     string
+	State   flux.State
+	Version string
+	Deps    int
+}
+
+// URL of the app page.
+func (c targetChip) URL() string { return "/apps/" + url.PathEscape(c.App) }
+
+// Chips returns the apps deployed to the target, failing ones first.
+func (t *fleetTarget) Chips(limit int) []targetChip {
+	byApp := map[string]*targetChip{}
+	var out []*targetChip
+	for _, d := range t.Apps {
+		v := d.Version
+		if d.via != nil {
+			v = d.via.Version // the delivered build, not its chart
+		}
+		c := byApp[d.App]
+		if c == nil {
+			c = &targetChip{App: d.App, State: d.State, Version: v}
+			byApp[d.App] = c
+			out = append(out, c)
+		} else if stateRank(d.State) < stateRank(c.State) {
+			c.State = d.State
+		}
+		c.Deps++
+	}
+	slices.SortStableFunc(out, func(a, b *targetChip) int {
 		return cmp.Or(cmp.Compare(stateRank(a.State), stateRank(b.State)), cmp.Compare(a.App, b.App))
 	})
-	if len(out) > limit {
-		out = out[:limit]
+	chips := make([]targetChip, 0, min(len(out), limit))
+	for _, c := range out[:min(len(out), limit)] {
+		chips = append(chips, *c)
 	}
-	return out
+	return chips
+}
+
+// AppCount is the number of apps deployed to the target.
+func (t *fleetTarget) AppCount() int {
+	seen := map[string]bool{}
+	for _, d := range t.Apps {
+		seen[d.App] = true
+	}
+	return len(seen)
 }
 
 // More is how many apps Chips(limit) leaves out.
-func (t *fleetTarget) More(limit int) int { return max(0, len(t.Apps)-limit) }
+func (t *fleetTarget) More(limit int) int { return max(0, t.AppCount()-limit) }
 
 // fleetCluster is a management cluster: a configured cluster running Flux.
 type fleetCluster struct {
@@ -203,6 +239,16 @@ type appDeployment struct {
 	SourceKind string
 	SourceNS   string
 	SourceName string
+	AppliedBy  string // namespace/name of the Kustomization that applied it
+	// Delivery marks a Kustomization on the management cluster that only
+	// delivers an app's HelmReleases (or its chart sources) to workload
+	// clusters: plumbing, not a place the app runs.
+	Delivery bool
+
+	variant bool           // keyed by its versioned variant source
+	via     *appDeployment // the delivery Kustomization that applied it
+	target  *fleetTarget   // where it deploys
+	fc      *fleetCluster
 }
 
 // DrawerURL opens the object's drawer.
@@ -217,12 +263,19 @@ func (d *appDeployment) Ref() string { return d.Kind + " " + d.Namespace + "/" +
 type appColumn struct {
 	Cluster cluster.Info
 	Deps    []*appDeployment
+	// Delivery lists the Kustomizations that deliver Deps; when there are
+	// any, their artifact is the column's version.
+	Delivery []*appDeployment
 }
 
 // Version is the version the column runs, "" when none or several.
 func (c appColumn) Version() string {
 	v := ""
-	for _, d := range c.Deps {
+	deps := c.Deps
+	if len(c.Delivery) > 0 {
+		deps = c.Delivery
+	}
+	for _, d := range deps {
 		if d.Version == "" {
 			continue
 		}
@@ -240,7 +293,75 @@ func (c appColumn) Health() healthCounts {
 	for _, d := range c.Deps {
 		h.add(d.State)
 	}
+	for _, d := range c.Delivery {
+		h.add(d.State)
+	}
 	return h
+}
+
+// targetDot is a workload cluster in a column: the worst state of what
+// the app runs there.
+type targetDot struct {
+	Name  string
+	State flux.State
+	Deps  []*appDeployment
+}
+
+// Title describes what runs there.
+func (t targetDot) Title() string {
+	parts := make([]string, 0, len(t.Deps))
+	for _, d := range t.Deps {
+		p := d.Ref() + " · " + string(d.State)
+		if d.Version != "" {
+			p += " · chart " + d.Version
+		}
+		parts = append(parts, p)
+	}
+	return strings.Join(parts, "\n")
+}
+
+// Targets groups the column's deployments by where they run.
+func (c appColumn) Targets() []targetDot {
+	var out []targetDot
+	at := map[string]int{}
+	for _, d := range c.Deps {
+		i, ok := at[d.TargetName]
+		if !ok {
+			i = len(out)
+			at[d.TargetName] = i
+			out = append(out, targetDot{Name: d.TargetName, State: d.State})
+		}
+		if stateRank(d.State) < stateRank(out[i].State) {
+			out[i].State = d.State
+		}
+		out[i].Deps = append(out[i].Deps, d)
+	}
+	return out
+}
+
+// DeliveryHealth is the health of the delivering Kustomizations.
+func (c appColumn) DeliveryHealth() healthCounts {
+	var h healthCounts
+	for _, d := range c.Delivery {
+		h.add(d.State)
+	}
+	return h
+}
+
+// DeliverySource names the artifact the delivery Kustomizations apply,
+// when they share one.
+func (c appColumn) DeliverySource() string {
+	src := ""
+	for _, d := range c.Delivery {
+		if d.SourceName == "" {
+			continue
+		}
+		if src != "" && src != d.SourceName {
+			return ""
+		}
+		src = d.SourceName
+	}
+	return src
 }
 
 // fleetApp is an app across the fleet: Kustomizations and HelmReleases of
@@ -286,6 +407,27 @@ func (a *fleetApp) StageIn(clusterName string) *laneStage {
 
 // URL of the app page.
 func (a *fleetApp) URL() string { return "/apps/" + url.PathEscape(a.Key) }
+
+// NamespaceSummary names the app's namespaces, briefly: kmbldr's
+// HelmReleases live in one cluster-<name> namespace per workload cluster.
+func (a *fleetApp) NamespaceSummary() string {
+	if len(a.Namespaces) <= 3 {
+		return strings.Join(a.Namespaces, ", ")
+	}
+	var other []string
+	per := 0
+	for _, ns := range a.Namespaces {
+		if strings.HasPrefix(ns, "cluster-") {
+			per++
+		} else {
+			other = append(other, ns)
+		}
+	}
+	if per > 1 {
+		return strings.Join(append(other, fmt.Sprintf("%d cluster-* namespaces", per)), ", ")
+	}
+	return fmt.Sprintf("%s, %s and %d more", a.Namespaces[0], a.Namespaces[1], len(a.Namespaces)-2)
+}
 
 // Search is the text the app filter matches.
 func (a *fleetApp) Search() string {
@@ -464,25 +606,18 @@ func (s *Server) buildFleetOpts(ctx context.Context, withControllers bool) *flee
 					continue
 				}
 				fc.Deployables++
-				t := targets[row.RemoteTarget]
+				key, name := remoteKey(row)
+				t := targets[key]
 				if t == nil {
-					name := targetName(row.RemoteTarget)
-					t = &fleetTarget{Key: row.RemoteTarget, Name: name}
+					t = &fleetTarget{Key: key, Name: name}
 					if configured[name] {
 						t.Connected = name
 					}
-					targets[row.RemoteTarget] = t
+					targets[key] = t
 					discovered = append(discovered, t)
 				}
-				if t.Local {
-					f.Local++
-				} else {
-					f.Remote++
-					fc.Remote++
-				}
 				d := newDeployment(src.Info, k, row, t)
-				t.Apps = append(t.Apps, d)
-				t.Health.add(row.Status.State)
+				d.target, d.fc = t, fc
 				deps = append(deps, d)
 			}
 		}
@@ -529,8 +664,9 @@ func (s *Server) buildFleetOpts(ctx context.Context, withControllers bool) *flee
 	f.Workloads = len(workloads)
 
 	nameVersions(deps, labels)
+	f.keyApps(deps)
 	for _, d := range deps {
-		d.App = f.namer.key(d.Name)
+		d.Version = f.namer.version(d.Version)
 		a := f.byKey[d.App]
 		if a == nil {
 			a = &fleetApp{Key: d.App}
@@ -538,6 +674,23 @@ func (s *Server) buildFleetOpts(ctx context.Context, withControllers bool) *flee
 			f.Apps = append(f.Apps, a)
 		}
 		a.Deployments = append(a.Deployments, d)
+	}
+	for _, a := range f.Apps {
+		a.markDelivery()
+	}
+	// Targets list what runs there: delivery Kustomizations run nowhere.
+	for _, d := range deps {
+		if d.Delivery {
+			continue
+		}
+		if d.target.Local {
+			f.Local++
+		} else {
+			f.Remote++
+			d.fc.Remote++
+		}
+		d.target.Apps = append(d.target.Apps, d)
+		d.target.Health.add(d.State)
 	}
 	for _, a := range f.Apps {
 		a.finish(srcs)
@@ -570,6 +723,7 @@ func newDeployment(ci cluster.Info, k flux.Kind, row flux.Row, t *fleetTarget) *
 		Reason:     row.Status.Reason,
 		Message:    row.Status.Message,
 		Updated:    row.Updated,
+		AppliedBy:  row.AppliedBy,
 	}
 	for _, c := range row.Cells {
 		if c.Source != nil {
@@ -584,7 +738,9 @@ func (a *fleetApp) finish(srcs []fleetSource) {
 	kinds, namespaces, targets := map[string]bool{}, map[string]bool{}, map[string]bool{}
 	a.Platform = true
 	byCluster := map[string][]*appDeployment{}
+	delivered := false
 	for _, d := range a.Deployments {
+		delivered = delivered || d.Delivery
 		a.Health.add(d.State)
 		kinds[d.Kind] = true
 		namespaces[d.Namespace] = true
@@ -603,10 +759,23 @@ func (a *fleetApp) finish(srcs []fleetSource) {
 	for _, src := range srcs {
 		deps := byCluster[src.Info.Name]
 		slices.SortFunc(deps, func(x, y *appDeployment) int {
-			return cmp.Or(boolRank(!x.Local, !y.Local), cmp.Compare(x.TargetName, y.TargetName), cmp.Compare(x.Namespace, y.Namespace))
+			return cmp.Or(boolRank(!x.Local, !y.Local), cmp.Compare(x.TargetName, y.TargetName), cmp.Compare(x.Namespace, y.Namespace), cmp.Compare(x.Name, y.Name))
 		})
-		a.Columns = append(a.Columns, appColumn{Cluster: src.Info, Deps: deps})
+		col := appColumn{Cluster: src.Info}
 		for _, d := range deps {
+			if d.Delivery {
+				col.Delivery = append(col.Delivery, d)
+			} else {
+				col.Deps = append(col.Deps, d)
+			}
+		}
+		a.Columns = append(a.Columns, col)
+		for _, d := range deps {
+			// With delivery Kustomizations, their artifact is the app's
+			// version; the HelmReleases' chart versions are not.
+			if delivered && !d.Delivery {
+				continue
+			}
 			if d.Version != "" && !seen[d.Version] {
 				seen[d.Version] = true
 				a.Versions = append(a.Versions, d.Version)
@@ -737,12 +906,27 @@ func (n *appNamer) sort() {
 	slices.SortFunc(n.tokens, func(a, b string) int { return cmp.Or(cmp.Compare(len(b), len(a)), cmp.Compare(a, b)) })
 }
 
+// key is the app an object belongs to: its name without the environment or
+// workload cluster, and without a version ("gitlab-1.0.0-dev1" → "gitlab").
 func (n *appNamer) key(name string) string {
-	out := strings.ToLower(name)
-	for _, t := range n.tokens {
-		if s, ok := strings.CutSuffix(out, "-"+t); ok && s != "" {
-			out = s
-			break
+	k, _ := n.parse(name)
+	return k
+}
+
+// variantKey is the app a versioned variant source belongs to, as kmbldr
+// names them (<app>-<ver>-<env>), and whether name is one.
+func (n *appNamer) variantKey(name string) (string, bool) {
+	return n.parse(name)
+}
+
+func (n *appNamer) parse(name string) (key string, versioned bool) {
+	out := n.cutSuffix(strings.ToLower(name))
+	if i := strings.LastIndexByte(out, '-'); i > 0 && looksLikeVersion(out[i+1:]) {
+		out, versioned = n.cutSuffix(out[:i]), true
+	} else if i > 0 {
+		// <app>-<ver>-<env> where env is no cluster this app knows.
+		if j := strings.LastIndexByte(out[:i], '-'); j > 0 && looksLikeVersion(out[j+1:i]) {
+			out, versioned = out[:j], true
 		}
 	}
 	for _, t := range n.tokens {
@@ -751,7 +935,100 @@ func (n *appNamer) key(name string) string {
 			break
 		}
 	}
-	return out
+	return out, versioned
+}
+
+func (n *appNamer) cutSuffix(s string) string {
+	for _, t := range n.tokens {
+		if out, ok := strings.CutSuffix(s, "-"+t); ok && out != "" {
+			return out
+		}
+	}
+	return s
+}
+
+// version drops the environment from a per-environment tag: "2.0.0-dev1"
+// is build stream 2.0.0 in dev1, the same stream as "2.0.0-dev2".
+func (n *appNamer) version(v string) string {
+	low := strings.ToLower(v)
+	for _, t := range n.tokens {
+		if s, ok := strings.CutSuffix(low, "-"+t); ok && looksLikeVersion(s) {
+			return v[:len(s)]
+		}
+	}
+	return v
+}
+
+// keyApps names each deployment's app. A Kustomization fed by a versioned
+// variant source takes the source's app, and so does what it applies: with
+// kmbldr one variant feeds a Kustomization per workload cluster plus
+// <app>-shared, and their HelmReleases, whatever those are called.
+func (f *fleet) keyApps(deps []*appDeployment) {
+	kustomizations := map[string]*appDeployment{}
+	for _, d := range deps {
+		if d.Kind != "Kustomization" {
+			continue
+		}
+		kustomizations[d.Cluster+"/"+d.Namespace+"/"+d.Name] = d
+		if d.SourceKind == "OCIRepository" {
+			d.App, d.variant = f.namer.variantKey(d.SourceName)
+		}
+	}
+	for _, d := range deps {
+		if d.variant {
+			continue
+		}
+		d.App = f.namer.key(d.Name)
+		if via := kustomizations[d.Cluster+"/"+d.AppliedBy]; d.AppliedBy != "" && via != nil && via.variant {
+			d.App = via.App
+		}
+	}
+}
+
+// markDelivery marks the app's Kustomizations on management clusters that
+// deliver it to workload clusters: one that applied its remote
+// HelmReleases, or one keyed by its variant source in a cluster where the
+// app runs on workload clusters (<app>-shared, which applies chart sources).
+func (a *fleetApp) markDelivery() {
+	remote := map[string]bool{}  // clusters where the app runs remotely
+	applied := map[string]bool{} // cluster/ns/name of Kustomizations that applied remote deployments
+	for _, d := range a.Deployments {
+		if !d.Local {
+			remote[d.Cluster] = true
+			if d.AppliedBy != "" {
+				applied[d.Cluster+"/"+d.AppliedBy] = true
+			}
+		}
+	}
+	delivery := map[string]*appDeployment{}
+	for _, d := range a.Deployments {
+		if d.Kind == "Kustomization" && d.Local && remote[d.Cluster] &&
+			(d.variant || applied[d.Cluster+"/"+d.Namespace+"/"+d.Name]) {
+			d.Delivery = true
+			delivery[d.Cluster+"/"+d.Namespace+"/"+d.Name] = d
+		}
+	}
+	for _, d := range a.Deployments {
+		if d.AppliedBy != "" {
+			d.via = delivery[d.Cluster+"/"+d.AppliedBy]
+		}
+	}
+}
+
+// remoteKey identifies the workload cluster a row deploys to, and names it.
+// A kubeconfig Secret with a generic name ("kubeconfig") names no cluster:
+// HelmReleases in cluster-<name> namespaces each read their own, so the
+// namespace tells them apart.
+func remoteKey(row flux.Row) (key, name string) {
+	if row.RemoteTarget == "" {
+		return "", ""
+	}
+	name = targetName(row.RemoteTarget)
+	switch strings.ToLower(name) {
+	case "kubeconfig", "kube-config", "kubecfg", "config", "value", "admin-kubeconfig":
+		return row.Namespace + "/" + row.RemoteTarget, cmp.Or(strings.TrimPrefix(row.Namespace, "cluster-"), name)
+	}
+	return row.RemoteTarget, name
 }
 
 // --- Needs attention ---
@@ -969,7 +1246,7 @@ func (s *Server) failureCards(ctx context.Context, f *fleet) []attentionCard {
 			qs := "?cluster=" + url.QueryEscape(src.Info.Name)
 			path := "/objects/" + fo.kind.ID + "/" + fo.row.Namespace + "/" + fo.row.Name
 			card := attentionCard{
-				Severity: "critical", Icon: "x", Cluster: src.Info.Name, Where: whereOf(f, src.Info.Name, fo.row.RemoteTarget),
+				Severity: "critical", Icon: "x", Cluster: src.Info.Name, Where: whereOf(f, src.Info.Name, fo.row),
 				Title:   fo.kind.GVK.Kind + " " + fo.row.Namespace + "/" + fo.row.Name,
 				Detail:  cmp.Or(fo.row.Status.Message, fo.row.Status.Reason),
 				Since:   fo.row.Updated,
@@ -998,8 +1275,9 @@ func (s *Server) failureCards(ctx context.Context, f *fleet) []attentionCard {
 
 // whereOf names where an object deploys: its workload cluster, or the
 // management cluster.
-func whereOf(f *fleet, clusterName, remote string) string {
-	if remote == "" {
+func whereOf(f *fleet, clusterName string, row flux.Row) string {
+	key, name := remoteKey(row)
+	if key == "" {
 		return clusterName
 	}
 	for _, c := range f.Clusters {
@@ -1007,12 +1285,12 @@ func whereOf(f *fleet, clusterName, remote string) string {
 			continue
 		}
 		for _, t := range c.Targets {
-			if t.Key == remote {
+			if t.Key == key {
 				return t.Name
 			}
 		}
 	}
-	return targetName(remote)
+	return name
 }
 
 // --- Activity ---

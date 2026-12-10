@@ -47,6 +47,9 @@ type lane struct {
 	InFlight bool
 	Status   string // what is happening, in a few words
 	Tone     string // ok, active, wait, fail
+	// Paired names the objects of other stages when they are named apart
+	// (x-2.0.0-dev2 feeding x-2.0.0-dev1).
+	Paired []string
 }
 
 type laneStage struct {
@@ -172,17 +175,27 @@ func (s *Server) buildLanes(r *http.Request, m *promote.Matrix, f *fleet) []*lan
 				info = cluster.Info{Name: name, DisplayName: name}
 			}
 			ls := laneStage{Cell: c, Info: info}
+			if c.Object != "" && !slices.Contains(l.Paired, c.Object) {
+				l.Paired = append(l.Paired, c.Object)
+			}
 			if pl != nil {
 				ls.Stage = &pl.Stages[i]
 			}
-			for _, d := range idx.forRow(row, name) {
+			for _, d := range idx.forRow(row, row.ObjectName(c), name) {
 				appKey = cmp.Or(appKey, d.App)
-				where := d.TargetName
-				if d.Local {
-					where = name + " (mgmt)"
+				runs := []*appDeployment{d}
+				if d.Delivery {
+					// Where it delivers to, not the management cluster.
+					runs = idx.byApplier[d.Cluster+"|"+d.Namespace+"/"+d.Name]
 				}
-				if !slices.Contains(ls.Targets, where) {
-					ls.Targets = append(ls.Targets, where)
+				for _, r := range runs {
+					where := r.TargetName
+					if r.Local {
+						where = name + " (mgmt)"
+					}
+					if !slices.Contains(ls.Targets, where) {
+						ls.Targets = append(ls.Targets, where)
+					}
 				}
 			}
 			if i > 0 {
@@ -258,14 +271,16 @@ func (s *Server) buildLanes(r *http.Request, m *promote.Matrix, f *fleet) []*lan
 }
 
 type deploymentIndex struct {
-	byObj    map[string][]*appDeployment
-	bySource map[string][]*appDeployment
+	byObj     map[string][]*appDeployment
+	bySource  map[string][]*appDeployment
+	byApplier map[string][]*appDeployment // cluster|namespace/name of the Kustomization that applied them
 }
 
 func indexFleetDeployments(f *fleet) deploymentIndex {
 	idx := deploymentIndex{
-		byObj:    map[string][]*appDeployment{},
-		bySource: map[string][]*appDeployment{},
+		byObj:     map[string][]*appDeployment{},
+		bySource:  map[string][]*appDeployment{},
+		byApplier: map[string][]*appDeployment{},
 	}
 	if f == nil {
 		return idx
@@ -274,6 +289,10 @@ func indexFleetDeployments(f *fleet) deploymentIndex {
 		for _, d := range a.Deployments {
 			objKey := d.Cluster + "|" + d.KindID + "|" + d.Namespace + "|" + d.Name
 			idx.byObj[objKey] = append(idx.byObj[objKey], d)
+			if d.AppliedBy != "" && !d.Delivery {
+				k := d.Cluster + "|" + d.AppliedBy
+				idx.byApplier[k] = append(idx.byApplier[k], d)
+			}
 			if d.SourceName != "" {
 				srcKey := d.Cluster + "|" + d.SourceKind + "|" + d.SourceNS + "|" + d.SourceName
 				idx.bySource[srcKey] = append(idx.bySource[srcKey], d)
@@ -283,9 +302,9 @@ func indexFleetDeployments(f *fleet) deploymentIndex {
 	return idx
 }
 
-func (idx deploymentIndex) forRow(row promote.MatrixRow, clusterName string) []*appDeployment {
-	objKey := clusterName + "|" + row.KindID + "|" + row.Namespace + "|" + row.Name
-	srcKey := clusterName + "|" + row.Kind + "|" + row.Namespace + "|" + row.Name
+func (idx deploymentIndex) forRow(row promote.MatrixRow, objName, clusterName string) []*appDeployment {
+	objKey := clusterName + "|" + row.KindID + "|" + row.Namespace + "|" + objName
+	srcKey := clusterName + "|" + row.Kind + "|" + row.Namespace + "|" + objName
 	a := idx.byObj[objKey]
 	b := idx.bySource[srcKey]
 	if len(a) == 0 {
@@ -371,7 +390,13 @@ func (s *Server) transition(r *http.Request, rel *release.Service, row promote.M
 			if st != nil {
 				srcName = st.SourceName(row.Name)
 			}
-			if healthy, ok := rel.SoakProgress(r.Context(), row.KindID, row.Namespace, srcName, c.PromoteFrom, c.PromoteVer, ""); ok {
+			// The soak is the backup's: its own tag, which with per-env
+			// tags is not the one the primary will pull.
+			srcVer := c.PromoteVer
+			if upstream != nil && upstream.Cluster == c.PromoteFrom && upstream.Version != "" {
+				srcVer = upstream.Version
+			}
+			if healthy, ok := rel.SoakProgress(r.Context(), row.KindID, row.Namespace, srcName, c.PromoteFrom, srcVer, ""); ok {
 				clamped := min(healthy, t.SoakDur)
 				t.SoakPct = int(clamped * 100 / t.SoakDur)
 				t.SoakText = formatSoakProgress(clamped, t.SoakDur)

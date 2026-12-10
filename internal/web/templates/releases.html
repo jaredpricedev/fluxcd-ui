@@ -52,6 +52,7 @@
         <span class="text-xs font-medium {{laneTone .Tone}}">● {{.Status}}</span>
       </div>
       {{- with .Row.OCIURL}}<p class="mt-0.5 max-w-xl truncate font-mono text-[11px] text-slate-400" title="{{.}}">{{.}}</p>{{end}}
+      {{- with .Paired}}<p class="mt-0.5 text-[11px] text-slate-500">paired with <span class="font-mono">{{join . ", "}}</span></p>{{end}}
     </div>
     <div class="flex items-center gap-1.5">
       <a href="/compare?kind={{.Row.KindID}}&ns={{.Row.Namespace}}&name={{.Row.Name}}" class="btn btn-ghost">Compare</a>
@@ -95,7 +96,7 @@
         {{- if .Cell.GateHeld}}<span class="text-[10px] font-medium {{if eq .Cell.GateState "releasing"}}text-sky-600 dark:text-sky-300{{else}}text-violet-600 dark:text-violet-300{{end}}" data-gate-state="{{.Cell.GateState}}">{{if eq .Cell.GateState "releasing"}}🔓 releasing{{else}}🔒 held{{end}}</span>{{end}}
       </div>
       {{- if .Cell.Present}}
-      <button type="button" hx-get="/objects/{{$l.Row.KindID}}/{{$l.Row.Namespace}}/{{$l.Row.Name}}?cluster={{.Cell.Cluster}}" hx-target="#drawer" hx-swap="innerHTML"
+      <button type="button" hx-get="/objects/{{$l.Row.KindID}}/{{$l.Row.Namespace}}/{{$l.Row.ObjectName .Cell}}?cluster={{.Cell.Cluster}}" hx-target="#drawer" hx-swap="innerHTML"
               class="mt-1.5 flex w-full items-center gap-2 text-left">
         <span class="size-2 shrink-0 rounded-full {{dotClass .Cell.State}}"></span>
         <span class="truncate font-mono text-lg leading-tight font-semibold tracking-tight hover:text-indigo-600 dark:hover:text-indigo-400"{{if ne .Cell.Label .Cell.Version}} title="tag {{.Cell.Version}}"{{end}}>{{or .Cell.Label "—"}}</span>
@@ -164,8 +165,8 @@
     {{- if .DemoPush}}
     <section class="card flex flex-wrap items-center justify-between gap-3 border-indigo-200 bg-indigo-50/50 px-4 py-3 dark:border-indigo-500/30 dark:bg-indigo-950/25" aria-label="Demo CI trigger">
       <div class="min-w-0 text-xs">
-        <p class="font-semibold text-indigo-800 dark:text-indigo-200">Live dev1 → dev2 Freeze-Gate Simulator (overwritten tag <span class="font-mono">1.0.0</span>)</p>
-        <p class="mt-0.5 text-slate-600 dark:text-slate-400">Push a fresh <span class="font-mono">1.0.0</span> commit with distinct per-cluster digests into <span class="font-mono">dev1</span> &amp; the registry while <span class="font-mono">dev2</span> stays held.</p>
+        <p class="font-semibold text-indigo-800 dark:text-indigo-200">Live freeze-gate simulator: dev2 proves, dev1 is held</p>
+        <p class="mt-0.5 text-slate-600 dark:text-slate-400">Push a kmbldr build: both variants' tags (<span class="font-mono">&lt;ver&gt;-dev2</span>, <span class="font-mono">&lt;ver&gt;-dev1</span>) move at once, dev2 pulls its build, and dev1 stays held until dev2 has soaked it. The registry gives no build time, so the gate dates each build by when it first sees it.</p>
       </div>
       <form hx-post="/demo/push" hx-swap="none" class="flex flex-wrap items-center gap-2">
         <select name="app" class="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-900">
@@ -174,7 +175,7 @@
           <option value="{{.}}">{{.}}</option>
           {{- end}}
         </select>
-        <button type="submit" class="btn btn-primary">Push new 1.0.0 build</button>
+        <button type="submit" class="btn btn-primary">Push a new build</button>
       </form>
     </section>
     {{- end}}
@@ -386,7 +387,7 @@
                 <div class="space-y-1.5">
                   <div class="flex flex-wrap items-center gap-1.5">
                     <span class="size-2 rounded-full {{dotClass $cell.State}}"></span>
-                    <button type="button" hx-get="/objects/{{$row.KindID}}/{{$row.Namespace}}/{{$row.Name}}?cluster={{$cell.Cluster}}" hx-target="#drawer" hx-swap="innerHTML"
+                    <button type="button" hx-get="/objects/{{$row.KindID}}/{{$row.Namespace}}/{{$row.ObjectName $cell}}?cluster={{$cell.Cluster}}" hx-target="#drawer" hx-swap="innerHTML"
                             class="font-mono text-xs font-semibold text-slate-800 hover:text-indigo-600 hover:underline dark:text-slate-100 dark:hover:text-indigo-400"{{if ne $cell.Label $cell.Version}} title="tag {{$cell.Version}}"{{end}}>{{or $cell.Label "—"}}</button>
                     {{- if $cell.BumpType}}
                     <span class="rounded-full px-1.5 py-0.5 text-[10px] font-medium ring-1 ring-inset {{bumpClass $cell.BumpType}}">{{$cell.BumpType}} behind</span>
