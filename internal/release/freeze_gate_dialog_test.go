@@ -1,0 +1,249 @@
+package release_test
+
+import (
+	"context"
+	"encoding/json"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	kustomizev1 "github.com/fluxcd/kustomize-controller/api/v1"
+	fluxmeta "github.com/fluxcd/pkg/apis/meta"
+	sourcev1 "github.com/fluxcd/source-controller/api/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	"github.com/jaredpricedev/fluxcd-ui/internal/audit"
+	"github.com/jaredpricedev/fluxcd-ui/internal/authz"
+	"github.com/jaredpricedev/fluxcd-ui/internal/promote"
+	"github.com/jaredpricedev/fluxcd-ui/internal/release"
+	"github.com/jaredpricedev/fluxcd-ui/internal/state"
+	"github.com/jaredpricedev/fluxcd-ui/internal/store"
+)
+
+// kmbldrGate is a freeze-gate pair in kmbldr's naming: each environment has
+// its own variant source on its own tag (<ver>-dev2, <ver>-dev1), and the
+// registry serves the primary's tag with a commit annotation.
+type kmbldrGate struct {
+	svc             *release.Service
+	backup, primary gateClusterFixture
+	now             *time.Time
+	mu              sync.Mutex
+	regDigest       string
+	regCommit       string
+}
+
+func newKmbldrGate(t *testing.T, approval bool) *kmbldrGate {
+	t.Helper()
+	now := time.Date(2026, 12, 10, 9, 0, 0, 0, time.UTC)
+	k := &kmbldrGate{now: &now, regDigest: "sha256:dev1-c1", regCommit: "c1"}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		k.mu.Lock()
+		d, rev := k.regDigest, k.regCommit
+		k.mu.Unlock()
+		w.Header().Set("Docker-Content-Digest", d)
+		if r.Method == http.MethodHead {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"schemaVersion": 2, "annotations": map[string]string{"org.opencontainers.image.revision": rev}})
+	}))
+	t.Cleanup(srv.Close)
+	url := "oci://" + strings.TrimPrefix(srv.URL, "http://") + "/apps/payments"
+
+	mgr, backup, primary := newGateFixture(t,
+		[]client.Object{
+			gateOCI("payments-2.0.0-dev2", url, "2.0.0-dev2", "sha256:dev2-c1", "c1", now.Add(-3*time.Hour)),
+			gateKS("payments-dev2-east", "payments-2.0.0-dev2", "2.0.0-dev2@sha256:dev2-c1", now.Add(-3*time.Hour)),
+		},
+		[]client.Object{
+			gateOCI("payments-2.0.0-dev1", url, "2.0.0-dev1", "sha256:dev1-c1", "c1", now.Add(-3*time.Hour)),
+			gateKS("payments-dev1-east", "payments-2.0.0-dev1", "2.0.0-dev1@sha256:dev1-c1", now.Add(-3*time.Hour)),
+		},
+	)
+	k.backup, k.primary = backup, primary
+	stage := release.Stage{
+		Cluster: "primary", Soak: dur(30 * time.Minute), Mode: release.ModeFreezeGate,
+		FreezeGate: release.FreezeGate{SourceSuffix: "-dev2", TargetSuffix: "-dev1"},
+	}
+	if approval {
+		stage.Approval = release.Approval{Required: true, MinApprovals: 1}
+	}
+	policy := &release.Policy{Pipelines: []release.Pipeline{{
+		Name:   "payments",
+		Match:  release.Match{Kinds: []string{"OCIRepository"}, Names: []string{"payments-[0-9]*-dev[12]"}},
+		Stages: []release.Stage{{Cluster: "backup", Verify: release.Verify{Disabled: true}}, stage},
+	}}}
+	if err := policy.Normalize(); err != nil {
+		t.Fatal(err)
+	}
+	k.svc = release.NewService(policy, mgr, &release.Executor{Clusters: mgr, OCI: promote.NewOCIPromoter(promote.OCIConfig{Insecure: true})},
+		state.NewMemory(), audit.New(50, nil), slog.New(slog.DiscardHandler))
+	k.svc.SetClock(func() time.Time { return *k.now })
+	k.svc.Reconcile(t.Context()) // holds dev1's source
+	return k
+}
+
+// push is kmbldr building commit for both environments: the registry has
+// the primary's new build at once; the backup has pulled it when pull is set.
+func (k *kmbldrGate) push(ctx context.Context, t *testing.T, commit string, pull bool) {
+	t.Helper()
+	k.mu.Lock()
+	k.regDigest, k.regCommit = "sha256:dev1-"+commit, commit
+	k.mu.Unlock()
+	k.svc.InvalidateHeadCache()
+	if !pull {
+		return
+	}
+	oci := &sourcev1.OCIRepository{}
+	_ = k.backup.client.Get(ctx, client.ObjectKey{Namespace: "flux-system", Name: "payments-2.0.0-dev2"}, oci)
+	oci.Status.Artifact = &fluxmeta.Artifact{
+		Revision: "2.0.0-dev2@sha256:dev2-" + commit, LastUpdateTime: metav1.NewTime(*k.now),
+		Metadata: map[string]string{"org.opencontainers.image.revision": commit},
+	}
+	if err := k.backup.client.Update(ctx, oci); err != nil {
+		t.Fatal(err)
+	}
+	ks := &kustomizev1.Kustomization{}
+	_ = k.backup.client.Get(ctx, client.ObjectKey{Namespace: "flux-system", Name: "payments-dev2-east"}, ks)
+	ks.Status.LastAppliedRevision = "2.0.0-dev2@sha256:dev2-" + commit
+	if err := k.backup.client.Update(ctx, ks); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (k *kmbldrGate) gate(ctx context.Context, t *testing.T) (*promote.Plan, release.Gate) {
+	t.Helper()
+	plan, err := k.svc.Plan(ctx, "ocirepositories", "flux-system", "payments-2.0.0-dev1", "", "primary")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return plan, k.svc.Gate(ctx, plan)
+}
+
+// The release dialog judges a freeze-gate release as the controller does
+// before releasing on its own: the backup's health on its own tag (the
+// dialog used to look for the primary's tag in the backup, so it always
+// saw 0s of soak), the proof of the waiting build, and the soak.
+func TestFreezeGateDialogJudgesLikeTheController(t *testing.T) {
+	ctx := t.Context()
+	k := newKmbldrGate(t, false)
+	blocker := func(plan *promote.Plan, g release.Gate) string {
+		return g.Blocker(plan.FromVersion, plan.FromLabel, plan.FromCluster)
+	}
+
+	// Nothing waiting: the primary runs what its tag holds.
+	_, g := k.gate(ctx, t)
+	if !g.FreezeGate || !g.UpToDate || g.Unproven != "" {
+		t.Fatalf("up to date: FreezeGate=%v UpToDate=%v Unproven=%q", g.FreezeGate, g.UpToDate, g.Unproven)
+	}
+
+	// The fix is built, but only dev1's tag has it yet: unproven, although the
+	// backup has run its older build healthy for hours.
+	*k.now = k.now.Add(time.Minute)
+	k.push(ctx, t, "c2", false)
+	plan, g := k.gate(ctx, t)
+	if plan.PendingDigest != "sha256:dev1-c2" || plan.FromVersion != "2.0.0-dev1" {
+		t.Fatalf("plan: pending %q version %q", plan.PendingDigest, plan.FromVersion)
+	}
+	if g.HealthyFor < 3*time.Hour || !g.SoakMet() {
+		t.Fatalf("backup health is judged on its own tag: healthy for %s, soak met %v (source %s)", g.HealthyFor, g.SoakMet(), g.Source.Version)
+	}
+	if g.Ready() || !strings.Contains(g.Unproven, "primary commit c2 differs from backup commit c1") || blocker(plan, g) != g.Unproven {
+		t.Fatalf("unproven build: ready=%v unproven=%q blocker=%q", g.Ready(), g.Unproven, blocker(plan, g))
+	}
+
+	// The backup pulls the fix: proven by its commit, then soaking.
+	*k.now = k.now.Add(time.Minute)
+	k.push(ctx, t, "c2", true)
+	plan, g = k.gate(ctx, t)
+	if g.Unproven != "" || !strings.Contains(g.Proof, "same commit c2") {
+		t.Fatalf("proof: unproven=%q proof=%q", g.Unproven, g.Proof)
+	}
+	if g.Ready() || g.SoakMet() || !strings.Contains(blocker(plan, g), "payments-2.0.0-dev2 (2.0.0-dev2@sha256:dev2-c2) has been healthy in backup for 0s of the required 30m") {
+		t.Fatalf("soaking: ready=%v healthy=%s blocker=%q", g.Ready(), g.HealthyFor, blocker(plan, g))
+	}
+	*k.now = k.now.Add(10 * time.Minute)
+	if _, g = k.gate(ctx, t); g.HealthyFor != 10*time.Minute {
+		t.Fatalf("soak counts from the backup's pull: healthy for %s, want 10m", g.HealthyFor)
+	}
+
+	// Soaked: ready, as the controller sees it.
+	*k.now = k.now.Add(25 * time.Minute)
+	plan, g = k.gate(ctx, t)
+	if !g.Ready() || blocker(plan, g) != "" {
+		t.Fatalf("soaked: ready=%v blocker=%q", g.Ready(), blocker(plan, g))
+	}
+	k.svc.Reconcile(ctx)
+	if st, _ := k.svc.StageStatus("ocirepositories/flux-system/payments-2.0.0-dev1", "primary"); !strings.HasPrefix(st.Message, "ready to release") {
+		t.Fatalf("the controller disagrees: %q", st.Message)
+	}
+
+	// An unreachable backup proves nothing.
+	k.backup.store.SetWatchError(context.DeadlineExceeded)
+	plan, g = k.gate(ctx, t)
+	if g.Ready() || g.SourceErr == nil || !strings.Contains(blocker(plan, g), "cannot judge payments-2.0.0-dev2 in backup") {
+		t.Fatalf("unreachable backup: ready=%v blocker=%q", g.Ready(), blocker(plan, g))
+	}
+}
+
+// Asking the dialog writes nothing: what the controller records (when it
+// first saw a build) stays the controller's.
+func TestFreezeGateDialogRecordsNothing(t *testing.T) {
+	ctx := t.Context()
+	k := newKmbldrGate(t, false)
+	snapshot := func() string {
+		recs, err := k.svc.State.List(ctx, "release")
+		if err != nil || len(recs) == 0 {
+			t.Fatalf("no release state to compare: %v", err)
+		}
+		b, _ := json.Marshal(recs)
+		return string(b)
+	}
+	k.push(ctx, t, "c2", false)
+	k.svc.Reconcile(ctx) // the controller records when it first saw c2
+	before := snapshot()
+	*k.now = k.now.Add(time.Minute)
+	k.push(ctx, t, "c3", false)
+	for range 3 {
+		k.gate(ctx, t)
+	}
+	after := snapshot()
+	if before != after {
+		t.Fatalf("the dialog changed the freeze-gate state:\nbefore %s\nafter  %s", before, after)
+	}
+}
+
+// An approved release still waits until the backup proves the build and
+// has soaked it, then is made.
+func TestFreezeGateApprovedReleaseWaitsForProof(t *testing.T) {
+	ctx := t.Context()
+	k := newKmbldrGate(t, true)
+	*k.now = k.now.Add(time.Minute)
+	k.push(ctx, t, "c2", false)
+	plan, g := k.gate(ctx, t)
+	req, _, err := k.svc.Request(ctx, plan, release.ModeFreezeGate, g, authz.Identity{User: "dev"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, msg, err := k.svc.Approve(ctx, req.ID, authz.Identity{User: "lead"}, "hotfix")
+	if err != nil || req.Status != release.RequestApproved || !strings.Contains(msg, "differs from backup commit") {
+		t.Fatalf("approved before proof: status %s msg %q err %v", req.Status, msg, err)
+	}
+	if info, _ := k.primary.store.OCIRepo(ctx, "flux-system", "payments-2.0.0-dev1"); !info.Suspended || info.GateHold.State != store.GateStateHeld {
+		t.Fatalf("released before proof: %+v", info.GateHold)
+	}
+
+	k.push(ctx, t, "c2", true)
+	*k.now = k.now.Add(31 * time.Minute)
+	k.svc.Tick(ctx)
+	got, _ := k.svc.Requests.Get(ctx, req.ID)
+	info, _ := k.primary.store.OCIRepo(ctx, "flux-system", "payments-2.0.0-dev1")
+	if got.Status != release.RequestExecuted || info.GateHold == nil || info.GateHold.State != store.GateStateReleasing {
+		t.Fatalf("proven and soaked, approved release not made: status %s result %q hold %+v", got.Status, got.Result, info.GateHold)
+	}
+}

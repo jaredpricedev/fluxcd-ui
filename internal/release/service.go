@@ -111,11 +111,30 @@ type Gate struct {
 	// Digest is the digest promoted, when known: the source must still run
 	// it for its health to count.
 	Digest string
+
+	// FreezeGate marks the release of a held OCIRepository: Source is then
+	// the backup's own variant source (SourceName), judged on the build it
+	// runs, as the controller judges it before releasing on its own.
+	FreezeGate bool
+	SourceName string
+	// Unproven says why the backup does not prove the build waiting for the
+	// primary yet ("" once it does); Proof says how it proves it.
+	Unproven string
+	Proof    string
+	// UpToDate: the primary already runs the build its tag holds.
+	UpToDate bool
+	// soakNeed is a freeze-gate release's soak: the stage's soak, or the
+	// backup's verification time when longer.
+	soakNeed time.Duration
 }
 
 // sourceMoved reports whether the source no longer runs the promoted
-// artifact: another version, or the same tag holding another digest.
+// artifact: another version, or the same tag holding another digest. A
+// freeze-gate backup runs a build of its own, so it never moves this way.
 func (g Gate) sourceMoved(version string) bool {
+	if g.FreezeGate {
+		return false
+	}
 	return g.Source.Version != version || g.Digest != "" && g.Source.Digest != "" && g.Source.Digest != g.Digest
 }
 
@@ -130,11 +149,40 @@ func (g Gate) Soak() time.Duration {
 	if !g.InPipeline() {
 		return 0
 	}
+	if g.FreezeGate {
+		return g.soakNeed
+	}
 	return g.Stage.Stage().Soak.Duration
 }
 
 // SoakMet reports whether the version soaked long enough in the source.
 func (g Gate) SoakMet() bool { return g.HealthyFor >= g.Soak() }
+
+// Ready reports whether the gates other than approval and freezes let the
+// promotion through: the soak, and for a freeze-gate release also the
+// backup's health and its proof of the waiting build.
+func (g Gate) Ready() bool {
+	if g.FreezeGate {
+		return g.Unproven == "" && g.SourceErr == nil && g.Source.Healthy() && g.SoakMet()
+	}
+	return g.SoakMet()
+}
+
+// Blocker is, in one sentence, the first gate holding the promotion ("" when
+// Ready).
+func (g Gate) Blocker(version, label, from string) string {
+	switch {
+	case g.Ready():
+		return ""
+	case !g.FreezeGate:
+		return g.SoakStatusLabel(version, label, from)
+	case g.SourceErr != nil:
+		return fmt.Sprintf("cannot judge %s in %s: %v", g.SourceName, from, g.SourceErr)
+	case g.Unproven != "":
+		return g.Unproven
+	}
+	return g.SoakStatusLabel(version, label, from)
+}
 
 // SoakRemaining is how much longer the version must soak.
 func (g Gate) SoakRemaining() time.Duration { return max(0, g.Soak()-g.HealthyFor) }
@@ -147,8 +195,15 @@ func (g Gate) SoakStatus(version, from string) string {
 // SoakStatusLabel is SoakStatus naming the version by its label (see
 // promote.DisplayVersion).
 func (g Gate) SoakStatusLabel(version, label, from string) string {
+	if g.FreezeGate {
+		// The backup soaks its own build, named by its own source.
+		label = g.SourceName
+		if g.Source.Version != "" {
+			label += " (" + artifactLabel(g.Source.Version, g.Source.Digest) + ")"
+		}
+	}
 	switch {
-	case g.Soak() <= 0:
+	case g.Soak() <= 0 && !g.FreezeGate:
 		return ""
 	case g.SourceErr != nil:
 		return fmt.Sprintf("cannot judge %s in %s: %v", label, from, g.SourceErr)
@@ -293,6 +348,9 @@ func (s *Service) Gate(ctx context.Context, plan *promote.Plan) Gate {
 		return g
 	}
 	g.Stage = ref
+	if ref.Stage().Mode == ModeFreezeGate && plan.Offers(ModeFreezeGate) {
+		return s.freezeGateGate(ctx, plan, g)
+	}
 	if ref.Stage().Soak.Duration > 0 {
 		srcName := cmp.Or(plan.SourceObjectName, plan.Name)
 		g.Source, g.HealthyFor, g.SourceErr = s.sourceHealth(ctx, plan.KindID, plan.Namespace, srcName, plan.FromCluster, plan.FromVersion, plan.FromDigest)
@@ -441,10 +499,17 @@ func (s *Service) TryExecute(ctx context.Context, req Request) (Request, string,
 		return req, "Approved; " + why + ".", nil
 	}
 	g := s.Gate(ctx, plan)
+	// A freeze-gate release waits, approved or not, until the backup proves
+	// the build and has soaked it: as the controller would release it.
+	if g.FreezeGate && !g.Ready() {
+		why := g.Blocker(req.Version, req.Shown(), req.From)
+		_ = s.Requests.SetWaiting(ctx, req.ID, why)
+		return req, "Approved; waiting: " + why + ".", nil
+	}
 	// Soak is judged while the source still runs the artifact: once it moved
 	// on (another version, or the same tag holding another digest), the
 	// artifact is the one the approvers approved, and is made.
-	if g.Soak() > 0 && g.SourceErr == nil && !g.sourceMoved(req.Version) && !g.SoakMet() {
+	if !g.FreezeGate && g.Soak() > 0 && g.SourceErr == nil && !g.sourceMoved(req.Version) && !g.SoakMet() {
 		why := g.SoakStatusLabel(req.Version, req.Shown(), req.From)
 		_ = s.Requests.SetWaiting(ctx, req.ID, why)
 		return req, "Approved; " + why + ".", nil

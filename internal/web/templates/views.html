@@ -354,11 +354,14 @@
       <div class="space-y-1.5 rounded-lg border border-violet-300 bg-violet-50 p-3 text-xs text-violet-950 dark:border-violet-500/30 dark:bg-violet-500/10 dark:text-violet-200" data-pipeline-gate>
         <p><strong>Pipeline {{$.Gate.Stage.Pipeline.Name}}</strong> · stage {{add $.Gate.Stage.Index 1}} of {{len $.Gate.Stage.Pipeline.Stages}}:
           {{range $i, $s := $.Gate.Stage.Pipeline.Stages}}{{if $i}} → {{end}}<span class="font-mono {{if eq $i $.Gate.Stage.Index}}font-bold underline{{end}}">{{$s.Cluster}}</span>{{end}}</p>
-        {{- if gt $.Gate.Soak 0}}
+        {{- if $.Gate.FreezeGate}}
+        <p data-gate-proof>{{if $.Gate.Unproven}}⏳ Proof: {{$.Gate.Unproven}}.{{else if $.Gate.UpToDate}}✓ {{.ToCluster}} already runs the build its tag holds: a release only fetches it again.{{else if $.Gate.Proof}}✓ Proof: {{$.Gate.Proof}}.{{end}}</p>
+        <p data-gate-soak>{{if and $.Gate.SoakMet $.Gate.Source.Healthy (not $.Gate.SourceErr)}}✓{{else}}⏳{{end}} Soak: {{$.Gate.SoakStatusLabel .FromVersion .FromLabel .FromCluster}}.</p>
+        {{- else if gt $.Gate.Soak 0}}
         <p>{{if $.Gate.SoakMet}}✓{{else}}⏳{{end}} Soak: {{$.Gate.SoakStatusLabel .FromVersion .FromLabel .FromCluster}}.</p>
         {{- end}}
         {{- if $.Gate.NeedsApproval}}
-        <p>✋ Needs {{$st.Approval.MinApprovals}} approval{{if gt $st.Approval.MinApprovals 1}}s{{end}}{{with $st.Approval.Groups}} from {{join . ", "}}{{end}}{{if not $st.Approval.AllowSelfApproval}}, by someone other than you{{end}}: promoting opens a request, made once approved{{if gt $.Gate.Soak 0}} and soaked{{end}}.</p>
+        <p>✋ Needs {{$st.Approval.MinApprovals}} approval{{if gt $st.Approval.MinApprovals 1}}s{{end}}{{with $st.Approval.Groups}} from {{join . ", "}}{{end}}{{if not $st.Approval.AllowSelfApproval}}, by someone other than you{{end}}: promoting opens a request, made once approved{{if $.Gate.FreezeGate}} and {{.FromCluster}} has proven and soaked the build{{else if gt $.Gate.Soak 0}} and soaked{{end}}.</p>
         {{- end}}
         {{- if not $st.Verify.Disabled}}
         <p>🩺 After promotion, {{.ToCluster}} must be healthy within {{dur $st.Verify.Timeout.Duration}}{{if $st.Verify.RollbackEnabled}}, or it is rolled back to {{or .ToLabel "the previous version"}}{{end}}.</p>
@@ -414,7 +417,20 @@
         <p class="text-xs text-amber-700 dark:text-amber-300">Only an admin can promote into a frozen cluster.</p>
         {{- end}}
         {{- end}}
-        {{- if and (not $.Gate.NeedsApproval) (not $.Gate.SoakMet)}}
+        {{- if and (not $.Gate.NeedsApproval) (not $.Gate.Ready) $.Gate.FreezeGate}}
+        {{- if $.CanOverrideGates}}
+        <div class="space-y-2 rounded-lg border border-rose-300 bg-rose-50 p-3 text-xs text-rose-900 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-200" data-break-glass>
+          <label class="flex items-start gap-2">
+            <input type="checkbox" name="override_gates" value="1" required class="mt-0.5">
+            <span><strong>Break-glass:</strong> release now, before {{.FromCluster}} proves this build ({{$.Gate.Blocker .FromVersion .FromLabel .FromCluster}}).</span>
+          </label>
+          <input type="text" name="reason" required maxlength="300" placeholder="Why it cannot wait (recorded in the audit log)" aria-label="Reason for the break-glass release"
+            class="w-full rounded-lg border border-rose-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 placeholder:text-slate-400 dark:border-rose-500/40 dark:bg-slate-950 dark:text-slate-100">
+        </div>
+        {{- else}}
+        <p class="text-xs text-violet-700 dark:text-violet-300" data-gate-wait>Release opens once {{.FromCluster}} proves this build ({{$.Gate.Blocker .FromVersion .FromLabel .FromCluster}}); only an admin can release it before then.</p>
+        {{- end}}
+        {{- else if and (not $.Gate.NeedsApproval) (not $.Gate.Ready)}}
         {{- if $.CanOverrideGates}}
         <label class="flex items-center gap-2 text-xs text-violet-700 dark:text-violet-300">
           <input type="checkbox" name="override_gates" value="1">

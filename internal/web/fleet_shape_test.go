@@ -30,7 +30,7 @@ func newGateTestServer(t testing.TB, build func(*store.Broker, *slog.Logger) (*d
 	g.FetchDelay = 0
 	auditLog := audit.New(100, nil)
 	rel := release.NewService(g.Policy, g.Manager, &release.Executor{Clusters: g.Manager, OCI: g.OCIPromoter}, state.NewMemory(), auditLog, log)
-	gr := authz.NewGroupRoles(authz.GroupRoleConfig{AdminGroups: []string{"k8s-admins"}})
+	gr := authz.NewGroupRoles(authz.GroupRoleConfig{AdminGroups: []string{"k8s-admins"}, OperatorGroups: []string{"k8s-engineers"}})
 	cl, _ := g.Manager.Get(demo.GatePrimary)
 	srv, err := New(cl.Store, broker, Options{
 		Version: "test", Actions: true, OIDCEnabled: true, Authorizer: gr, GroupRoles: gr,

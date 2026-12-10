@@ -497,12 +497,16 @@ type gateEval struct {
 	pendingCommit string
 	waitReason    string
 	usedHead      bool
+	// proof says how the backup proves the pending build, once it does.
+	proof string
 }
 
 // evalGatePending decides whether primary's held OCIRepository has a pending
 // build to release, using OCI HEAD when available and falling back to
 // backup-driven detection when registry credentials are not configured.
-func (s *Service) evalGatePending(ctx context.Context, toCl *cluster.Cluster, toInfo store.OCIRepoInfo, srcInfo *store.OCIRepoInfo, stage Stage, rec gateRecord) gateEval {
+// The controller records what it observes (record); the release dialog
+// asks without writing anything.
+func (s *Service) evalGatePending(ctx context.Context, toCl *cluster.Cluster, toInfo store.OCIRepoInfo, srcInfo *store.OCIRepoInfo, stage Stage, rec gateRecord, record bool) gateEval {
 	sk := stageKey("ocirepositories/"+toInfo.Namespace+"/"+toInfo.Name, toCl.Config.Name)
 	skew := cmp.Or(stage.FreezeGate.BuildSkew.Duration, 15*time.Minute)
 	now := s.now().UTC()
@@ -514,7 +518,7 @@ func (s *Service) evalGatePending(ctx context.Context, toCl *cluster.Cluster, to
 	if head, err := s.headPrimary(ctx, toInfo.URL, toInfo.Tag, toInfo.Digest, false); err == nil && head.Digest != "" {
 		if head.Digest == toInfo.Digest {
 			// Primary matches registry; keep backup baseline in sync.
-			if srcInfo != nil && srcInfo.Digest != "" && rec.LastReleasedBackupDigest != srcInfo.Digest {
+			if record && srcInfo != nil && srcInfo.Digest != "" && rec.LastReleasedBackupDigest != srcInfo.Digest {
 				s.updateGateRecord(ctx, sk, func(r *gateRecord) {
 					r.LastReleasedBackupDigest = srcInfo.Digest
 					r.LastReleasedPrimaryDigest = toInfo.Digest
@@ -527,10 +531,12 @@ func (s *Service) evalGatePending(ctx context.Context, toCl *cluster.Cluster, to
 		observedAt := rec.ObservedPrimaryAt
 		if rec.ObservedPrimaryDigest != head.Digest || observedAt.IsZero() {
 			observedAt = now
-			s.updateGateRecord(ctx, sk, func(r *gateRecord) {
-				r.ObservedPrimaryDigest = head.Digest
-				r.ObservedPrimaryAt = now
-			})
+			if record {
+				s.updateGateRecord(ctx, sk, func(r *gateRecord) {
+					r.ObservedPrimaryDigest = head.Digest
+					r.ObservedPrimaryAt = now
+				})
+			}
 		}
 		wait := func(reason string) gateEval {
 			return gateEval{pending: true, pendingDigest: head.Digest, pendingCommit: head.Revision, usedHead: true, waitReason: reason}
@@ -544,7 +550,8 @@ func (s *Service) evalGatePending(ctx context.Context, toCl *cluster.Cluster, to
 			if srcInfo.RevisionMeta != head.Revision {
 				return wait(fmt.Sprintf("waiting for backup: primary commit %s differs from backup commit %s", flux.ShortRevision(head.Revision), flux.ShortRevision(srcInfo.RevisionMeta)))
 			}
-			return gateEval{pending: true, pendingDigest: head.Digest, pendingCommit: head.Revision, usedHead: true}
+			return gateEval{pending: true, pendingDigest: head.Digest, pendingCommit: head.Revision, usedHead: true,
+				proof: "the backup runs the same commit " + flux.ShortRevision(head.Revision)}
 		}
 		// Build time: the manifest's created annotation, else the registry's
 		// Last-Modified, else when this app first saw the digest. The backup
@@ -559,7 +566,8 @@ func (s *Service) evalGatePending(ctx context.Context, toCl *cluster.Cluster, to
 			return wait(fmt.Sprintf("waiting for backup: primary build %s was %s %s ago, backup pulled its build %s ago",
 				flux.ShortRevision(head.Digest), how, FormatDuration(now.Sub(built)), FormatDuration(now.Sub(pulled))))
 		}
-		return gateEval{pending: true, pendingDigest: head.Digest, pendingCommit: head.Revision, usedHead: true}
+		return gateEval{pending: true, pendingDigest: head.Digest, pendingCommit: head.Revision, usedHead: true,
+			proof: fmt.Sprintf("the backup pulled its build %s ago; this one was %s %s ago", FormatDuration(now.Sub(pulled)), how, FormatDuration(now.Sub(built)))}
 	}
 
 	// Path B: Backup-driven fallback (no OCI registry credentials or HEAD unavailable).
@@ -569,18 +577,88 @@ func (s *Service) evalGatePending(ctx context.Context, toCl *cluster.Cluster, to
 	if rec.LastReleasedBackupDigest == "" {
 		// On initial adoption, only mark pending if backup is clearly newer than primary.
 		if !srcInfo.LastUpdateTime.IsZero() && !toInfo.LastUpdateTime.IsZero() && srcInfo.LastUpdateTime.After(toInfo.LastUpdateTime.Add(skew)) {
-			return gateEval{pending: true}
+			return gateEval{pending: true, proof: backupDrivenProof}
 		}
-		s.updateGateRecord(ctx, sk, func(r *gateRecord) {
-			r.LastReleasedBackupDigest = srcInfo.Digest
-			r.LastReleasedPrimaryDigest = toInfo.Digest
-		})
+		if record {
+			s.updateGateRecord(ctx, sk, func(r *gateRecord) {
+				r.LastReleasedBackupDigest = srcInfo.Digest
+				r.LastReleasedPrimaryDigest = toInfo.Digest
+			})
+		}
 		return gateEval{pending: false}
 	}
 	if srcInfo.Digest == rec.LastReleasedBackupDigest {
 		return gateEval{pending: false}
 	}
-	return gateEval{pending: true}
+	return gateEval{pending: true, proof: backupDrivenProof}
+}
+
+const backupDrivenProof = "the backup pulled a new build since the last release (the registry was not checked)"
+
+// freezeGateGate judges a freeze-gate release as the controller does before
+// releasing on its own: the backup's own variant source (its tag, not the
+// primary's) must be healthy on the build it runs for the soak, and must
+// prove the build waiting for the primary.
+func (s *Service) freezeGateGate(ctx context.Context, plan *promote.Plan, g Gate) Gate {
+	g.FreezeGate = true
+	ref := g.Stage
+	stage := ref.Stage()
+	srcName := cmp.Or(plan.SourceObjectName, plan.Name)
+	g.SourceName = srcName
+
+	var srcStage Stage
+	for _, st := range ref.Pipeline.Stages[:ref.Index] {
+		if st.Cluster == plan.FromCluster {
+			srcStage = st
+		}
+	}
+	g.soakNeed = stage.Soak.Duration
+	if !srcStage.Verify.Disabled {
+		g.soakNeed = max(g.soakNeed, cmp.Or(srcStage.Verify.HealthyFor.Duration, defaultVerify.HealthyFor.Duration))
+	}
+
+	toCl, ok := s.Clusters.Get(plan.ToCluster)
+	if !ok || toCl.Store == nil {
+		g.SourceErr = fmt.Errorf("cluster %q unavailable", plan.ToCluster)
+		return g
+	}
+	toInfo, err := toCl.Store.OCIRepo(ctx, plan.Namespace, plan.Name)
+	if err != nil {
+		g.SourceErr = err
+		return g
+	}
+	var srcInfo *store.OCIRepoInfo
+	if fromCl, ok := s.Clusters.Get(plan.FromCluster); ok && fromCl.Store != nil && fromCl.Store.CheckWatchHealth(ctx) == nil {
+		if info, err := fromCl.Store.OCIRepo(ctx, plan.Namespace, srcName); err == nil {
+			srcInfo = &info
+		}
+	}
+	if srcInfo == nil {
+		// sourceHealth says why: the cluster is unavailable or unreachable,
+		// or the source is missing.
+		g.Source, g.HealthyFor, g.SourceErr = s.sourceHealth(ctx, "ocirepositories", plan.Namespace, srcName, plan.FromCluster, "", "")
+		if g.SourceErr == nil {
+			g.SourceErr = fmt.Errorf("%s/%s not found", plan.Namespace, srcName)
+		}
+		g.HealthyFor = 0
+		return g
+	}
+	g.Digest = srcInfo.Digest
+	g.Source, g.HealthyFor, g.SourceErr = s.sourceHealth(ctx, "ocirepositories", plan.Namespace, srcName, plan.FromCluster, srcInfo.Version, srcInfo.Digest)
+
+	rec := s.loadGateRecords(ctx)[stageKey("ocirepositories/"+plan.Namespace+"/"+plan.Name, plan.ToCluster)]
+	eval := s.evalGatePending(ctx, toCl, toInfo, srcInfo, stage, rec, false)
+	switch {
+	case eval.waitReason != "":
+		g.Unproven = eval.waitReason
+	case eval.pending:
+		g.Proof = eval.proof
+	case eval.usedHead:
+		g.UpToDate = true
+	default:
+		g.Unproven = fmt.Sprintf("%s has pulled no new build since the last release, and the registry could not be checked", plan.FromCluster)
+	}
+	return g
 }
 
 func (s *Service) reconcileOneFreezeGate(
@@ -615,7 +693,7 @@ func (s *Service) reconcileOneFreezeGate(
 		s.markSourceUnhealthy("ocirepositories/"+toInfo.Namespace+"/"+srcName, srcCluster)
 	}
 
-	eval := s.evalGatePending(ctx, toCl, toInfo, srcInfo, stage, rec)
+	eval := s.evalGatePending(ctx, toCl, toInfo, srcInfo, stage, rec, true)
 	if !eval.pending {
 		if !eval.usedHead {
 			if srcUnreachable {

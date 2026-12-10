@@ -350,7 +350,7 @@ func (s *Server) handlePromotePreview(w http.ResponseWriter, r *http.Request) {
 		}
 		data.CanPromote = s.opts.Actions && s.allowedCtx(ctx, r, verb, ref)
 		data.CanOverrideFreeze = data.CanPromote && plan.ToFrozen && !data.Gate.NeedsApproval() && s.allowedCtx(ctx, r, authz.VerbOverrideFreeze, ref)
-		data.CanOverrideGates = data.CanPromote && !data.Gate.NeedsApproval() && !data.Gate.SoakMet() && s.allowedCtx(ctx, r, authz.VerbOverrideGates, ref)
+		data.CanOverrideGates = data.CanPromote && !data.Gate.NeedsApproval() && !data.Gate.Ready() && s.allowedCtx(ctx, r, authz.VerbOverrideGates, ref)
 		if !plan.Offers(release.ModeFreezeGate) {
 			if err := rel.Exec.CheckDirectPatch(r.Context(), plan); err != nil {
 				errors.As(err, &data.DirectPatch)
@@ -452,18 +452,34 @@ func (s *Server) handlePromoteExecute(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	gateNote := ""
-	if !gate.SoakMet() {
-		soak := gate.SoakStatusLabel(plan.FromVersion, plan.FromLabel, plan.FromCluster)
+	if !gate.Ready() {
+		blocker := gate.Blocker(plan.FromVersion, plan.FromLabel, plan.FromCluster)
 		if !forceGates {
-			s.render(w, http.StatusConflict, "toast", toast{Error: true, Message: fmt.Sprintf("Pipeline %s: %s.", gate.Stage.Pipeline.Name, soak)})
+			s.render(w, http.StatusConflict, "toast", toast{Error: true, Message: fmt.Sprintf("Pipeline %s: %s.", gate.Stage.Pipeline.Name, blocker)})
 			return
 		}
-		if err := s.authorize(authCtx, id, authz.VerbOverrideGates, ref); err != nil {
-			s.recordAudit(r, toCluster, "promote", ref.String(), "soak override refused", audit.StatusDenied, err)
-			s.render(w, http.StatusForbidden, "toast", toast{Error: true, Message: "Only admins may skip a pipeline's soak time: " + err.Error()})
-			return
+		if gate.FreezeGate {
+			// Releasing a build its backup has not proven (or soaked) is
+			// break-glass: admins only, with a reason for the audit log.
+			if err := s.authorize(authCtx, id, authz.VerbOverrideGates, ref); err != nil {
+				s.recordAudit(r, toCluster, "promote", ref.String(), "break-glass release refused ("+blocker+")", audit.StatusDenied, err)
+				s.render(w, http.StatusForbidden, "toast", toast{Error: true, Message: fmt.Sprintf("Only admins may release a build before %s proves it: %v", plan.FromCluster, err)})
+				return
+			}
+			reason := strings.Join(strings.Fields(r.FormValue("reason")), " ")
+			if reason == "" {
+				s.render(w, http.StatusBadRequest, "toast", toast{Error: true, Message: "Give the reason for releasing now: it goes in the audit log."})
+				return
+			}
+			gateNote = "BREAK-GLASS (" + blocker + "; reason: " + reason + "): "
+		} else {
+			if err := s.authorize(authCtx, id, authz.VerbOverrideGates, ref); err != nil {
+				s.recordAudit(r, toCluster, "promote", ref.String(), "soak override refused", audit.StatusDenied, err)
+				s.render(w, http.StatusForbidden, "toast", toast{Error: true, Message: "Only admins may skip a pipeline's soak time: " + err.Error()})
+				return
+			}
+			gateNote = "SOAK OVERRIDE (" + blocker + "): "
 		}
-		gateNote = "SOAK OVERRIDE (" + soak + "): "
 	}
 
 	detail, err := rel.Exec.Execute(r.Context(), plan, mode, id.User, forceFrozen)
