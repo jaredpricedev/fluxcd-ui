@@ -42,6 +42,19 @@ func TestGateDialogBreakGlass(t *testing.T) {
 	_, body := doAsOIDC(srv, http.MethodGet, preview, "", fleetAdmin)
 	assertContains(t, body, "data-break-glass", `name="reason"`, "✓ Proof: the backup pulled its build", "this one was first seen",
 		"⏳ Soak: payments-2.0.0-dev2 (2.0.0-dev2@", "of the required 1m15s")
+	// The dialog is often taller than the screen: Close sits in the header,
+	// above the part that scrolls, and the break-glass box and the release
+	// button sit in the actions pinned to the bottom of it.
+	scroll, actions := strings.Index(body, "data-modal-body"), strings.Index(body, "data-modal-actions")
+	closeBtn := strings.Index(body, `data-close-modal aria-label="Close"`)
+	if scroll < 0 || actions < scroll || closeBtn < 0 || closeBtn > scroll {
+		t.Fatalf("dialog layout: close at %d, scrolling body at %d, pinned actions at %d", closeBtn, scroll, actions)
+	}
+	for _, want := range []string{"data-break-glass", `value="freeze-gate"`} {
+		if i := strings.Index(body, want); i < actions {
+			t.Fatalf("%s is not in the pinned actions", want)
+		}
+	}
 	_, body = doAsOIDC(srv, http.MethodGet, preview, "", operator)
 	assertContains(t, body, "data-gate-wait", "Release opens once dev2 proves this build", "only an admin can release it before then")
 	if strings.Contains(body, "data-break-glass") {

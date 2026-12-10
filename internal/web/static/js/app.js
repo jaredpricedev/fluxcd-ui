@@ -668,6 +668,10 @@
   };
 
   // --- Global Click Delegation ---
+  // Where the last press began: a drag that starts inside the dialog
+  // (selecting a digest to copy) and ends on the backdrop is not a backdrop click.
+  let pressedOn = null;
+  document.addEventListener('mousedown', (e) => { pressedOn = e.target; }, true);
   document.addEventListener('click', (e) => {
     const starBtn = e.target.closest('[data-star]');
     if (starBtn) {
@@ -676,6 +680,8 @@
     }
     if (e.target.closest('[data-close-drawer]')) closeDrawer();
     if (e.target.closest('[data-close-modal]')) closeModal();
+    // A click on the dimmed backdrop, outside the dialog, closes it.
+    if (e.target.matches?.('[data-modal-backdrop]') && pressedOn === e.target) closeModal();
     if (e.target.closest('[data-theme-toggle]')) toggleTheme();
     if (e.target.closest('[data-open-cmdk]')) openCmdk();
     if (e.target === cmdk()) closeCmdk();

@@ -319,26 +319,33 @@
 {{- end}}
 
 {{define "promote-modal" -}}
-<div class="fixed inset-0 z-40 flex items-center justify-center bg-slate-950/65 p-4 backdrop-blur-xs" role="dialog" aria-modal="true">
-  <div class="w-full max-w-2xl overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl dark:border-slate-700 dark:bg-slate-900">
-    <div class="flex items-center justify-between border-b border-slate-200 px-6 py-4 dark:border-slate-800">
-      <h2 class="text-base font-semibold">Pre-Flight Promotion Preview</h2>
-      <button type="button" data-close-modal class="rounded-lg p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800">✕</button>
+<div class="fixed inset-0 z-40 flex items-center justify-center bg-slate-950/65 p-4 backdrop-blur-xs" role="dialog" aria-modal="true" aria-labelledby="promote-modal-title" data-modal-backdrop>
+  <div class="flex max-h-full w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl dark:border-slate-700 dark:bg-slate-900">
+    <div class="flex shrink-0 items-center justify-between gap-3 border-b border-slate-200 px-6 py-3 dark:border-slate-800">
+      <h2 id="promote-modal-title" class="min-w-0 truncate text-base font-semibold">
+        {{- with .Plan}}{{if .Offers "freeze-gate"}}Release gate{{else}}Promote{{end}} <span class="font-mono text-sm font-medium text-slate-500">{{.Name}} → {{.ToCluster}}</span>{{else}}Promotion preview{{end}}</h2>
+      <button type="button" data-close-modal aria-label="Close" title="Close (Esc)" class="flex shrink-0 items-center gap-1.5 rounded-lg border border-slate-200 px-2 py-1 text-xs font-medium text-slate-500 hover:bg-slate-100 hover:text-slate-800 dark:border-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-100">✕ <span>Close</span></button>
     </div>
-    <div class="space-y-4 p-6 text-sm">
+    <div class="min-h-0 flex-1 space-y-4 overflow-y-auto p-6 text-sm" data-modal-body>
       {{- if .Err}}
       <p class="text-red-600 dark:text-red-400">{{.Err}}</p>
       {{- else}}
       {{- with .Plan}}
       <div class="grid grid-cols-2 gap-3 rounded-xl border border-slate-200 bg-slate-50 p-4 dark:border-slate-800 dark:bg-slate-950">
-        <div>
+        <div class="min-w-0">
+          {{- if .Offers "freeze-gate"}}
+          <p class="text-xs text-slate-500">Build waiting for {{.ToCluster}}</p>
+          <p class="mt-0.5 font-mono text-sm font-semibold break-all text-emerald-600 dark:text-emerald-400"{{if ne .FromLabel .FromVersion}} title="tag {{.FromVersion}}"{{end}}>{{.FromLabel}}</p>
+          {{- with .FromDigest}}<p class="font-mono text-xs text-slate-400">backup {{$.Plan.FromCluster}} runs {{shortRev .}}</p>{{end}}
+          {{- else}}
           <p class="text-xs text-slate-500">Source ({{.FromCluster}})</p>
-          <p class="mt-0.5 font-mono text-base font-semibold text-emerald-600 dark:text-emerald-400"{{if ne .FromLabel .FromVersion}} title="tag {{.FromVersion}}"{{end}}>{{.FromLabel}}</p>
+          <p class="mt-0.5 font-mono text-sm font-semibold break-all text-emerald-600 dark:text-emerald-400"{{if ne .FromLabel .FromVersion}} title="tag {{.FromVersion}}"{{end}}>{{.FromLabel}}</p>
           {{- with .FromDigest}}<p class="font-mono text-xs text-slate-400">{{shortRev .}}</p>{{end}}
+          {{- end}}
         </div>
-        <div>
+        <div class="min-w-0">
           <p class="text-xs text-slate-500">Target ({{.ToCluster}} · {{.ToTier}})</p>
-          <p class="mt-0.5 font-mono text-base font-semibold text-slate-700 dark:text-slate-200">{{or .ToLabel "none"}} → <span class="text-indigo-600 dark:text-indigo-400">{{.FromLabel}}</span></p>
+          <p class="mt-0.5 font-mono text-sm font-semibold break-all text-slate-700 dark:text-slate-200">{{or .ToLabel "none"}} → <span class="text-indigo-600 dark:text-indigo-400">{{.FromLabel}}</span></p>
           {{- with .BumpType}}<span class="mt-1 inline-block rounded-full px-2 py-0.5 text-[11px] font-medium ring-1 ring-inset {{bumpClass .}}">{{.}} bump</span>{{end}}
         </div>
       </div>
@@ -386,10 +393,10 @@
       </div>
       {{- end}}
       {{- if or (not $.DirectPatch) (.Offers "git-pr")}}
-      <div>
-        <p class="mb-1.5 text-xs font-semibold tracking-wide text-slate-500 uppercase">Proposed Target Manifest{{if .Offers "oci-retag"}} (cluster-patch, git-pr){{end}}</p>
-        <pre class="max-h-52 overflow-auto rounded-lg border border-slate-200 bg-slate-50 p-3 font-mono text-xs dark:border-slate-800 dark:bg-slate-950">{{.ProposedYAML}}</pre>
-      </div>
+      <details class="group">
+        <summary class="cursor-pointer text-xs font-semibold tracking-wide text-slate-500 uppercase hover:text-slate-700 dark:hover:text-slate-300">Proposed Target Manifest{{if .Offers "oci-retag"}} (cluster-patch, git-pr){{end}}</summary>
+        <pre class="mt-1.5 max-h-52 overflow-auto rounded-lg border border-slate-200 bg-slate-50 p-3 font-mono text-xs dark:border-slate-800 dark:bg-slate-950">{{.ProposedYAML}}</pre>
+      </details>
       {{- end}}
 
       {{- with $.DirectPatch}}
@@ -401,7 +408,7 @@
       {{- end}}
 
       {{- if $.CanPromote}}
-      <form hx-post="/promotions/execute" hx-swap="none" class="space-y-3 border-t border-slate-200 pt-4 dark:border-slate-800">
+      <form hx-post="/promotions/execute" hx-swap="none" class="sticky -bottom-6 -mx-6 -mb-6 space-y-3 border-t border-slate-200 bg-white px-6 pt-4 pb-6 shadow-[0_-8px_16px_-12px_rgb(15_23_42/0.25)] dark:border-slate-800 dark:bg-slate-900" data-modal-actions>
         <input type="hidden" name="kind" value="{{.KindID}}">
         <input type="hidden" name="ns" value="{{.Namespace}}">
         <input type="hidden" name="name" value="{{.Name}}">
