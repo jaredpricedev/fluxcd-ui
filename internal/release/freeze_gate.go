@@ -21,8 +21,8 @@ import (
 )
 
 const (
-	freezeGateKey   = "release/freeze-gate"
-	headCacheTTL    = 30 * time.Second
+	freezeGateKey    = "release/freeze-gate"
+	headCacheTTL     = 30 * time.Second
 	maxManifestCache = 500
 )
 
@@ -49,11 +49,19 @@ type gateRecord struct {
 func (s *Service) Plan(ctx context.Context, kindID, ns, name, from, to string) (*promote.Plan, error) {
 	if kindID == "ocirepositories" {
 		if ref, ok := s.StageOf(ctx, kindID, sourcev1.OCIRepositoryKind, ns, name, to); ok && ref.Stage().Mode == ModeFreezeGate {
-			return s.planFreezeGate(ctx, ref, ns, name, from, to)
+			plan, err := s.planFreezeGate(ctx, ref, ns, name, from, to)
+			if !errors.Is(err, errNoGateTag) {
+				return plan, err
+			}
 		}
 	}
 	return s.Exec.Plan(ctx, kindID, ns, name, from, to)
 }
+
+// errNoGateTag: the OCIRepository follows no tag (a semver range, a digest
+// or nothing), so there is no tag to watch in the registry and freeze-gate
+// leaves it alone.
+var errNoGateTag = errors.New("follows no tag, so freeze-gate does not hold it")
 
 func (s *Service) planFreezeGate(ctx context.Context, ref StageRef, ns, name, from, to string) (*promote.Plan, error) {
 	stage := ref.Stage()
@@ -65,11 +73,14 @@ func (s *Service) planFreezeGate(ctx context.Context, ref StageRef, ns, name, fr
 	if err != nil {
 		return nil, fmt.Errorf("reading target OCIRepository %s/%s in %s: %w", ns, name, to, err)
 	}
+	if toInfo.Tag == "" {
+		return nil, fmt.Errorf("OCIRepository %s/%s in %s %w", ns, name, to, errNoGateTag)
+	}
 	if from == "" && ref.Index > 0 {
 		from = ref.Pipeline.Stages[ref.Index-1].Cluster
 	}
 	srcName := stage.SourceName(name)
-	fromVer, fromDig := cmp.Or(toInfo.Version, toInfo.Tag, "1.0.0"), ""
+	fromVer, fromDig := cmp.Or(toInfo.Version, toInfo.Tag), ""
 	if fromCl, ok := s.Clusters.Get(from); ok && fromCl.Store != nil && fromCl.Store.CheckWatchHealth(ctx) == nil {
 		if srcInfo, err := fromCl.Store.OCIRepo(ctx, ns, srcName); err == nil {
 			fromVer = cmp.Or(srcInfo.Version, srcInfo.Tag, fromVer)
@@ -78,8 +89,11 @@ func (s *Service) planFreezeGate(ctx context.Context, ref StageRef, ns, name, fr
 	}
 
 	var pendingDigest string
-	if head, err := s.headPrimary(ctx, toInfo.URL, cmp.Or(toInfo.Tag, "1.0.0"), toInfo.Digest, true); err == nil && head.Digest != "" && head.Digest != toInfo.Digest {
+	if head, err := s.headPrimary(ctx, toInfo.URL, toInfo.Tag, toInfo.Digest, true); err == nil && head.Digest != "" && head.Digest != toInfo.Digest {
 		pendingDigest = head.Digest
+		// The build to release is the primary's own tag: with per-env tags
+		// (<ver>-<env>) the backup's tag would misname it.
+		fromVer = toInfo.Tag
 	}
 
 	fromLabel := fromVer
@@ -104,7 +118,7 @@ metadata:
 spec:
   url: %s
   suspend: false # temporarily resumed for one fetch, then re-held
-`, ns, name, to, cmp.Or(toInfo.URL, "oci://..."), cmp.Or(toInfo.Tag, "1.0.0"), name, ns, store.GateHoldAnnotation, toInfo.URL)
+`, ns, name, to, cmp.Or(toInfo.URL, "oci://..."), toInfo.Tag, name, ns, store.GateHoldAnnotation, toInfo.URL)
 	if pendingDigest != "" {
 		yamlNote += fmt.Sprintf("# Expected primary digest from registry HEAD: %s\n", pendingDigest)
 	}
@@ -154,7 +168,9 @@ func (s *Service) headPrimary(ctx context.Context, ociURL, tag, currentDigest st
 	if !s.Exec.OCIReady() || ociURL == "" {
 		return promote.OCIManifestMeta{}, errors.New("OCI registry client not configured")
 	}
-	tag = cmp.Or(tag, "1.0.0")
+	if tag == "" {
+		return promote.OCIManifestMeta{}, errNoGateTag
+	}
 	cacheKey := ociURL + ":" + tag
 	now := s.now()
 	var head promote.OCIManifestMeta
@@ -312,9 +328,9 @@ func (s *Service) reconcileFreezeGates(ctx context.Context, activeStages, active
 					activeCandidates[warnKey] = true
 					s.warnOnce(warnKey, Event{
 						Type: EventPromotionFailed, Severity: "warning",
-						Title:     fmt.Sprintf("%s in %s: controller owns spec.suspend", toInfo.Name, st.Cluster),
-						Text:      fmt.Sprintf("%s owns spec.suspend in managedFields and may un-suspend this gate-held OCIRepository on its next reconciliation.", toInfo.SuspendOwner),
-						Cluster:   st.Cluster, Tier: toCl.Config.Tier, Kind: sourcev1.OCIRepositoryKind, Namespace: toInfo.Namespace, Name: toInfo.Name, By: pipelineBy(ref.Pipeline.Name),
+						Title:   fmt.Sprintf("%s in %s: controller owns spec.suspend", toInfo.Name, st.Cluster),
+						Text:    fmt.Sprintf("%s owns spec.suspend in managedFields and may un-suspend this gate-held OCIRepository on its next reconciliation.", toInfo.SuspendOwner),
+						Cluster: st.Cluster, Tier: toCl.Config.Tier, Kind: sourcev1.OCIRepositoryKind, Namespace: toInfo.Namespace, Name: toInfo.Name, By: pipelineBy(ref.Pipeline.Name),
 					})
 				}
 
@@ -325,9 +341,17 @@ func (s *Service) reconcileFreezeGates(ctx context.Context, activeStages, active
 					continue
 				}
 
-				// 2. Auto-hold enrollment (unless freeze-exempt).
+				// 2. Auto-hold enrollment (unless freeze-exempt or tagless).
 				if cluster.FreezeExempt(toInfo.Annotations) {
 					s.setStatus(objKey, st.Cluster, StageStatus{Pipeline: ref.Pipeline.Name, Auto: false, Message: "exempt from freeze-gate"})
+					continue
+				}
+				if toInfo.Tag == "" {
+					msg := "not gated: follows no tag"
+					if toInfo.GateHold != nil && toInfo.Suspended {
+						msg += " (still suspended by an earlier hold: resume it by hand)"
+					}
+					s.setStatus(objKey, st.Cluster, StageStatus{Pipeline: ref.Pipeline.Name, Auto: false, Message: msg})
 					continue
 				}
 				if toInfo.GateHold == nil || !toInfo.Suspended {
@@ -451,6 +475,19 @@ func (s *Service) finishGateRelease(ctx context.Context, toCl *cluster.Cluster, 
 	return "releasing: waiting for source-controller to pull new build"
 }
 
+// gateBuildTime dates a waiting primary build: by its created annotation,
+// else the registry's Last-Modified, else when this app first saw it. how
+// says which, for the wait message.
+func gateBuildTime(head promote.OCIManifestMeta, observedAt time.Time) (t time.Time, how string) {
+	switch {
+	case !head.Created.IsZero():
+		return head.Created, "built"
+	case !head.LastModified.IsZero():
+		return head.LastModified, "pushed"
+	}
+	return observedAt, "first seen"
+}
+
 type gateEval struct {
 	pending       bool
 	pendingDigest string
@@ -466,9 +503,12 @@ func (s *Service) evalGatePending(ctx context.Context, toCl *cluster.Cluster, to
 	sk := stageKey("ocirepositories/"+toInfo.Namespace+"/"+toInfo.Name, toCl.Config.Name)
 	skew := cmp.Or(stage.FreezeGate.BuildSkew.Duration, 15*time.Minute)
 	now := s.now().UTC()
+	if toInfo.Tag == "" {
+		return gateEval{} // not gated: no tag to watch
+	}
 
 	// Path A: OCI HEAD digest check (preferred when registry credentials exist).
-	if head, err := s.headPrimary(ctx, toInfo.URL, cmp.Or(toInfo.Tag, "1.0.0"), toInfo.Digest, false); err == nil && head.Digest != "" {
+	if head, err := s.headPrimary(ctx, toInfo.URL, toInfo.Tag, toInfo.Digest, false); err == nil && head.Digest != "" {
 		if head.Digest == toInfo.Digest {
 			// Primary matches registry; keep backup baseline in sync.
 			if srcInfo != nil && srcInfo.Digest != "" && rec.LastReleasedBackupDigest != srcInfo.Digest {
@@ -479,43 +519,42 @@ func (s *Service) evalGatePending(ctx context.Context, toCl *cluster.Cluster, to
 			}
 			return gateEval{pending: false, usedHead: true}
 		}
-		// Track when we first saw this pending primary digest change.
+		// Track when we first saw this pending primary digest: the build's
+		// time of last resort when the registry gives none.
 		observedAt := rec.ObservedPrimaryAt
-		if rec.ObservedPrimaryDigest != head.Digest {
+		if rec.ObservedPrimaryDigest != head.Digest || observedAt.IsZero() {
 			observedAt = now
 			s.updateGateRecord(ctx, sk, func(r *gateRecord) {
 				r.ObservedPrimaryDigest = head.Digest
 				r.ObservedPrimaryAt = now
 			})
 		}
+		wait := func(reason string) gateEval {
+			return gateEval{pending: true, pendingDigest: head.Digest, pendingCommit: head.Revision, usedHead: true, waitReason: reason}
+		}
 		if srcInfo == nil {
-			return gateEval{pending: true, pendingDigest: head.Digest, pendingCommit: head.Revision, usedHead: true, waitReason: "backup cluster unavailable"}
+			return wait("backup cluster unavailable")
 		}
-		// Exact commit correlation when org.opencontainers.image.revision is present.
-		if srcInfo.RevisionMeta != "" && head.Revision != "" && srcInfo.RevisionMeta != head.Revision {
-			return gateEval{
-				pending: true, pendingDigest: head.Digest, pendingCommit: head.Revision, usedHead: true,
-				waitReason: fmt.Sprintf("waiting for backup: primary commit %s differs from backup commit %s", flux.ShortRevision(head.Revision), flux.ShortRevision(srcInfo.RevisionMeta)),
+		// Exact commit correlation when org.opencontainers.image.revision is
+		// present on both: the same commit is proof, whatever the times say.
+		if srcInfo.RevisionMeta != "" && head.Revision != "" {
+			if srcInfo.RevisionMeta != head.Revision {
+				return wait(fmt.Sprintf("waiting for backup: primary commit %s differs from backup commit %s", flux.ShortRevision(head.Revision), flux.ShortRevision(srcInfo.RevisionMeta)))
 			}
+			return gateEval{pending: true, pendingDigest: head.Digest, pendingCommit: head.Revision, usedHead: true}
 		}
-		// Build-skew check: primary build must not be newer than backup's arrival + BuildSkew.
-		primaryTS := head.Created
-		if primaryTS.IsZero() {
-			primaryTS = head.LastModified
-		}
-		if !primaryTS.IsZero() && !srcInfo.LastUpdateTime.IsZero() && primaryTS.After(srcInfo.LastUpdateTime.Add(skew)) {
-			return gateEval{
-				pending: true, pendingDigest: head.Digest, pendingCommit: head.Revision, usedHead: true,
-				waitReason: "waiting for backup: primary has a newer build than backup",
-			}
-		}
-		// Mid-soak stability check: if primary's registry digest changed AFTER
-		// backup pulled its artifact (+ skew), wait for backup to pull the new build.
-		if rec.ObservedPrimaryDigest != "" && rec.ObservedPrimaryDigest != head.Digest && !srcInfo.LastUpdateTime.IsZero() && observedAt.After(srcInfo.LastUpdateTime.Add(skew)) {
-			return gateEval{
-				pending: true, pendingDigest: head.Digest, pendingCommit: head.Revision, usedHead: true,
-				waitReason: "waiting for backup: primary tag changed while backup was soaking",
-			}
+		// Build time: the manifest's created annotation, else the registry's
+		// Last-Modified, else when this app first saw the digest. The backup
+		// must have pulled its build no earlier than that, less BuildSkew;
+		// otherwise its healthy build is an older one and proves nothing.
+		built, how := gateBuildTime(head, observedAt)
+		pulled := srcInfo.LastUpdateTime
+		switch {
+		case pulled.IsZero():
+			return wait(fmt.Sprintf("waiting for backup: cannot tell when %s/%s pulled its build", srcInfo.Namespace, srcInfo.Name))
+		case pulled.Before(built.Add(-skew)):
+			return wait(fmt.Sprintf("waiting for backup: primary build %s was %s %s ago, backup pulled its build %s ago",
+				flux.ShortRevision(head.Digest), how, FormatDuration(now.Sub(built)), FormatDuration(now.Sub(pulled))))
 		}
 		return gateEval{pending: true, pendingDigest: head.Digest, pendingCommit: head.Revision, usedHead: true}
 	}
@@ -590,7 +629,10 @@ func (s *Service) reconcileOneFreezeGate(
 		return fmt.Sprintf("held · backup %s/%s unavailable in %s", toInfo.Namespace, srcName, srcCluster)
 	}
 
-	version := cmp.Or(srcInfo.Version, srcInfo.Tag, "1.0.0")
+	version := cmp.Or(srcInfo.Version, srcInfo.Tag)
+	if eval.pendingDigest != "" {
+		version = toInfo.Tag // the primary's own tag names the waiting build
+	}
 	trackDigest := cmp.Or(eval.pendingDigest, srcInfo.Digest)
 	shown := artifactLabel(version, trackDigest)
 	candKey := objKey + "|" + toCl.Config.Name + "@" + version + "@" + trackDigest

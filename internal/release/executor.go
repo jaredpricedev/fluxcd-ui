@@ -183,6 +183,9 @@ func artifactLabel(tag, digest string) string {
 	if i := strings.Index(short, ":"); i >= 0 && len(short) > i+13 {
 		short = short[:i+13]
 	}
+	if tag == "" {
+		return short
+	}
 	return tag + "@" + short
 }
 

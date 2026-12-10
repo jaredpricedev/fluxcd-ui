@@ -358,6 +358,9 @@ func run(cfg appConfig, log *slog.Logger) error {
 	if len(policy.Pipelines) > 0 {
 		log.Info("release pipelines configured", "pipelines", len(policy.Pipelines))
 	}
+	for _, w := range policy.Warnings() {
+		log.Warn("release policy", "warning", w)
+	}
 	if cfg.demoMode {
 		if err := demo.SeedHistory(ctx, rel.History); err != nil {
 			log.Warn("seeding the demo deployment history", "err", err)

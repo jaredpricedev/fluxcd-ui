@@ -112,13 +112,13 @@ func (s *Service) AnnotateMatrix(ctx context.Context, m *promote.Matrix) {
 						c.GatePendingDigest = eval.pendingDigest
 						c.GatePendingCommit = eval.pendingCommit
 						if eval.pending {
-							ver := cmp.Or(toInfo.Version, toInfo.Tag, "1.0.0")
+							ver := cmp.Or(toInfo.Version, toInfo.Tag)
 							dig := eval.pendingDigest
-							if srcInfo != nil {
+							if dig != "" {
+								ver = cmp.Or(toInfo.Tag, ver) // the primary's own tag names the waiting build
+							} else if srcInfo != nil {
 								ver = cmp.Or(srcInfo.Version, ver)
-								if dig == "" {
-									dig = srcInfo.Digest
-								}
+								dig = srcInfo.Digest
 							}
 							c.Behind, c.BumpType = true, "digest"
 							c.PromoteFrom, c.PromoteVer, c.PromoteDig = srcCluster, ver, dig

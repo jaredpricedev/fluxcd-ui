@@ -230,6 +230,24 @@ func (p *Policy) Normalize() error {
 	return errors.Join(errs...)
 }
 
+// Warnings lists settings that are valid but weaken a gate. Call it after
+// Normalize.
+func (p *Policy) Warnings() []string {
+	var out []string
+	for _, pl := range p.Pipelines {
+		for _, st := range pl.Stages {
+			if st.Mode != ModeFreezeGate || st.Soak.Duration <= 0 {
+				continue
+			}
+			if skew := st.FreezeGate.BuildSkew.Duration; skew >= st.Soak.Duration {
+				out = append(out, fmt.Sprintf("pipeline %q stage %s: freezeGate.buildSkew (%s) should be well below soak (%s): two builds pushed within buildSkew of each other cannot be told apart",
+					pl.Name, st.Cluster, skew, st.Soak.Duration))
+			}
+		}
+	}
+	return out
+}
+
 // StageRef points at one stage of a pipeline.
 type StageRef struct {
 	Pipeline *Pipeline

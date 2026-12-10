@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -439,5 +440,247 @@ func TestFreezeGateBackupFallbackAndFetchTimeout(t *testing.T) {
 	dpe := &release.DirectPatchError{Cluster: "primary", Target: store.ObjectRef{Kind: "OCIRepository", Namespace: "flux-system", Name: "app"}, Owner: "flux-operator:flux-system/apps"}
 	if !strings.Contains(dpe.Error(), "fluxcd.controlplane.io/reconcile: disabled") {
 		t.Fatalf("Flux Operator DirectPatchError = %q", dpe.Error())
+	}
+}
+
+// undatedRegistry serves a tag's manifest digest with no Last-Modified and no
+// created or revision annotation, as kmbldr's registry does (A10).
+func undatedRegistry(t *testing.T, digest *string, mu *sync.Mutex) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		d := *digest
+		mu.Unlock()
+		w.Header().Set("Docker-Content-Digest", d)
+		if r.Method == http.MethodHead {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		_, _ = w.Write([]byte(`{"schemaVersion":2}`))
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// A10: with no build time from the registry, the gate dates the primary's
+// waiting build by when it first saw it. The backup's old, healthy build
+// must not release it, on any pass: the primary stays held until the backup
+// pulls a newer build and soaks it. Names follow kmbldr: <app>-<ver>-<env>
+// on tag <ver>-<env>, paired by suffix.
+func TestFreezeGateDatesUndatedBuildByFirstSeen(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
+	var mu sync.Mutex
+	regDigest := "sha256:dev1-v1"
+	srv := undatedRegistry(t, &regDigest, &mu)
+	ociURL := "oci://" + strings.TrimPrefix(srv.URL, "http://") + "/kmbldr/x"
+
+	old := now.Add(-3 * time.Hour)
+	mgr, backup, primary := newGateFixture(t,
+		[]client.Object{
+			gateOCI("x-2.0.0-dev2", "oci://reg/kmbldr/x", "2.0.0-dev2", "sha256:dev2-v1", "", old),
+			gateKS("x-dev2-east", "x-2.0.0-dev2", "2.0.0-dev2@sha256:dev2-v1", old),
+		},
+		[]client.Object{
+			gateOCI("x-2.0.0-dev1", ociURL, "2.0.0-dev1", "sha256:dev1-v1", "", old),
+			gateKS("x-dev1-east", "x-2.0.0-dev1", "2.0.0-dev1@sha256:dev1-v1", old),
+		},
+	)
+	policy := &release.Policy{Pipelines: []release.Pipeline{{
+		Name:  "dev",
+		Match: release.Match{Kinds: []string{"OCIRepository"}, Names: []string{"x-*-dev1", "x-*-dev2"}},
+		Stages: []release.Stage{
+			{Cluster: "backup"},
+			{
+				Cluster: "primary", Mode: release.ModeFreezeGate, AutoPromote: true, Soak: dur(30 * time.Minute),
+				FreezeGate: release.FreezeGate{SourceSuffix: "-dev2", TargetSuffix: "-dev1"},
+			},
+		},
+	}}}
+	if err := policy.Normalize(); err != nil {
+		t.Fatal(err)
+	}
+	svc := release.NewService(policy, mgr, &release.Executor{Clusters: mgr, OCI: promote.NewOCIPromoter(promote.OCIConfig{Insecure: true})},
+		state.NewMemory(), audit.New(50, nil), slog.New(slog.DiscardHandler))
+	svc.SetClock(func() time.Time { return now })
+	status := func() string {
+		st, _ := svc.StageStatus("ocirepositories/flux-system/x-2.0.0-dev1", "primary")
+		return st.Message
+	}
+	held := func(step string) {
+		t.Helper()
+		p, _ := primary.store.OCIRepo(ctx, "flux-system", "x-2.0.0-dev1")
+		if !p.Suspended || p.GateHold == nil || p.GateHold.State != store.GateStateHeld {
+			t.Fatalf("%s: primary released before the backup proved the build: suspended=%v hold=%+v (status %q)", step, p.Suspended, p.GateHold, status())
+		}
+	}
+
+	svc.Reconcile(ctx)
+	held("enrol")
+	if got := status(); got != "held · up to date" {
+		t.Fatalf("enrol status = %q", got)
+	}
+
+	// kmbldr pushes both variants; the primary's tag moves at once, but the
+	// backup still runs its old build, healthy for hours.
+	now = now.Add(time.Minute)
+	mu.Lock()
+	regDigest = "sha256:dev1-v2"
+	mu.Unlock()
+	svc.InvalidateHeadCache()
+	for i, step := range []time.Duration{0, time.Minute, 30 * time.Second, 45 * time.Minute} {
+		now = now.Add(step)
+		svc.Reconcile(ctx)
+		held(fmt.Sprintf("pass %d", i+1))
+		if got := status(); !strings.Contains(got, "waiting for backup") || !strings.Contains(got, "first seen") {
+			t.Fatalf("pass %d status = %q, want a first-seen wait", i+1, got)
+		}
+	}
+
+	// The backup pulls its new build and applies it: now it soaks.
+	pulled := now
+	bOCI := &sourcev1.OCIRepository{}
+	_ = backup.client.Get(ctx, client.ObjectKey{Namespace: "flux-system", Name: "x-2.0.0-dev2"}, bOCI)
+	bOCI.Status.Artifact = &fluxmeta.Artifact{Revision: "2.0.0-dev2@sha256:dev2-v2", LastUpdateTime: metav1.NewTime(pulled)}
+	_ = backup.client.Update(ctx, bOCI)
+	bKS := &kustomizev1.Kustomization{}
+	_ = backup.client.Get(ctx, client.ObjectKey{Namespace: "flux-system", Name: "x-dev2-east"}, bKS)
+	bKS.Status.LastAppliedRevision = "2.0.0-dev2@sha256:dev2-v2"
+	_ = backup.client.Update(ctx, bKS)
+
+	now = now.Add(time.Minute)
+	svc.Reconcile(ctx)
+	held("soak start")
+	if got := status(); !strings.Contains(got, "soaking") {
+		t.Fatalf("after the backup pulled, status = %q, want soaking", got)
+	}
+
+	now = pulled.Add(31 * time.Minute)
+	svc.Reconcile(ctx)
+	p, _ := primary.store.OCIRepo(ctx, "flux-system", "x-2.0.0-dev1")
+	if p.Suspended || p.GateHold == nil || p.GateHold.State != store.GateStateReleasing || p.GateHold.TargetDigest != "sha256:dev1-v2" {
+		t.Fatalf("after the soak, want releasing sha256:dev1-v2, got suspended=%v hold=%+v (status %q)", p.Suspended, p.GateHold, status())
+	}
+	if got := status(); !strings.Contains(got, "2.0.0-dev1@sha256:dev1-v2") {
+		t.Fatalf("release is named %q, want the primary's own tag 2.0.0-dev1", got)
+	}
+}
+
+// A build first seen long after the backup last pulled stays held: the app
+// cannot tell it from a build the backup never got. That is the safe side; a
+// person releases it.
+func TestFreezeGateLateFirstSeenStaysHeld(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
+	var mu sync.Mutex
+	regDigest := "sha256:dev1-v2" // already moved before the app started
+	srv := undatedRegistry(t, &regDigest, &mu)
+	ociURL := "oci://" + strings.TrimPrefix(srv.URL, "http://") + "/kmbldr/x"
+	pulled := now.Add(-2 * time.Hour)
+	mgr, _, primary := newGateFixture(t,
+		[]client.Object{
+			gateOCI("x-2.0.0-dev2", "oci://reg/kmbldr/x", "2.0.0-dev2", "sha256:dev2-v2", "", pulled),
+			gateKS("x-dev2-east", "x-2.0.0-dev2", "2.0.0-dev2@sha256:dev2-v2", pulled),
+		},
+		[]client.Object{
+			gateOCI("x-2.0.0-dev1", ociURL, "2.0.0-dev1", "sha256:dev1-v1", "", now.Add(-3*time.Hour)),
+		},
+	)
+	policy := &release.Policy{Pipelines: []release.Pipeline{{
+		Name: "dev",
+		Stages: []release.Stage{
+			{Cluster: "backup"},
+			{Cluster: "primary", Mode: release.ModeFreezeGate, AutoPromote: true, Soak: dur(30 * time.Minute),
+				FreezeGate: release.FreezeGate{SourceSuffix: "-dev2", TargetSuffix: "-dev1"}},
+		},
+	}}}
+	_ = policy.Normalize()
+	svc := release.NewService(policy, mgr, &release.Executor{Clusters: mgr, OCI: promote.NewOCIPromoter(promote.OCIConfig{Insecure: true})},
+		state.NewMemory(), audit.New(50, nil), slog.New(slog.DiscardHandler))
+	svc.SetClock(func() time.Time { return now })
+	for range 3 {
+		svc.Reconcile(ctx)
+		now = now.Add(10 * time.Minute)
+	}
+	p, _ := primary.store.OCIRepo(ctx, "flux-system", "x-2.0.0-dev1")
+	if !p.Suspended || p.GateHold == nil || p.GateHold.State != store.GateStateHeld {
+		t.Fatalf("late first-seen build was released: %+v", p.GateHold)
+	}
+	st, _ := svc.StageStatus("ocirepositories/flux-system/x-2.0.0-dev1", "primary")
+	if !strings.Contains(st.Message, "backup pulled its build 2h") {
+		t.Fatalf("status = %q", st.Message)
+	}
+}
+
+// A source that follows no tag has nothing to watch in the registry, so the
+// gate leaves it alone instead of guessing a tag.
+func TestFreezeGateSkipsTaglessSource(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
+	semver := gateOCI("x-2.0.0-dev1", "oci://reg/kmbldr/x", "", "sha256:dev1-v1", "", now)
+	semver.Spec.Reference = &sourcev1.OCIRepositoryRef{SemVer: ">=2.0.0"}
+	mgr, _, primary := newGateFixture(t,
+		[]client.Object{gateOCI("x-2.0.0-dev2", "oci://reg/kmbldr/x", "2.0.0-dev2", "sha256:dev2-v1", "", now)},
+		[]client.Object{semver},
+	)
+	policy := &release.Policy{Pipelines: []release.Pipeline{{
+		Name: "dev",
+		Stages: []release.Stage{
+			{Cluster: "backup"},
+			{Cluster: "primary", Mode: release.ModeFreezeGate, FreezeGate: release.FreezeGate{SourceSuffix: "-dev2", TargetSuffix: "-dev1"}},
+		},
+	}}}
+	_ = policy.Normalize()
+	svc := release.NewService(policy, mgr, &release.Executor{Clusters: mgr, OCI: promote.NewOCIPromoter(promote.OCIConfig{Insecure: true})},
+		state.NewMemory(), nil, slog.New(slog.DiscardHandler))
+	svc.SetClock(func() time.Time { return now })
+	svc.Reconcile(ctx)
+	p, _ := primary.store.OCIRepo(ctx, "flux-system", "x-2.0.0-dev1")
+	if p.Suspended || p.GateHold != nil {
+		t.Fatalf("tagless source was held: suspended=%v hold=%+v", p.Suspended, p.GateHold)
+	}
+	if st, _ := svc.StageStatus("ocirepositories/flux-system/x-2.0.0-dev1", "primary"); st.Message != "not gated: follows no tag" {
+		t.Fatalf("status = %q", st.Message)
+	}
+}
+
+// Pairing for kmbldr's names: the dev1 variant waits on its dev2 twin of the
+// same version, and the match globs select both.
+func TestFreezeGatePairsVariantSources(t *testing.T) {
+	st := release.Stage{Mode: release.ModeFreezeGate, FreezeGate: release.FreezeGate{SourceSuffix: "-dev2", TargetSuffix: "-dev1"}}
+	if got := st.SourceName("x-2.0.0-dev1"); got != "x-2.0.0-dev2" {
+		t.Fatalf("SourceName(x-2.0.0-dev1) = %q, want x-2.0.0-dev2", got)
+	}
+	if got := st.SourceName("x-app-1.4.0"); got != "x-app-1.4.0" {
+		t.Fatalf("a chart source keeps its name: got %q", got)
+	}
+	pl := release.Pipeline{Match: release.Match{Kinds: []string{"OCIRepository"}, Names: []string{"x-*-dev1", "x-*-dev2"}}}
+	for name, want := range map[string]bool{
+		"x-2.0.0-dev1": true, "x-2.0.0-dev2": true, "x-1.0.0-dev1": true,
+		"x-app-1.4.0": false, "x-config-1.0.0": false, "y-2.0.0-dev1": false,
+	} {
+		if got := pl.Matches("ocirepositories", "OCIRepository", "flux-system", name); got != want {
+			t.Errorf("match %s = %v, want %v", name, got, want)
+		}
+	}
+}
+
+func TestPolicyWarnsWhenBuildSkewReachesSoak(t *testing.T) {
+	p := &release.Policy{Pipelines: []release.Pipeline{{
+		Name: "dev",
+		Stages: []release.Stage{
+			{Cluster: "dev2"},
+			{Cluster: "dev1", Mode: release.ModeFreezeGate, Soak: dur(10 * time.Minute)}, // default buildSkew 15m
+		},
+	}}}
+	if err := p.Normalize(); err != nil {
+		t.Fatal(err)
+	}
+	if w := p.Warnings(); len(w) != 1 || !strings.Contains(w[0], "buildSkew") {
+		t.Fatalf("Warnings() = %q", w)
+	}
+	p.Pipelines[0].Stages[1].Soak = dur(30 * time.Minute)
+	if w := p.Warnings(); len(w) != 0 {
+		t.Fatalf("Warnings() with soak 30m = %q", w)
 	}
 }
