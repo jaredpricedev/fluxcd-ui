@@ -480,50 +480,27 @@ func (s *Service) tryExecute(ctx context.Context, req Request, bg *breakGlass) (
 	if req.Status != RequestApproved {
 		return req, "", fmt.Errorf("request is %s", req.Status)
 	}
-	var plan *promote.Plan
+	j := s.judge(ctx, req)
+	plan := j.plan
 	var err error
-	if req.Mode == ModeFreezeGate {
-		plan, err = s.Plan(ctx, req.KindID, req.Namespace, req.Name, req.From, req.To)
-	} else {
-		plan, err = s.Exec.PlanVersion(ctx, req.KindID, req.Namespace, req.Name, req.From, req.To, req.Version, req.Digest)
-	}
-	if err != nil {
-		_ = s.Requests.SetWaiting(ctx, req.ID, err.Error())
-		return req, "Approved; waiting: " + err.Error(), nil
-	}
-	plan.FromLabel = req.Shown()
-	if req.Mode == ModeFreezeGate {
-		// Digest-pinned approval safety: if primary's overwritten tag changed in
-		// the registry since this request was created, supersede the request
-		// instead of releasing an unapproved build.
-		if req.TargetDigest != "" {
-			if plan.ToDigest == req.TargetDigest {
-				req, err = s.Requests.Finish(ctx, req.ID, req.To+" already runs "+req.Shown(), false)
-				return req, "Approved; " + req.To + " already runs " + req.Shown() + ".", err
-			}
-			if plan.PendingDigest != "" && plan.PendingDigest != req.TargetDigest {
-				why := fmt.Sprintf("primary tag was overwritten since approval was requested (expected %s, registry now has %s)",
-					flux.ShortRevision(req.TargetDigest), flux.ShortRevision(plan.PendingDigest))
-				req, err = s.Requests.Supersede(ctx, req.ID, why)
-				s.audit("fluxcd-ui", nil, req.To, "promote", req.Target(), "Approved request "+req.ID+" superseded: "+why, audit.StatusDenied, errors.New(why))
-				s.emit(Event{
-					Type: EventPromotionFailed, Severity: "warning",
-					Title: fmt.Sprintf("Approved release of %s to %s superseded", req.Name, req.To), Text: why,
-					Cluster: req.To, Tier: req.ToTier, Kind: req.Kind, Namespace: req.Namespace, Name: req.Name, Version: req.Version, By: req.RequestedBy,
-				})
-				return req, "", errors.Join(errors.New(why), err)
-			}
-		}
-	} else {
-		// Already there: the same version, or the same digest under another tag
-		// (an environment tag moved by oci-retag).
-		if plan.ToVersion == req.Version && (req.Digest == "" || plan.ToDigest == "" || plan.ToDigest == req.Digest) ||
-			req.Digest != "" && plan.ToDigest == req.Digest {
-			req, err = s.Requests.Finish(ctx, req.ID, req.To+" already runs "+req.Shown(), false)
-			return req, "Approved; " + req.To + " already runs " + req.Shown() + ".", err
-		}
-	}
-	if plan.ToFrozen {
+	switch {
+	case j.planErr != nil:
+		_ = s.Requests.SetWaiting(ctx, req.ID, j.planErr.Error())
+		return req, "Approved; waiting: " + j.planErr.Error(), nil
+	case j.done:
+		req, err = s.Requests.Finish(ctx, req.ID, req.To+" already runs "+req.Shown(), false)
+		return req, "Approved; " + req.To + " already runs " + req.Shown() + ".", err
+	case j.moved != "":
+		why := j.moved
+		req, err = s.Requests.Supersede(ctx, req.ID, why)
+		s.audit("fluxcd-ui", nil, req.To, "promote", req.Target(), "Approved request "+req.ID+" superseded: "+why, audit.StatusDenied, errors.New(why))
+		s.emit(Event{
+			Type: EventPromotionFailed, Severity: "warning",
+			Title: fmt.Sprintf("Approved release of %s to %s superseded", req.Name, req.To), Text: why,
+			Cluster: req.To, Tier: req.ToTier, Kind: req.Kind, Namespace: req.Namespace, Name: req.Name, Version: req.Version, By: req.RequestedBy,
+		})
+		return req, "", errors.Join(errors.New(why), err)
+	case j.frozen:
 		why := "waiting for the freeze on " + req.To + " to end"
 		_ = s.Requests.SetWaiting(ctx, req.ID, why)
 		if bg != nil {
@@ -531,19 +508,7 @@ func (s *Service) tryExecute(ctx context.Context, req Request, bg *breakGlass) (
 		}
 		return req, "Approved; " + why + ".", nil
 	}
-	g := s.Gate(ctx, plan)
-	// A freeze-gate release waits, approved or not, until the backup proves
-	// the build and has soaked it: as the controller would release it.
-	// Soak is judged while the source still runs the artifact: once it moved
-	// on (another version, or the same tag holding another digest), the
-	// artifact is the one the approvers approved, and is made.
-	why, say := "", "Approved; "
-	switch {
-	case g.FreezeGate && !g.Ready():
-		why, say = g.Blocker(req.Version, req.Shown(), req.From), "Approved; waiting: "
-	case !g.FreezeGate && g.Soak() > 0 && g.SourceErr == nil && !g.sourceMoved(req.Version) && !g.SoakMet():
-		why = g.SoakStatusLabel(req.Version, req.Shown(), req.From)
-	}
+	why, say := j.wait, j.say
 	note := ""
 	switch {
 	case why != "" && bg == nil:
@@ -609,6 +574,99 @@ func (s *Service) tryExecute(ctx context.Context, req Request, bg *breakGlass) (
 		}
 	}
 	return req, detail, err
+}
+
+// judgement is what making a request's promotion would do now.
+type judgement struct {
+	plan    *promote.Plan
+	planErr error
+	// done: the target already runs the build.
+	done bool
+	// moved: the primary's tag now holds another build (movedTo) than the
+	// one requested, so the request would be superseded.
+	moved, movedTo string
+	frozen         bool
+	// wait is what holds the promotion back (the backup's proof of a
+	// freeze-gate build, a soak), which break-glass can skip; say prefixes
+	// it in the answer to an approval.
+	wait, say string
+}
+
+// judge says what making req's promotion would do now. It changes nothing.
+func (s *Service) judge(ctx context.Context, req Request) judgement {
+	var j judgement
+	if req.Mode == ModeFreezeGate {
+		j.plan, j.planErr = s.Plan(ctx, req.KindID, req.Namespace, req.Name, req.From, req.To)
+	} else {
+		j.plan, j.planErr = s.Exec.PlanVersion(ctx, req.KindID, req.Namespace, req.Name, req.From, req.To, req.Version, req.Digest)
+	}
+	if j.planErr != nil {
+		return j
+	}
+	plan := j.plan
+	plan.FromLabel = req.Shown()
+	if req.Mode == ModeFreezeGate {
+		// Digest-pinned approval safety: if primary's overwritten tag changed in
+		// the registry since this request was created, supersede the request
+		// instead of releasing an unapproved build.
+		if req.TargetDigest != "" {
+			if plan.ToDigest == req.TargetDigest {
+				j.done = true
+				return j
+			}
+			if plan.PendingDigest != "" && plan.PendingDigest != req.TargetDigest {
+				j.moved = fmt.Sprintf("primary tag was overwritten since approval was requested (expected %s, registry now has %s)",
+					flux.ShortRevision(req.TargetDigest), flux.ShortRevision(plan.PendingDigest))
+				j.movedTo = plan.PendingDigest
+				return j
+			}
+		}
+	} else if plan.ToVersion == req.Version && (req.Digest == "" || plan.ToDigest == "" || plan.ToDigest == req.Digest) ||
+		req.Digest != "" && plan.ToDigest == req.Digest {
+		// Already there: the same version, or the same digest under another tag
+		// (an environment tag moved by oci-retag).
+		j.done = true
+		return j
+	}
+	if plan.ToFrozen {
+		j.frozen = true
+		return j
+	}
+	g := s.Gate(ctx, plan)
+	// A freeze-gate release waits, approved or not, until the backup proves
+	// the build and has soaked it: as the controller would release it.
+	// Soak is judged while the source still runs the artifact: once it moved
+	// on (another version, or the same tag holding another digest), the
+	// artifact is the one the approvers approved, and is made.
+	j.say = "Approved; "
+	switch {
+	case g.FreezeGate && !g.Ready():
+		j.wait, j.say = g.Blocker(req.Version, req.Shown(), req.From), "Approved; waiting: "
+	case !g.FreezeGate && g.Soak() > 0 && g.SourceErr == nil && !g.sourceMoved(req.Version) && !g.SoakMet():
+		j.wait = g.SoakStatusLabel(req.Version, req.Shown(), req.From)
+	}
+	return j
+}
+
+// ApprovalOutlook says what approving the open request req would do now,
+// changing nothing. Both are empty when its promotion would be made at
+// once. wait is what it would wait for (the backup's proof, a soak), which
+// an admin can skip with break-glass once it is approved; blocked is why it
+// would not be made at all, or not yet, which break-glass cannot skip.
+func (s *Service) ApprovalOutlook(ctx context.Context, req Request) (wait, blocked string) {
+	j := s.judge(ctx, req)
+	switch {
+	case j.planErr != nil:
+		return "", "cannot plan it: " + j.planErr.Error()
+	case j.done:
+		return "", req.To + " already runs " + req.Shown()
+	case j.moved != "":
+		return "", fmt.Sprintf("superseded, since the %s tag now holds another build (%s, not the %s requested)",
+			req.Version, flux.ShortRevision(j.movedTo), flux.ShortRevision(req.TargetDigest))
+	case j.frozen:
+		return "", req.To + " is frozen, so it would wait for the freeze to end"
+	}
+	return j.wait, ""
 }
 
 // Promotion triggers, recorded with each deployment.

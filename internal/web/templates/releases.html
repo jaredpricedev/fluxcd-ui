@@ -266,7 +266,7 @@
     <section class="card overflow-hidden scroll-mt-28" aria-label="Promotion requests" id="promotion-requests">
       <div class="card-head block">
         <h2 class="flex items-center gap-2 text-sm font-semibold">{{template "icon" "user"}}Promotion requests</h2>
-        <p class="text-xs text-slate-500">Promotions into stages that require approval. An approved request is made as soon as its soak time has passed (for a freeze-gate, once the backup has proven and soaked the build) and its target is not frozen. An admin can release an approved request before then with break-glass.</p>
+        <p class="text-xs text-slate-500">Promotions into stages that require approval. An approved request is made as soon as its soak time has passed (for a freeze-gate, once the backup has proven and soaked the build) and its target is not frozen. An admin can release an approved request before then with break-glass. To get a fix out before the backup has soaked it, open its release gate and request the release: once approved, break-glass appears on its card.</p>
       </div>
       <ul class="divide-y divide-slate-100 dark:divide-slate-800">
         {{- range .}}
@@ -283,6 +283,12 @@
               {{- with .ApprovedBy}} ({{join . ", "}}){{end}}
               {{- if .Status.Open}} · expires <span title="{{timestamp .ExpiresAt}}">{{datetime .ExpiresAt}}</span>{{end}}</p>
             {{- with .Waiting}}<p class="text-xs text-sky-700 dark:text-sky-300">⏳ {{.}}</p>{{end}}
+            {{- if .Judged}}
+            {{- if .AfterBlocked}}<p class="text-xs text-amber-700 dark:text-amber-300" data-request-after>Once approved: {{.AfterBlocked}}.</p>
+            {{- else if .AfterWait}}<p class="text-xs text-sky-700 dark:text-sky-300" data-request-after>⏳ Once approved, it waits: {{.AfterWait}}. If it cannot wait, an admin can then release it with break-glass.</p>
+            {{- else}}<p class="text-xs text-emerald-700 dark:text-emerald-300" data-request-after>✓ {{if eq .Mode "freeze-gate"}}{{.From}} has proven and soaked this build: once approved, it is released to {{.To}} at once.{{else}}Its gates are met: once approved, it is promoted at once.{{end}}</p>
+            {{- end}}
+            {{- end}}
             {{- with .Result}}<p class="text-xs text-slate-600 dark:text-slate-400">{{.}}</p>{{end}}
             {{- with .Decided}}{{with .Comment}}<p class="text-xs text-slate-600 dark:text-slate-400">“{{.}}”</p>{{end}}{{end}}
             {{- range .Approvals}}{{with .Comment}}<p class="text-xs text-slate-600 dark:text-slate-400">“{{.}}”</p>{{end}}{{end}}

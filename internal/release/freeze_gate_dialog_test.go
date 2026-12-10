@@ -303,3 +303,43 @@ func TestFreezeGateApprovedRequestBreakGlass(t *testing.T) {
 		t.Fatalf("audit: %+v", entries)
 	}
 }
+
+// A pending request says what approving it would do: wait for the backup's
+// proof (which break-glass can skip once approved), release at once, or
+// wait for a freeze (which it cannot).
+func TestApprovalOutlook(t *testing.T) {
+	ctx := t.Context()
+	k := newKmbldrGate(t, true)
+	*k.now = k.now.Add(time.Minute)
+	k.push(ctx, t, "c2", false)
+	plan, g := k.gate(ctx, t)
+	req, _, err := k.svc.Request(ctx, plan, release.ModeFreezeGate, g, authz.Identity{User: "dev"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wait, blocked := k.svc.ApprovalOutlook(ctx, req); !strings.Contains(wait, "differs from backup commit") || blocked != "" {
+		t.Fatalf("unproven: wait %q blocked %q", wait, blocked)
+	}
+
+	k.push(ctx, t, "c2", true)
+	*k.now = k.now.Add(31 * time.Minute)
+	if wait, blocked := k.svc.ApprovalOutlook(ctx, req); wait != "" || blocked != "" {
+		t.Fatalf("proven and soaked: wait %q blocked %q", wait, blocked)
+	}
+
+	if _, err := k.svc.Clusters.FreezeWith(ctx, "primary", cluster.FreezeOptions{Reason: "change freeze", By: "ops"}); err != nil {
+		t.Fatal(err)
+	}
+	if wait, blocked := k.svc.ApprovalOutlook(ctx, req); wait != "" || !strings.Contains(blocked, "primary is frozen") {
+		t.Fatalf("frozen: wait %q blocked %q", wait, blocked)
+	}
+	// kmbldr pushes again: the tag no longer holds the build requested.
+	k.push(ctx, t, "c3", false)
+	k.svc.InvalidateHeadCache()
+	if wait, blocked := k.svc.ApprovalOutlook(ctx, req); wait != "" || !strings.Contains(blocked, "superseded, since the 2.0.0-dev1 tag now holds another build") {
+		t.Fatalf("tag moved: wait %q blocked %q", wait, blocked)
+	}
+	if got, _ := k.svc.Requests.Get(ctx, req.ID); got.Status != release.RequestPending || got.Waiting != "" {
+		t.Fatalf("judging changed the request: %+v", got)
+	}
+}

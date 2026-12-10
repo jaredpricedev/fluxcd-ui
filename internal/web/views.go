@@ -250,6 +250,11 @@ type requestView struct {
 	CanBreakGlass bool
 	// WhyNot explains to a would-be approver why they cannot approve.
 	WhyNot string
+	// For a pending request, what approving it would do now: release it at
+	// once (Judged, with both empty), wait for its gates (AfterWait, which
+	// break-glass can skip once approved), or not make it (AfterBlocked).
+	Judged                  bool
+	AfterWait, AfterBlocked string
 }
 
 func (s *Server) buildPromotionsPage(r *http.Request) promotionsPage {
@@ -524,6 +529,10 @@ func (s *Server) requestViews(r *http.Request, rel *release.Service) []requestVi
 			}
 		}
 		v := requestView{Request: req}
+		if req.Status == release.RequestPending {
+			v.Judged = true
+			v.AfterWait, v.AfterBlocked = rel.ApprovalOutlook(r.Context(), req)
+		}
 		if req.Status.Open() && s.opts.Actions {
 			ctx := authz.WithClusterTier(r.Context(), req.ToTier)
 			ref := store.ObjectRef{Kind: req.Kind, Namespace: req.Namespace, Name: req.Name}

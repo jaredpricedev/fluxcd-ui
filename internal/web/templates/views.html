@@ -446,6 +446,8 @@
         {{- else}}
         <p class="text-xs text-violet-700 dark:text-violet-300">Promotion opens once the soak completes ({{dur $.Gate.SoakRemaining}} left); only an admin can skip it.</p>
         {{- end}}
+        {{- else if and $.Gate.NeedsApproval (not $.Gate.Ready)}}
+        <p class="text-xs text-violet-700 dark:text-violet-300" data-gate-request-wait>Not ready yet: {{$.Gate.Blocker .FromVersion .FromLabel .FromCluster}}. Request it now: once approved, it waits {{if $.Gate.FreezeGate}}for {{.FromCluster}} to prove and soak it{{else}}for the soak{{end}}, and if it cannot wait an admin can release it with break-glass from its card under Releases.</p>
         {{- end}}
         <div class="flex flex-wrap items-center justify-end gap-2">
           <button type="button" data-close-modal class="rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300">Cancel</button>

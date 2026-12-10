@@ -125,6 +125,10 @@ func TestRequestBreakGlass(t *testing.T) {
 	srv.opts.Release.InvalidateHeadCache()
 	const name = "gitlab-1.0.0-dev1"
 	operator := authz.Identity{User: "olu", Groups: []string{"k8s-engineers"}}
+	// The dialog says how to get an unproven fix out on an approval stage.
+	_, body := doAsOIDC(srv, http.MethodGet, "/promotions/preview?kind=ocirepositories&ns=flux-system&name="+name+"&to="+demo.GatePrimary, "", fleetAdmin)
+	assertContains(t, body, "data-gate-request-wait", "Request it now: once approved, it waits for dev2 to prove and soak it",
+		"an admin can release it with break-glass from its card under Releases", "Request Gate Release (dev1)")
 	form := url.Values{"kind": {"ocirepositories"}, "ns": {"flux-system"}, "name": {name}, "to": {demo.GatePrimary}, "mode": {"freeze-gate"}}.Encode()
 	if res, body := doAsOIDC(srv, http.MethodPost, "/promotions/execute", form, fleetAdmin); res.StatusCode != http.StatusAccepted {
 		t.Fatalf("request: %d %s", res.StatusCode, body)
@@ -134,6 +138,10 @@ func TestRequestBreakGlass(t *testing.T) {
 		t.Fatalf("requests: %+v", reqs)
 	}
 	id := reqs[0].ID
+	// Before approval, its card says approving will not release it yet.
+	_, body = doAsOIDC(srv, http.MethodGet, "/promotions", "", operator)
+	assertContains(t, body, "data-request-after", "⏳ Once approved, it waits: gitlab-1.0.0-dev2 (1.0.0-dev2@",
+		"If it cannot wait, an admin can then release it with break-glass.")
 	res, body := doAsOIDC(srv, http.MethodPost, "/promotions/requests/"+id+"/approve", "comment=ok", fleetAdmin)
 	if res.StatusCode != http.StatusOK || !strings.Contains(body, "Approved; waiting:") {
 		t.Fatalf("approve: %d %s", res.StatusCode, body)
