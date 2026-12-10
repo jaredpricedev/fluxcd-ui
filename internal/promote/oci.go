@@ -2,6 +2,7 @@ package promote
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -27,13 +29,36 @@ type OCIConfig struct {
 type OCIPromoter struct {
 	cfg  OCIConfig
 	http *http.Client
+
+	// Bearer tokens, reused until they expire: with a hundred gated sources
+	// checked every pass, asking the token service each time is a steady load.
+	mu         sync.Mutex
+	tokens     map[string]cachedToken // realm|service|scope
+	challenges map[string]string      // host/repo|pull or push: its token's key
+	now        func() time.Time
 }
+
+type cachedToken struct {
+	token   string
+	expires time.Time
+}
+
+const (
+	// defaultTokenLifetime is the lifetime the distribution spec gives a
+	// token whose response names none.
+	defaultTokenLifetime = 60 * time.Second
+	// tokenMargin renews a token this long before it expires.
+	tokenMargin = 10 * time.Second
+)
 
 // NewOCIPromoter creates an OCIPromoter.
 func NewOCIPromoter(cfg OCIConfig) *OCIPromoter {
 	return &OCIPromoter{
-		cfg:  cfg,
-		http: &http.Client{Timeout: 30 * time.Second, Transport: cfg.Transport},
+		cfg:        cfg,
+		http:       &http.Client{Timeout: 30 * time.Second, Transport: cfg.Transport},
+		tokens:     map[string]cachedToken{},
+		challenges: map[string]string{},
+		now:        time.Now,
 	}
 }
 
@@ -217,9 +242,13 @@ func (p *OCIPromoter) putManifest(ctx context.Context, endpoint, mediaType strin
 }
 
 // doWithAuth executes req and handles standard OCI WWW-Authenticate Bearer
-// token challenges automatically.
+// token challenges automatically. A token from an earlier challenge for the
+// same repository and access is sent up front while it is valid.
 func (p *OCIPromoter) doWithAuth(ctx context.Context, req *http.Request, body []byte) (*http.Response, error) {
-	if p.cfg.Username != "" {
+	scope := requestScope(req)
+	if token, ok := p.cachedToken(scope); ok {
+		req.Header.Set("Authorization", "Bearer "+token)
+	} else if p.cfg.Username != "" {
 		req.SetBasicAuth(p.cfg.Username, p.cfg.Password)
 	}
 	resp, err := p.http.Do(req)
@@ -231,7 +260,7 @@ func (p *OCIPromoter) doWithAuth(ctx context.Context, req *http.Request, body []
 	if !strings.HasPrefix(strings.ToLower(challenge), "bearer ") {
 		return nil, errors.New("registry authentication required (401)")
 	}
-	token, err := p.fetchBearerToken(ctx, challenge[7:])
+	token, err := p.bearerToken(ctx, scope, challenge[7:])
 	if err != nil {
 		return nil, err
 	}
@@ -245,15 +274,74 @@ func (p *OCIPromoter) doWithAuth(ctx context.Context, req *http.Request, body []
 	return p.http.Do(retry)
 }
 
-func (p *OCIPromoter) fetchBearerToken(ctx context.Context, params string) (string, error) {
+// requestScope names what a registry request needs a token for: the
+// repository and whether it reads or writes.
+func requestScope(req *http.Request) string {
+	repo := strings.TrimPrefix(req.URL.Path, "/v2/")
+	for _, sep := range []string{"/manifests/", "/blobs/", "/tags/"} {
+		if i := strings.Index(repo, sep); i >= 0 {
+			repo = repo[:i]
+			break
+		}
+	}
+	access := "pull"
+	if req.Method != http.MethodGet && req.Method != http.MethodHead {
+		access = "push"
+	}
+	return req.URL.Host + "/" + repo + "|" + access
+}
+
+// cachedToken returns a valid token from an earlier challenge for scope.
+func (p *OCIPromoter) cachedToken(scope string) (string, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	key, ok := p.challenges[scope]
+	if !ok {
+		return "", false
+	}
+	t, ok := p.tokens[key]
+	if !ok || !p.now().Before(t.expires) {
+		delete(p.tokens, key)
+		return "", false
+	}
+	return t.token, true
+}
+
+// bearerToken answers a challenge: from the cache when an unexpired token
+// was issued for the same realm, service and scope, else from the token
+// service. A token the registry just refused is not reused.
+func (p *OCIPromoter) bearerToken(ctx context.Context, scope, params string) (string, error) {
 	kv := parseAuthParams(params)
+	key := kv["realm"] + "|" + kv["service"] + "|" + kv["scope"]
+	p.mu.Lock()
+	refused := p.challenges[scope] == key
+	if t, ok := p.tokens[key]; ok && !refused && p.now().Before(t.expires) {
+		p.challenges[scope] = key
+		p.mu.Unlock()
+		return t.token, nil
+	}
+	delete(p.tokens, key)
+	p.mu.Unlock()
+
+	token, lifetime, err := p.fetchBearerToken(ctx, kv)
+	if err != nil {
+		return "", err
+	}
+	p.mu.Lock()
+	p.tokens[key] = cachedToken{token: token, expires: p.now().Add(max(lifetime-tokenMargin, 0))}
+	p.challenges[scope] = key
+	p.mu.Unlock()
+	return token, nil
+}
+
+func (p *OCIPromoter) fetchBearerToken(ctx context.Context, kv map[string]string) (string, time.Duration, error) {
 	realm := kv["realm"]
 	if realm == "" {
-		return "", errors.New("registry bearer challenge missing realm")
+		return "", 0, errors.New("registry bearer challenge missing realm")
 	}
 	u, err := url.Parse(realm)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	q := u.Query()
 	if s := kv["service"]; s != "" {
@@ -266,41 +354,75 @@ func (p *OCIPromoter) fetchBearerToken(ctx context.Context, params string) (stri
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	if p.cfg.Username != "" {
 		req.SetBasicAuth(p.cfg.Username, p.cfg.Password)
 	}
 	resp, err := p.http.Do(req)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("token endpoint returned %s", resp.Status)
+		return "", 0, fmt.Errorf("token endpoint returned %s", resp.Status)
 	}
 	var tok struct {
 		Token       string `json:"token"`
 		AccessToken string `json:"access_token"`
+		ExpiresIn   int    `json:"expires_in"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&tok); err != nil {
-		return "", err
+		return "", 0, err
 	}
-	if tok.Token != "" {
-		return tok.Token, nil
+	lifetime := defaultTokenLifetime
+	if tok.ExpiresIn > 0 {
+		lifetime = time.Duration(tok.ExpiresIn) * time.Second
 	}
-	if tok.AccessToken != "" {
-		return tok.AccessToken, nil
+	if t := cmp.Or(tok.Token, tok.AccessToken); t != "" {
+		return t, lifetime, nil
 	}
-	return "", errors.New("empty registry bearer token")
+	return "", 0, errors.New("empty registry bearer token")
 }
 
+// parseAuthParams parses the auth-params of a WWW-Authenticate challenge
+// (RFC 9110 §11.2): key=value pairs split by commas, where a value may be
+// a quoted string that itself holds commas, as in
+// scope="repository:org/app:pull,push".
 func parseAuthParams(s string) map[string]string {
 	out := map[string]string{}
-	for part := range strings.SplitSeq(s, ",") {
-		k, v, ok := strings.Cut(strings.TrimSpace(part), "=")
-		if ok {
-			out[strings.ToLower(strings.TrimSpace(k))] = strings.Trim(strings.TrimSpace(v), `"`)
+	for i := 0; i < len(s); {
+		for i < len(s) && (s[i] == ',' || s[i] == ' ' || s[i] == '\t') {
+			i++
+		}
+		eq := strings.IndexByte(s[i:], '=')
+		if eq < 0 {
+			break
+		}
+		key := strings.ToLower(strings.TrimSpace(s[i : i+eq]))
+		i += eq + 1
+		for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+			i++
+		}
+		var val strings.Builder
+		if i < len(s) && s[i] == '"' {
+			for i++; i < len(s) && s[i] != '"'; i++ {
+				if s[i] == '\\' && i+1 < len(s) {
+					i++
+				}
+				val.WriteByte(s[i])
+			}
+			i++ // the closing quote
+		} else {
+			end := strings.IndexByte(s[i:], ',')
+			if end < 0 {
+				end = len(s) - i
+			}
+			val.WriteString(strings.TrimSpace(s[i : i+end]))
+			i += end
+		}
+		if key != "" {
+			out[key] = val.String()
 		}
 	}
 	return out
