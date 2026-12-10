@@ -18,6 +18,7 @@ import (
 	"github.com/jaredpricedev/fluxcd-ui/internal/cluster"
 	"github.com/jaredpricedev/fluxcd-ui/internal/promote"
 	"github.com/jaredpricedev/fluxcd-ui/internal/state"
+	"github.com/jaredpricedev/fluxcd-ui/internal/store"
 )
 
 // Event is something the release controller did that people may want to be
@@ -227,6 +228,11 @@ func (s *Service) pruneControllerState(activeStages, activeObjects, activeCandid
 func (s *Service) Reconcile(ctx context.Context) {
 	s.Tick(ctx)
 	s.applyFreezeWindows(ctx)
+	// From here on each Kustomization and HelmRelease list, and each
+	// cluster's freeze, is read once for the whole pass rather than once
+	// per source: what changes during the pass is seen on the next one,
+	// as with any informer lag.
+	ctx = store.WithPassCache(ctx)
 	m := promote.BuildMatrix(ctx, s.Clusters, s.Exec.OCIReady(), s.Exec.GitReady())
 	s.observe(ctx, m)
 	s.verifyRollouts(ctx)

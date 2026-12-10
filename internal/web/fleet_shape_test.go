@@ -19,7 +19,7 @@ import (
 )
 
 // newGateTestServer serves the gate demo: a fleet in kmbldr's shape.
-func newGateTestServer(t *testing.T, build func(*store.Broker, *slog.Logger) (*demo.GateDemo, error)) (*Server, *demo.GateDemo) {
+func newGateTestServer(t testing.TB, build func(*store.Broker, *slog.Logger) (*demo.GateDemo, error)) (*Server, *demo.GateDemo) {
 	t.Helper()
 	broker := store.NewBroker(time.Millisecond)
 	log := slog.New(slog.DiscardHandler)

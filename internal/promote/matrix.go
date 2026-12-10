@@ -337,7 +337,7 @@ func PlanVersion(ctx context.Context, mgr *cluster.Manager, kindID, namespace, n
 		FromCluster:  fromCluster,
 		ToCluster:    toCluster,
 		ToTier:       toCl.Config.Tier,
-		ToFrozen:     mgr.FreezeOf(toCluster).Covers(namespace) && !freezeExempt(ctx, toCl.Store, k, namespace, name),
+		ToFrozen:     freezeOf(ctx, mgr, toCluster).Covers(namespace) && !freezeExempt(ctx, toCl.Store, k, namespace, name),
 		OCIURL:       ociURL,
 		FromVersion:  fromVer,
 		FromDigest:   fromDig,
@@ -530,3 +530,14 @@ var (
 	_ *helmv2.HelmRelease
 	_ client.Object
 )
+
+type freezeMemoKey string
+
+// freezeOf is the freeze state of a cluster, read once per pass cache (see
+// store.WithPassCache): BuildMatrix asks for every object.
+func freezeOf(ctx context.Context, mgr *cluster.Manager, clusterName string) cluster.FreezeState {
+	fs, _ := store.Memo(ctx, freezeMemoKey(clusterName), func() (cluster.FreezeState, error) {
+		return mgr.FreezeOf(clusterName), nil
+	})
+	return fs
+}

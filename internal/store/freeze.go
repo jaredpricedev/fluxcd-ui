@@ -68,7 +68,9 @@ func (s *Store) FrozenObjects(ctx context.Context) (objs []FrozenObject, ok bool
 			return nil, false, nil
 		}
 		list := k.NewListFor(st.GVK)
-		if err := s.reader.List(ctx, list); err != nil {
+		// Only annotations are read: the informer cache may hand out its own
+		// objects rather than a copy of each (this runs on every page).
+		if err := s.reader.List(ctx, list, client.UnsafeDisableDeepCopy); err != nil {
 			return nil, false, fmt.Errorf("listing %s: %w", id, err)
 		}
 		items, err := apimeta.ExtractList(list)

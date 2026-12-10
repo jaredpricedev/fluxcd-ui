@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -154,15 +155,29 @@ func (s *Store) ReleaseStatus(ctx context.Context, kindID, namespace, name strin
 	return rs, nil
 }
 
-// consumerStatus judges the objects that reconcile from oci.
+// consumerStatus judges the objects that reconcile from oci: the
+// HelmReleases taking their chart from it, the Kustomizations applying it,
+// and the HelmReleases those Kustomizations applied. A Kustomization is
+// Ready once it has applied its objects, and without spec.wait it does not
+// wait for them, so in kmbldr's shape (a variant source applied by one
+// Kustomization per workload cluster, each creating HelmReleases with a
+// kubeConfig) a version is healthy only when those HelmReleases are too.
 func (s *Store) consumerStatus(ctx context.Context, oci *sourcev1.OCIRepository, rs *ReleaseStatus) {
 	rev := ""
 	if oci.Status.Artifact != nil {
 		rev = oci.Status.Artifact.Revision
 	}
-	check := func(kind, ns, name string, obj client.Object, k flux.Kind, applied bool) {
-		d := k.Describe(obj)
+	seen := map[string]bool{}
+	check := func(kind, ns, name string, obj client.Object, k flux.Kind, applied bool, via string) {
 		label := kind + " " + ns + "/" + name
+		if seen[label] {
+			return
+		}
+		seen[label] = true
+		d := k.Describe(obj)
+		if via != "" {
+			label += " (applied by " + via + ")"
+		}
 		switch {
 		case d.Status.State == flux.StateSuspended:
 			// A suspended consumer (frozen, parked) neither blocks nor fails.
@@ -171,40 +186,113 @@ func (s *Store) consumerStatus(ctx context.Context, oci *sourcev1.OCIRepository,
 		case !applied || d.Status.State != flux.StateReady:
 			rs.Pending = append(rs.Pending, label)
 		}
-		if d.Status.State != flux.StateSuspended {
+		// The pods of an object with a kubeConfig run on another cluster,
+		// which this store cannot see.
+		if d.Status.State != flux.StateSuspended && !remoteObject(obj) {
 			for _, c := range s.workloadProblems(ctx, obj, d) {
 				rs.Problems = append(rs.Problems, c.Title)
 			}
 		}
 	}
 
-	if hk, ok := flux.KindByID("helmreleases"); ok && s.State(hk.ID).Synced {
-		var hrs helmv2.HelmReleaseList
-		if s.reader.List(ctx, &hrs) == nil {
-			for i := range hrs.Items {
-				hr := &hrs.Items[i]
-				r := hr.Spec.ChartRef
-				if r == nil || r.Kind != sourcev1.OCIRepositoryKind || r.Name != oci.Name || cmp.Or(r.Namespace, hr.Namespace) != oci.Namespace {
-					continue
-				}
-				check("HelmRelease", hr.Namespace, hr.Name, hr, hk, appliedChart(hr.Status.LastAttemptedRevision, oci))
+	hk, hrOK := flux.KindByID("helmreleases")
+	hrOK = hrOK && s.State(hk.ID).Synced
+	var hrs map[string]*helmv2.HelmRelease
+	if hrOK {
+		hrs, _ = s.helmReleases(ctx)
+		for _, key := range slices.Sorted(maps.Keys(hrs)) {
+			hr := hrs[key]
+			r := hr.Spec.ChartRef
+			if r == nil || r.Kind != sourcev1.OCIRepositoryKind || r.Name != oci.Name || cmp.Or(r.Namespace, hr.Namespace) != oci.Namespace {
+				continue
 			}
+			check("HelmRelease", hr.Namespace, hr.Name, hr, hk, appliedChart(hr.Status.LastAttemptedRevision, oci), "")
 		}
 	}
 	if kk, ok := flux.KindByID("kustomizations"); ok && s.State(kk.ID).Synced {
-		var kss kustomizev1.KustomizationList
-		if s.reader.List(ctx, &kss) == nil {
-			for i := range kss.Items {
-				ks := &kss.Items[i]
-				r := ks.Spec.SourceRef
-				if r.Kind != sourcev1.OCIRepositoryKind || r.Name != oci.Name || cmp.Or(r.Namespace, ks.Namespace) != oci.Namespace {
+		kss, _ := s.kustomizations(ctx)
+		for _, ks := range kss {
+			r := ks.Spec.SourceRef
+			if r.Kind != sourcev1.OCIRepositoryKind || r.Name != oci.Name || cmp.Or(r.Namespace, ks.Namespace) != oci.Namespace {
+				continue
+			}
+			applied := ks.Status.LastAppliedRevision == rev
+			check("Kustomization", ks.Namespace, ks.Name, ks, kk, applied, "")
+			// Until the Kustomization has applied this revision, its
+			// HelmReleases still run the previous one: it is pending already.
+			if !applied || !hrOK || ks.Status.Inventory == nil {
+				continue
+			}
+			via := "Kustomization " + ks.Namespace + "/" + ks.Name
+			for _, e := range ks.Status.Inventory.Entries {
+				ie, ok := flux.ParseInventoryID(e.ID)
+				if !ok || ie.Kind != helmv2.HelmReleaseKind || ie.Group != helmv2.GroupVersion.Group {
 					continue
 				}
-				check("Kustomization", ks.Namespace, ks.Name, ks, kk, ks.Status.LastAppliedRevision == rev)
+				hr := hrs[ie.Namespace+"/"+ie.Name]
+				if hr == nil {
+					rs.Pending = append(rs.Pending, "HelmRelease "+ie.Namespace+"/"+ie.Name+" (applied by "+via+", not found yet)")
+					continue
+				}
+				// The Kustomization may have changed the HelmRelease's spec:
+				// until helm-controller has acted on it, it is rolling out.
+				check("HelmRelease", hr.Namespace, hr.Name, hr, hk, hr.Status.ObservedGeneration >= hr.Generation, via)
 			}
 		}
 	}
 	slices.Sort(rs.Pending)
+}
+
+// remoteObject reports whether a Flux object applies to another cluster
+// through spec.kubeConfig.
+func remoteObject(obj client.Object) bool {
+	switch o := obj.(type) {
+	case *helmv2.HelmRelease:
+		return o.Spec.KubeConfig != nil
+	case *kustomizev1.Kustomization:
+		return o.Spec.KubeConfig != nil
+	}
+	return false
+}
+
+// passListKey names one memoized list of one store.
+type passListKey struct {
+	s    *Store
+	kind string
+}
+
+// helmReleases lists the HelmReleases by namespace/name, once per pass
+// cache (see WithPassCache). The objects may be the informer cache's own:
+// read them, never modify them.
+func (s *Store) helmReleases(ctx context.Context) (map[string]*helmv2.HelmRelease, error) {
+	return Memo(ctx, passListKey{s, "helmreleases"}, func() (map[string]*helmv2.HelmRelease, error) {
+		var list helmv2.HelmReleaseList
+		if err := s.reader.List(ctx, &list, client.UnsafeDisableDeepCopy); err != nil {
+			return nil, err
+		}
+		out := make(map[string]*helmv2.HelmRelease, len(list.Items))
+		for i := range list.Items {
+			hr := &list.Items[i]
+			out[hr.Namespace+"/"+hr.Name] = hr
+		}
+		return out, nil
+	})
+}
+
+// kustomizations lists the Kustomizations, once per pass cache. As with
+// helmReleases, the objects must not be modified.
+func (s *Store) kustomizations(ctx context.Context) ([]*kustomizev1.Kustomization, error) {
+	return Memo(ctx, passListKey{s, "kustomizations"}, func() ([]*kustomizev1.Kustomization, error) {
+		var list kustomizev1.KustomizationList
+		if err := s.reader.List(ctx, &list, client.UnsafeDisableDeepCopy); err != nil {
+			return nil, err
+		}
+		out := make([]*kustomizev1.Kustomization, len(list.Items))
+		for i := range list.Items {
+			out[i] = &list.Items[i]
+		}
+		return out, nil
+	})
 }
 
 // appliedChart reports whether a HelmRelease taking its chart from oci

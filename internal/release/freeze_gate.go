@@ -651,7 +651,7 @@ func (s *Service) reconcileOneFreezeGate(
 			return fmt.Sprintf("waiting for the rollout of %s in %s to be verified", r.Shown(), r.Cluster)
 		}
 	}
-	if s.Clusters.FreezeOf(toCl.Config.Name).Covers(toInfo.Namespace) {
+	if s.freezeOf(ctx, toCl.Config.Name).Covers(toInfo.Namespace) {
 		return fmt.Sprintf("%s is frozen; %s waits for the freeze to end", toCl.Config.Name, shown)
 	}
 
@@ -730,4 +730,14 @@ func (s *Service) reconcileOneFreezeGate(
 		return fmt.Sprintf("releasing (proven by %s in %s)", flux.ShortRevision(srcInfo.Digest), srcCluster)
 	}
 	return fmt.Sprintf("releasing %s (proven in %s)", shown, srcCluster)
+}
+
+type freezeMemoKey string
+
+// freezeOf is the freeze state of a cluster, read once per pass cache.
+func (s *Service) freezeOf(ctx context.Context, clusterName string) cluster.FreezeState {
+	fs, _ := store.Memo(ctx, freezeMemoKey(clusterName), func() (cluster.FreezeState, error) {
+		return s.Clusters.FreezeOf(clusterName), nil
+	})
+	return fs
 }
