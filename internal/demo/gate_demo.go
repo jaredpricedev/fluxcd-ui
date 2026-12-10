@@ -85,6 +85,16 @@ type gateApp struct {
 	FailSites                   []string // workload clusters where the backup's build fails
 	FailMsg                     string
 	Approval                    bool
+	// Sites are the workload clusters the app runs on, the same in both
+	// environments (dev1 and dev2 mirror each other); none means all.
+	Sites []string
+}
+
+func (a gateApp) sites() []string {
+	if len(a.Sites) == 0 {
+		return gateSites
+	}
+	return a.Sites
 }
 
 func (a gateApp) variant(env string) string { return a.Name + "-" + a.Ver + "-" + env }
@@ -285,7 +295,7 @@ func gateClusterObjs(env string, spec gateFleet) []client.Object {
 			gateChartObj(a.configSource(), a.Name+"-config", "1.0.0", a.Name+"-shared", 30*24*time.Hour),
 			gateKSObj(env, "", a, rev, age, ""),
 		)
-		for _, site := range gateSites {
+		for _, site := range a.sites() {
 			fail := ""
 			if !primary && slices.Contains(a.FailSites, site) {
 				fail = a.FailMsg
@@ -352,6 +362,12 @@ func gateDemoFleet() gateFleet {
 	gitlab.Commit, gitlab.BackupCommit, gitlab.Approval = "f7b90c4", "f7b90c4", true
 	keycloak := app("keycloak", "1.0.0", "24.2.0", 10*time.Second)
 	keycloak.Commit, keycloak.BackupCommit, keycloak.Approval = "e2a41b8", "e2a41b8", true
+	// Not every app runs on every workload cluster: gitlab runs on one,
+	// a few on some. Each environment places them the same way.
+	gitlab.Sites = []string{"central"}
+	keycloak.Sites = []string{"central", "east"}
+	notifications.Sites = []string{"east", "west", "north"}
+	checkout.Sites = []string{"east", "west", "north", "south"}
 	return gateFleet{
 		Apps:         []gateApp{notifications, payments, orders, checkout, inventory, gitlab, keycloak},
 		GroupSources: 3,

@@ -194,7 +194,7 @@ When CI builds a separate OCI artifact per environment (baking its values into e
 
 The layout it is made for, as kmbldr produces it on each management cluster:
 
-- a **variant source** per app and environment, `OCIRepository <app>-<ver>-<env>` following tag `<ver>-<env>` (`payments-2.0.0-dev1` on `2.0.0-dev1`), applied by one **Kustomization per workload cluster** (`payments-dev1-east`, … with no `kubeConfig`) plus `<app>-shared`;
+- a **variant source** per app and environment, `OCIRepository <app>-<ver>-<env>` following tag `<ver>-<env>` (`payments-2.0.0-dev1` on `2.0.0-dev1`), applied by one **Kustomization per workload cluster the app runs on** (`payments-dev1-east`, … with no `kubeConfig`). Not every app runs on every workload cluster (gitlab may run on one), and the backup and primary environments mirror each other;
 - those Kustomizations create **HelmReleases in `cluster-<name>` namespaces** that carry `spec.kubeConfig` (a Secret named `kubeconfig` in each) and take their chart from **chart sources** `<app>-app-<chart version>` and `<app>-config-1.0.0` through a cross-namespace `chartRef`.
 
 fluxcd-ui folds all of these into one app (`payments`), shows the workload clusters the HelmReleases deploy to, and pairs the backup and primary variants (`payments-2.0.0-dev2` → `payments-2.0.0-dev1`) into one lane.

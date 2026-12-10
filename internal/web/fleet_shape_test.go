@@ -124,8 +124,11 @@ func TestFleetTakesTargetsFromHelmReleases(t *testing.T) {
 			if !tg.Declared {
 				t.Errorf("%s: target %q (key %q) was not matched to its declared workload", fc.Info.Name, tg.Name, tg.Key)
 			}
-			if len(tg.Apps) != 14 {
-				t.Errorf("%s → %s: %d deployments, want 14 (7 apps × 2 HelmReleases)", fc.Info.Name, tg.Name, len(tg.Apps))
+			// Not every app runs everywhere, and dev1 mirrors dev2.
+			site := strings.TrimPrefix(tg.Name, fc.Info.Name+"-")
+			want := map[string]int{"east": 6, "west": 5, "north": 5, "south": 4, "central": 5}[site]
+			if len(tg.Apps) != 2*want {
+				t.Errorf("%s → %s: %d deployments, want %d (%d apps × 2 HelmReleases)", fc.Info.Name, tg.Name, len(tg.Apps), 2*want, want)
 			}
 			names = append(names, tg.Name)
 		}
@@ -135,6 +138,20 @@ func TestFleetTakesTargetsFromHelmReleases(t *testing.T) {
 	}
 	if f.Workloads != 10 {
 		t.Errorf("workloads = %d, want 10", f.Workloads)
+	}
+
+	// gitlab runs on one workload cluster, the same one in each environment.
+	g, _ := f.App("gitlab")
+	for _, col := range g.Columns {
+		var targets []string
+		for _, d := range col.Deps {
+			targets = append(targets, d.TargetName)
+		}
+		slices.Sort(targets)
+		targets = slices.Compact(targets)
+		if len(col.Delivery) != 2 || len(col.Deps) != 2 || !slices.Equal(targets, []string{col.Cluster.Name + "-central"}) {
+			t.Errorf("gitlab in %s: %d delivery, %d deployments on %v; want 2, 2 on %s-central", col.Cluster.Name, len(col.Delivery), len(col.Deps), targets, col.Cluster.Name)
+		}
 	}
 }
 
@@ -184,6 +201,11 @@ func TestPairedVariantsMakeOneLane(t *testing.T) {
 	}
 	if l.Row.HasDrift {
 		t.Errorf("paired row drifts: 2.0.0-dev2 and 2.0.0-dev1 are one stream")
+	}
+
+	// An app on one workload cluster: each stage targets just that one.
+	if g := byApp["gitlab"]; len(g) != 1 || len(g[0].Stages) != 2 || len(g[0].Stages[0].Targets) != 1 || len(g[0].Stages[1].Targets) != 1 {
+		t.Errorf("gitlab lanes = %+v, want one lane targeting one workload cluster per stage", g)
 	}
 }
 
