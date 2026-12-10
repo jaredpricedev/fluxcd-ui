@@ -199,8 +199,12 @@ func (p *Policy) Normalize() error {
 				if st.FreezeGate.FetchTimeout.Duration <= 0 {
 					st.FreezeGate.FetchTimeout.Duration = 2 * time.Minute
 				}
-				// Overwritten tags have no previous tag to roll back to;
-				// re-holding and alerting is the safe default.
+				// An overwritten tag has no previous tag to roll back to:
+				// a rollback pins the build before by digest, which the
+				// registry must still serve once it lost its tag. Not every
+				// registry keeps untagged manifests, so it is opt-in
+				// (verify.rollback: true); re-holding and alerting is the
+				// default.
 				if st.Verify.Rollback == nil {
 					st.Verify.Rollback = new(false)
 				}

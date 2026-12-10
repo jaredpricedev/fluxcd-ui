@@ -245,6 +245,23 @@ func (s *Store) PatchOCIRef(ctx context.Context, namespace, name, tag, semverExp
 	return s.patch(ctx, ObjectRef{Kind: sourcev1.OCIRepositoryKind, Namespace: namespace, Name: name}, patch)
 }
 
+// PinOCIDigest sets an OCIRepository's spec.ref.digest, which
+// source-controller fetches in place of its tag, or removes it when digest
+// is "". The tag stays, so removing the pin follows the tag again. The
+// field is not one a Kustomization applying the object sets, so its next
+// apply leaves the pin alone.
+func (s *Store) PinOCIDigest(ctx context.Context, namespace, name, digest string) error {
+	var d any
+	if digest != "" {
+		d = digest
+	}
+	patch, err := json.Marshal(map[string]any{"spec": map[string]any{"ref": map[string]any{"digest": d}}})
+	if err != nil {
+		return err
+	}
+	return s.patch(ctx, ObjectRef{Kind: sourcev1.OCIRepositoryKind, Namespace: namespace, Name: name}, patch)
+}
+
 // PatchHelmReleaseChartVersion updates a HelmRelease's spec.chart.spec.version
 // and triggers an immediate reconciliation.
 func (s *Store) PatchHelmReleaseChartVersion(ctx context.Context, namespace, name, version string) error {

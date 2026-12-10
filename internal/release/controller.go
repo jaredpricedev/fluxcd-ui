@@ -16,6 +16,7 @@ import (
 	"github.com/jaredpricedev/fluxcd-ui/internal/audit"
 	"github.com/jaredpricedev/fluxcd-ui/internal/authz"
 	"github.com/jaredpricedev/fluxcd-ui/internal/cluster"
+	"github.com/jaredpricedev/fluxcd-ui/internal/flux"
 	"github.com/jaredpricedev/fluxcd-ui/internal/promote"
 	"github.com/jaredpricedev/fluxcd-ui/internal/state"
 	"github.com/jaredpricedev/fluxcd-ui/internal/store"
@@ -301,7 +302,10 @@ func (s *Service) startRollout(ctx context.Context, d Deployment, plan *promote.
 		Timeout:      cmp.Or(v.Timeout.Duration, defaultVerify.Timeout.Duration),
 		HealthyFor:   cmp.Or(v.HealthyFor.Duration, defaultVerify.HealthyFor.Duration),
 		FailureGrace: cmp.Or(v.FailureGrace.Duration, defaultVerify.FailureGrace.Duration),
-		Rollback:     inPipeline && v.RollbackEnabled() && rollbackOf == "" && plan.ToVersion != "" && d.Mode != ModeFreezeGate,
+		// A freeze-gated source rolls back to the digest it ran before
+		// (its tag names the failed build), so it needs that digest.
+		Rollback: inPipeline && v.RollbackEnabled() && rollbackOf == "" && plan.ToVersion != "" &&
+			(d.Mode != ModeFreezeGate || plan.ToDigest != ""),
 		RollbackOf:   rollbackOf,
 		Message:      "waiting for " + d.Cluster + " to apply " + d.Shown(),
 	}
@@ -498,18 +502,25 @@ func (s *Service) fail(ctx context.Context, r Rollout, why string) {
 
 // rollback restores the version a cluster ran before r.
 func (s *Service) rollback(ctx context.Context, r Rollout) (string, error) {
-	plan, err := s.Exec.PlanVersion(ctx, r.KindID, r.Namespace, r.Name, r.Cluster, r.Cluster, r.PreviousVersion, r.PreviousDigest)
-	if err != nil {
-		return "", err
-	}
-	plan.FromLabel = r.PreviousShown()
-	mode := r.Mode
-	if mode == ModeGitPR && plan.GitRepo == "" {
-		mode = ModeClusterPatch
-	}
 	by := "fluxcd-ui (rollback of " + r.Shown() + ")"
-	// A rollback restores service, so it is made even in a freeze.
-	detail, err := s.Exec.Execute(ctx, plan, mode, by, true)
+	mode := r.Mode
+	var plan *promote.Plan
+	var detail string
+	var err error
+	if mode == ModeFreezeGate {
+		plan, detail, err = s.rollbackGate(ctx, r, by)
+	} else {
+		plan, err = s.Exec.PlanVersion(ctx, r.KindID, r.Namespace, r.Name, r.Cluster, r.Cluster, r.PreviousVersion, r.PreviousDigest)
+		if err != nil {
+			return "", err
+		}
+		plan.FromLabel = r.PreviousShown()
+		if mode == ModeGitPR && plan.GitRepo == "" {
+			mode = ModeClusterPatch
+		}
+		// A rollback restores service, so it is made even in a freeze.
+		detail, err = s.Exec.Execute(ctx, plan, mode, by, true)
+	}
 	if err != nil {
 		s.audit("fluxcd-ui", nil, r.Cluster, "rollback", r.Target(), r.Shown()+" -> "+r.PreviousShown(), audit.StatusError, err)
 		return "", err
@@ -523,6 +534,63 @@ func (s *Service) rollback(ctx context.Context, r Rollout) (string, error) {
 	d := s.record(ctx, plan, mode, TriggerRollback, by)
 	s.startRollout(ctx, d, plan, r.ID)
 	return detail, nil
+}
+
+// rollbackGate restores the build a freeze-gated OCIRepository ran before
+// the one that failed. Its tag names the failed build now, so the build
+// before it is pinned by digest (spec.ref.digest, which source-controller
+// fetches in place of the tag); the gate opens to fetch it once and holds
+// again, as for a release. The pin stays until the next release, which
+// follows the tag again. The registry must still serve the build that lost
+// its tag: one that deletes untagged manifests leaves nothing to fetch, and
+// the gate holds on the failed build when the fetch times out.
+func (s *Service) rollbackGate(ctx context.Context, r Rollout, by string) (*promote.Plan, string, error) {
+	if r.PreviousDigest == "" {
+		return nil, "", errors.New("the build before is not known by digest")
+	}
+	cl, ok := s.Clusters.Get(r.Cluster)
+	if !ok || cl.Store == nil {
+		return nil, "", fmt.Errorf("cluster %q unavailable", r.Cluster)
+	}
+	info, err := cl.Store.OCIRepo(ctx, r.Namespace, r.Name)
+	if err != nil {
+		return nil, "", err
+	}
+	fetch := 2 * time.Minute
+	if ref, ok := s.StageOf(ctx, r.KindID, r.Kind, r.Namespace, r.Name, r.Cluster); ok {
+		fetch = cmp.Or(ref.Stage().FreezeGate.FetchTimeout.Duration, fetch)
+	}
+	if err := cl.Store.PinOCIDigest(ctx, r.Namespace, r.Name, r.PreviousDigest); err != nil {
+		return nil, "", fmt.Errorf("pinning %s: %w", flux.ShortRevision(r.PreviousDigest), err)
+	}
+	now := s.now().UTC()
+	hold := &store.GateHoldState{
+		State:          store.GateStateReleasing,
+		PreviousDigest: info.Digest,
+		TargetDigest:   r.PreviousDigest,
+		StartedAt:      now,
+		Deadline:       now.Add(fetch),
+		By:             by,
+	}
+	if h := info.GateHold; h != nil {
+		hold.Pipeline, hold.SourceCluster, hold.SourceObject = h.Pipeline, h.SourceCluster, h.SourceObject
+	}
+	// A rollback restores service, so it is made even in a freeze.
+	if err := cl.Store.SetGateHold(ctx, r.Namespace, r.Name, hold, false); err != nil {
+		return nil, "", fmt.Errorf("opening the gate: %w", err)
+	}
+	ref := store.ObjectRef{Kind: r.Kind, Namespace: r.Namespace, Name: r.Name}
+	_ = cl.Store.RequestReconcile(ctx, []store.ObjectRef{ref})
+	plan := &promote.Plan{
+		KindID: r.KindID, Kind: r.Kind, Namespace: r.Namespace, Name: r.Name,
+		FromCluster: r.Cluster, ToCluster: r.Cluster, ToTier: r.Tier,
+		FromVersion: r.PreviousVersion, FromDigest: r.PreviousDigest, FromLabel: r.PreviousShown(),
+		ToVersion: r.Version, ToDigest: r.Digest, ToLabel: r.Shown(),
+		PendingDigest: r.PreviousDigest,
+	}
+	detail := fmt.Sprintf("Pinned %s in %s to %s and opened the gate to fetch it (it re-holds once fetched; the next release removes the pin)",
+		ref, r.Cluster, flux.ShortRevision(r.PreviousDigest))
+	return plan, detail, nil
 }
 
 // autoPromote promotes every version that passed a pipeline stage into the

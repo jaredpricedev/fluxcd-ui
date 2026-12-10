@@ -378,6 +378,9 @@ func (s *Service) reconcileFreezeGates(ctx context.Context, activeStages, active
 					auto = v
 				}
 				msg := s.reconcileOneFreezeGate(ctx, toCl, toInfo, ref, srcCluster, srcStage, srcName, auto, rollouts, requests, records[sk], activeCandidates)
+				if toInfo.PinnedDigest != "" && toInfo.Suspended {
+					msg += fmt.Sprintf(" · rolled back: pinned to %s until the next release", flux.ShortRevision(toInfo.PinnedDigest))
+				}
 				s.setStatus(objKey, st.Cluster, StageStatus{Pipeline: ref.Pipeline.Name, Auto: auto, Message: msg})
 			}
 		}

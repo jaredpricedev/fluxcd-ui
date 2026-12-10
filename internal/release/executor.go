@@ -140,6 +140,16 @@ func (e *Executor) Execute(ctx context.Context, plan *promote.Plan, mode, user s
 			Deadline:       now.Add(fetchTimeout),
 			By:             user,
 		}
+		// A rollback pinned the build before a failed one by digest; a
+		// release follows the tag again, so the pin goes first (while the
+		// source is still suspended).
+		unpinned := ""
+		if toInfo.PinnedDigest != "" {
+			if err := toCl.Store.PinOCIDigest(ctx, plan.Namespace, plan.Name, ""); err != nil {
+				return "", fmt.Errorf("removing the rollback pin of %s in %s: %w", ref, plan.ToCluster, err)
+			}
+			unpinned = "; removed the rollback pin to " + flux.ShortRevision(toInfo.PinnedDigest)
+		}
 		if err := toCl.Store.SetGateHold(ctx, plan.Namespace, plan.Name, hold, false); err != nil {
 			return "", fmt.Errorf("releasing freeze-gate on %s in %s: %w", ref, plan.ToCluster, err)
 		}
@@ -152,6 +162,7 @@ func (e *Executor) Execute(ctx context.Context, plan *promote.Plan, mode, user s
 		default:
 			detail = fmt.Sprintf("Released freeze-gate on %s in %s (manual break-glass release — upstream %s unavailable; will re-hold automatically)", ref, plan.ToCluster, plan.FromCluster)
 		}
+		detail += unpinned
 	default:
 		return "", fmt.Errorf("unknown promotion mode %q", mode)
 	}

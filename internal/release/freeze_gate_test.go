@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -682,5 +683,197 @@ func TestPolicyWarnsWhenBuildSkewReachesSoak(t *testing.T) {
 	p.Pipelines[0].Stages[1].Soak = dur(30 * time.Minute)
 	if w := p.Warnings(); len(w) != 0 {
 		t.Fatalf("Warnings() with soak 30m = %q", w)
+	}
+}
+
+// A5: with verify.rollback on, a build that fails verification behind a
+// freeze-gate is rolled back. Its tag names the failed build now, so the
+// build before is pinned by digest, fetched once and held again; the next
+// release removes the pin and follows the tag.
+func TestFreezeGateRollbackPinsPreviousBuild(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
+
+	var regMu sync.Mutex
+	regDigest, regRev, regCreated := "sha256:primary-v1", "commit-1", now.Add(-time.Hour)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		regMu.Lock()
+		d, rev, cr := regDigest, regRev, regCreated
+		regMu.Unlock()
+		w.Header().Set("Docker-Content-Digest", d)
+		w.Header().Set("Last-Modified", cr.UTC().Format(http.TimeFormat))
+		if r.Method == http.MethodHead {
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"schemaVersion": 2, "annotations": map[string]string{"org.opencontainers.image.revision": rev}})
+	}))
+	defer srv.Close()
+	push := func(digest, rev string) {
+		regMu.Lock()
+		regDigest, regRev, regCreated = digest, rev, now
+		regMu.Unlock()
+	}
+	ociURL := "oci://" + strings.TrimPrefix(srv.URL, "http://") + "/org/app-primary"
+
+	mgr, backup, primary := newGateFixture(t,
+		[]client.Object{
+			gateOCI("app-backup", "oci://reg/org/app-backup", "1.0.0", "sha256:backup-v1", "commit-1", now.Add(-time.Hour)),
+			gateKS("app-backup", "app-backup", "1.0.0@sha256:backup-v1", now.Add(-time.Hour)),
+		},
+		[]client.Object{
+			gateOCI("app-primary", ociURL, "1.0.0", "sha256:primary-v1", "commit-1", now.Add(-time.Hour)),
+			gateKS("app-primary", "app-primary", "1.0.0@sha256:primary-v1", now.Add(-time.Hour)),
+		},
+	)
+	policy := &release.Policy{Pipelines: []release.Pipeline{{
+		Name:  "per-cluster",
+		Match: release.Match{Kinds: []string{"OCIRepository"}},
+		Stages: []release.Stage{
+			{Cluster: "backup", Verify: release.Verify{Disabled: true}},
+			{
+				Cluster: "primary", AutoPromote: true, Soak: dur(10 * time.Minute), Mode: release.ModeFreezeGate,
+				FreezeGate: release.FreezeGate{SourceSuffix: "-backup", TargetSuffix: "-primary", BuildSkew: dur(5 * time.Minute), FetchTimeout: dur(2 * time.Minute)},
+				Verify:     release.Verify{Rollback: new(true), HealthyFor: dur(2 * time.Minute), FailureGrace: dur(time.Minute), Timeout: dur(10 * time.Minute)},
+			},
+		},
+	}}}
+	if err := policy.Normalize(); err != nil {
+		t.Fatal(err)
+	}
+	svc := release.NewService(policy, mgr, &release.Executor{Clusters: mgr, OCI: promote.NewOCIPromoter(promote.OCIConfig{Insecure: true})}, state.NewMemory(), audit.New(50, nil), slog.New(slog.DiscardHandler))
+	svc.SetClock(func() time.Time { return now })
+
+	// The backup builds and pulls a commit; the primary's controller fetches
+	// what the gate lets through; the Kustomizations apply it.
+	setArtifact := func(c client.Client, name, rev, commit string) {
+		t.Helper()
+		o := &sourcev1.OCIRepository{}
+		if err := c.Get(ctx, client.ObjectKey{Namespace: "flux-system", Name: name}, o); err != nil {
+			t.Fatal(err)
+		}
+		o.Status.Artifact = &fluxmeta.Artifact{Revision: rev, LastUpdateTime: metav1.NewTime(now), Metadata: map[string]string{"org.opencontainers.image.revision": commit}}
+		if err := c.Update(ctx, o); err != nil {
+			t.Fatal(err)
+		}
+	}
+	apply := func(c client.Client, name, rev string, ready metav1.ConditionStatus, msg string) {
+		t.Helper()
+		ks := &kustomizev1.Kustomization{}
+		if err := c.Get(ctx, client.ObjectKey{Namespace: "flux-system", Name: name}, ks); err != nil {
+			t.Fatal(err)
+		}
+		ks.Status.LastAppliedRevision = rev
+		ks.Status.Conditions = []metav1.Condition{{Type: fluxmeta.ReadyCondition, Status: ready, Reason: "Reconciled", Message: msg, LastTransitionTime: metav1.NewTime(now)}}
+		if err := c.Update(ctx, ks); err != nil {
+			t.Fatal(err)
+		}
+	}
+	primaryOCI := func() *sourcev1.OCIRepository {
+		t.Helper()
+		o := &sourcev1.OCIRepository{}
+		if err := primary.client.Get(ctx, client.ObjectKey{Namespace: "flux-system", Name: "app-primary"}, o); err != nil {
+			t.Fatal(err)
+		}
+		return o
+	}
+	hold := func() *store.GateHoldState {
+		t.Helper()
+		info, err := primary.store.OCIRepo(ctx, "flux-system", "app-primary")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return info.GateHold
+	}
+	passAndRelease := func(digest, rev, commit string) {
+		t.Helper()
+		push(digest, commit)
+		setArtifact(backup.client, "app-backup", "1.0.0@sha256:backup-"+rev, commit)
+		apply(backup.client, "app-backup", "1.0.0@sha256:backup-"+rev, metav1.ConditionTrue, "")
+		now = now.Add(11 * time.Minute)
+		svc.Reconcile(ctx)
+		if h := hold(); h == nil || h.State != store.GateStateReleasing || h.TargetDigest != digest {
+			t.Fatalf("gate did not release %s: %+v", digest, h)
+		}
+	}
+
+	svc.Reconcile(ctx) // holds the primary
+
+	// v2 passes the backup and is released, fetched and re-held; the
+	// primary's Kustomization then fails on it.
+	passAndRelease("sha256:primary-v2", "v2", "commit-2")
+	if o := primaryOCI(); o.Spec.Reference.Digest != "" {
+		t.Fatalf("a plain release pinned %q", o.Spec.Reference.Digest)
+	}
+	setArtifact(primary.client, "app-primary", "1.0.0@sha256:primary-v2", "commit-2")
+	svc.Reconcile(ctx)
+	if h := hold(); h == nil || h.State != store.GateStateHeld {
+		t.Fatalf("not re-held after fetching v2: %+v", h)
+	}
+	apply(primary.client, "app-primary", "1.0.0@sha256:primary-v2", metav1.ConditionFalse, "health check failed: deployment/app not ready")
+	svc.Reconcile(ctx)
+	now = now.Add(2 * time.Minute) // past the failure grace
+	svc.Reconcile(ctx)
+
+	// Rolled back: v1 is pinned by digest under the same tag and the gate
+	// is open to fetch it.
+	o := primaryOCI()
+	if o.Spec.Reference.Digest != "sha256:primary-v1" || o.Spec.Reference.Tag != "1.0.0" || o.Spec.Suspend {
+		t.Fatalf("rollback: ref = %+v, suspended = %v; want v1 pinned under tag 1.0.0, gate open", o.Spec.Reference, o.Spec.Suspend)
+	}
+	if h := hold(); h == nil || h.State != store.GateStateReleasing || h.TargetDigest != "sha256:primary-v1" || h.PreviousDigest != "sha256:primary-v2" {
+		t.Fatalf("rollback hold = %+v", h)
+	}
+	ros, _ := svc.Rollouts.List(ctx)
+	var phases []string
+	for _, r := range ros {
+		phases = append(phases, r.Phase+" "+r.Digest)
+	}
+	if !slices.Contains(phases, release.PhaseRolledBack+" sha256:primary-v2") {
+		t.Fatalf("rollouts = %q, want v2 rolled back", phases)
+	}
+
+	// source-controller fetches v1: the gate holds again, the pin stays,
+	// and the status says so. The failed v2 stays blocked.
+	setArtifact(primary.client, "app-primary", "1.0.0@sha256:primary-v1", "commit-1")
+	apply(primary.client, "app-primary", "1.0.0@sha256:primary-v1", metav1.ConditionTrue, "")
+	svc.Reconcile(ctx)
+	if h := hold(); h == nil || h.State != store.GateStateHeld || !primaryOCI().Spec.Suspend {
+		t.Fatalf("not re-held after fetching v1: %+v", h)
+	}
+	now = now.Add(3 * time.Minute)
+	svc.Reconcile(ctx)
+	st, _ := svc.StageStatus("ocirepositories/flux-system/app-primary", "primary")
+	if !strings.Contains(st.Message, "pinned to sha256:primary-v1") {
+		t.Fatalf("status %q does not mention the pin", st.Message)
+	}
+	if o := primaryOCI(); o.Spec.Reference.Digest != "sha256:primary-v1" {
+		t.Fatalf("pin removed before the next release: %+v", o.Spec.Reference)
+	}
+
+	// The next build passes the backup: its release removes the pin.
+	passAndRelease("sha256:primary-v3", "v3", "commit-3")
+	if o := primaryOCI(); o.Spec.Reference.Digest != "" || o.Spec.Reference.Tag != "1.0.0" {
+		t.Fatalf("release kept the pin: %+v", o.Spec.Reference)
+	}
+}
+
+// A freeze-gate rollback needs the registry to keep the build that lost its
+// tag, so it is opt-in; other modes roll back by default.
+func TestFreezeGateRollbackIsOptIn(t *testing.T) {
+	p := &release.Policy{Pipelines: []release.Pipeline{{
+		Name: "p",
+		Stages: []release.Stage{
+			{Cluster: "backup"},
+			{Cluster: "primary", Mode: release.ModeFreezeGate, FreezeGate: release.FreezeGate{SourceSuffix: "-dev2", TargetSuffix: "-dev1"}},
+		},
+	}}}
+	if err := p.Normalize(); err != nil {
+		t.Fatal(err)
+	}
+	if !p.Pipelines[0].Stages[0].Verify.RollbackEnabled() {
+		t.Error("a cluster-patch stage should roll back by default")
+	}
+	if p.Pipelines[0].Stages[1].Verify.RollbackEnabled() {
+		t.Error("a freeze-gate stage should not roll back unless verify.rollback is true")
 	}
 }

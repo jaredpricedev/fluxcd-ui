@@ -142,6 +142,9 @@ type OCIRepoInfo struct {
 	Annotations      map[string]string
 	Labels           map[string]string
 	SuspendOwner     string // non-empty if a controller's managedFields owns spec.suspend
+	// PinnedDigest is spec.ref.digest: a freeze-gate rollback pins the
+	// build that ran before a failed one, as its tag names the failed one.
+	PinnedDigest string
 }
 
 // ParseGateHold decodes GateHoldAnnotation from annotations, returning nil if
@@ -218,6 +221,7 @@ func ociRepoInfo(oci *sourcev1.OCIRepository) OCIRepoInfo {
 	}
 	if oci.Spec.Reference != nil {
 		info.Tag = oci.Spec.Reference.Tag
+		info.PinnedDigest = oci.Spec.Reference.Digest
 	}
 	info.Version, info.Digest = SplitVersion(flux.OCIRevision(oci))
 	if oci.Status.Artifact != nil {
