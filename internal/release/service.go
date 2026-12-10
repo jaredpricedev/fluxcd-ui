@@ -447,6 +447,36 @@ func (s *Service) Cancel(ctx context.Context, reqID string, id authz.Identity) (
 // TryExecute makes an approved request's promotion when its gates allow,
 // and otherwise records what it waits for.
 func (s *Service) TryExecute(ctx context.Context, req Request) (Request, string, error) {
+	return s.tryExecute(ctx, req, nil)
+}
+
+// breakGlass is an admin's decision to make an approved promotion before
+// its gates (a freeze-gate's proof, a soak) allow it.
+type breakGlass struct {
+	by, reason string
+}
+
+// BreakGlass makes an approved request's promotion now, although its gates
+// (the backup's proof of a freeze-gate build, the soak) do not allow it yet.
+// It does not lift a freeze, nor release a build other than the one
+// approved. The caller checks that id may override gates; reason is
+// recorded with the promotion.
+func (s *Service) BreakGlass(ctx context.Context, reqID string, id authz.Identity, reason string) (Request, string, error) {
+	reason = strings.Join(strings.Fields(reason), " ")
+	if reason == "" {
+		return Request{}, "", errors.New("a break-glass release needs a reason")
+	}
+	req, err := s.Requests.Get(ctx, reqID)
+	if err != nil {
+		return req, "", err
+	}
+	if req.Status != RequestApproved {
+		return req, "", fmt.Errorf("request is %s: only an approved request can be released by break-glass", req.Status)
+	}
+	return s.tryExecute(ctx, req, &breakGlass{by: cmp.Or(id.User, "anonymous"), reason: reason})
+}
+
+func (s *Service) tryExecute(ctx context.Context, req Request, bg *breakGlass) (Request, string, error) {
 	if req.Status != RequestApproved {
 		return req, "", fmt.Errorf("request is %s", req.Status)
 	}
@@ -496,23 +526,31 @@ func (s *Service) TryExecute(ctx context.Context, req Request) (Request, string,
 	if plan.ToFrozen {
 		why := "waiting for the freeze on " + req.To + " to end"
 		_ = s.Requests.SetWaiting(ctx, req.ID, why)
+		if bg != nil {
+			return req, "", fmt.Errorf("%s is frozen: break-glass skips the soak and the backup's proof, not a freeze", req.To)
+		}
 		return req, "Approved; " + why + ".", nil
 	}
 	g := s.Gate(ctx, plan)
 	// A freeze-gate release waits, approved or not, until the backup proves
 	// the build and has soaked it: as the controller would release it.
-	if g.FreezeGate && !g.Ready() {
-		why := g.Blocker(req.Version, req.Shown(), req.From)
-		_ = s.Requests.SetWaiting(ctx, req.ID, why)
-		return req, "Approved; waiting: " + why + ".", nil
-	}
 	// Soak is judged while the source still runs the artifact: once it moved
 	// on (another version, or the same tag holding another digest), the
 	// artifact is the one the approvers approved, and is made.
-	if !g.FreezeGate && g.Soak() > 0 && g.SourceErr == nil && !g.sourceMoved(req.Version) && !g.SoakMet() {
-		why := g.SoakStatusLabel(req.Version, req.Shown(), req.From)
+	why, say := "", "Approved; "
+	switch {
+	case g.FreezeGate && !g.Ready():
+		why, say = g.Blocker(req.Version, req.Shown(), req.From), "Approved; waiting: "
+	case !g.FreezeGate && g.Soak() > 0 && g.SourceErr == nil && !g.sourceMoved(req.Version) && !g.SoakMet():
+		why = g.SoakStatusLabel(req.Version, req.Shown(), req.From)
+	}
+	note := ""
+	switch {
+	case why != "" && bg == nil:
 		_ = s.Requests.SetWaiting(ctx, req.ID, why)
-		return req, "Approved; " + why + ".", nil
+		return req, say + why + ".", nil
+	case why != "":
+		note = fmt.Sprintf("BREAK-GLASS by %s (%s; reason: %s): ", bg.by, why, bg.reason)
 	}
 
 	claimed, claimID, ok, err := s.Requests.Claim(ctx, req.ID)
@@ -534,6 +572,9 @@ func (s *Service) TryExecute(ctx context.Context, req Request) (Request, string,
 	req = claimed
 
 	by := fmt.Sprintf("%s (approved by %s)", req.RequestedBy, strings.Join(req.ApprovedBy(), ", "))
+	if note != "" {
+		by = fmt.Sprintf("%s (approved by %s; break-glass by %s)", req.RequestedBy, strings.Join(req.ApprovedBy(), ", "), bg.by)
+	}
 	detail, execErr := s.Exec.Execute(ctx, plan, req.Mode, by, false)
 	if execErr != nil {
 		req, err = s.Requests.finishClaimed(ctx, req.ID, claimID, execErr.Error(), true)
@@ -545,10 +586,15 @@ func (s *Service) TryExecute(ctx context.Context, req Request) (Request, string,
 		})
 		return req, "", errors.Join(fmt.Errorf("promotion failed: %w", execErr), err)
 	}
+	detail = note + detail
+	severity := "info"
+	if note != "" {
+		severity = "warning" // a release its gates did not allow yet: worth a look
+	}
 	req, err = s.Requests.finishClaimed(ctx, req.ID, claimID, detail, false)
 	s.audit(by, nil, req.To, "promote", req.Target(), "Approved request "+req.ID+": "+detail, audit.StatusOK, nil)
 	s.emit(Event{
-		Type: EventPromotion, Severity: "info",
+		Type: EventPromotion, Severity: severity,
 		Title: fmt.Sprintf("Promoted %s %s to %s", req.Name, req.Shown(), req.To), Text: "Approved request " + req.ID + ": "+detail,
 		Cluster: req.To, Tier: req.ToTier, Kind: req.Kind, Namespace: req.Namespace, Name: req.Name, Version: req.Version, By: by,
 	})

@@ -266,7 +266,7 @@
     <section class="card overflow-hidden scroll-mt-28" aria-label="Promotion requests" id="promotion-requests">
       <div class="card-head block">
         <h2 class="flex items-center gap-2 text-sm font-semibold">{{template "icon" "user"}}Promotion requests</h2>
-        <p class="text-xs text-slate-500">Promotions into stages that require approval. An approved request is made as soon as its soak time has passed and its target is not frozen.</p>
+        <p class="text-xs text-slate-500">Promotions into stages that require approval. An approved request is made as soon as its soak time has passed (for a freeze-gate, once the backup has proven and soaked the build) and its target is not frozen. An admin can release an approved request before then with break-glass.</p>
       </div>
       <ul class="divide-y divide-slate-100 dark:divide-slate-800">
         {{- range .}}
@@ -296,6 +296,13 @@
             {{- if .CanApprove}}<button type="submit" data-action hx-post="/promotions/requests/{{.ID}}/approve" class="rounded-lg bg-emerald-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-emerald-500">Approve</button>{{end}}
             {{- if .CanReject}}<button type="submit" data-action hx-post="/promotions/requests/{{.ID}}/reject" class="rounded-lg border border-red-300 bg-red-50 px-2.5 py-1 text-xs font-medium text-red-700 hover:bg-red-100 dark:border-red-500/30 dark:bg-red-500/10 dark:text-red-300">Reject</button>{{end}}
             {{- if .CanCancel}}<button type="submit" data-action hx-post="/promotions/requests/{{.ID}}/cancel" class="rounded-lg border border-slate-300 px-2.5 py-1 text-xs font-medium text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300">Cancel request</button>{{end}}
+          </form>
+          {{- end}}
+          {{- if .CanBreakGlass}}
+          <form class="flex w-full flex-wrap items-center gap-1.5 rounded-lg border border-rose-300 bg-rose-50 p-2 dark:border-rose-500/30 dark:bg-rose-500/10" hx-post="/promotions/requests/{{.ID}}/break-glass" hx-swap="none" data-request-break-glass>
+            <input name="reason" type="text" required maxlength="300" placeholder="Why it cannot wait (recorded in the audit log)" aria-label="Reason for the break-glass release"
+              class="min-w-64 flex-1 rounded-lg border border-rose-300 bg-white px-2 py-1 text-xs text-slate-900 placeholder:text-slate-400 dark:border-rose-500/40 dark:bg-slate-950 dark:text-slate-100">
+            <button type="submit" data-action class="rounded-lg bg-rose-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-rose-500">Break-glass: release now</button>
           </form>
           {{- end}}
         </li>

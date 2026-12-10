@@ -19,6 +19,7 @@ import (
 
 	"github.com/jaredpricedev/fluxcd-ui/internal/audit"
 	"github.com/jaredpricedev/fluxcd-ui/internal/authz"
+	"github.com/jaredpricedev/fluxcd-ui/internal/cluster"
 	"github.com/jaredpricedev/fluxcd-ui/internal/promote"
 	"github.com/jaredpricedev/fluxcd-ui/internal/release"
 	"github.com/jaredpricedev/fluxcd-ui/internal/state"
@@ -245,5 +246,60 @@ func TestFreezeGateApprovedReleaseWaitsForProof(t *testing.T) {
 	info, _ := k.primary.store.OCIRepo(ctx, "flux-system", "payments-2.0.0-dev1")
 	if got.Status != release.RequestExecuted || info.GateHold == nil || info.GateHold.State != store.GateStateReleasing {
 		t.Fatalf("proven and soaked, approved release not made: status %s result %q hold %+v", got.Status, got.Result, info.GateHold)
+	}
+}
+
+// Break-glass after approval: an admin releases an approved request that
+// waits for the backup's proof. It needs a reason, an approved request, and
+// does not get past a freeze; the release names who broke the glass and why.
+func TestFreezeGateApprovedRequestBreakGlass(t *testing.T) {
+	ctx := t.Context()
+	k := newKmbldrGate(t, true)
+	*k.now = k.now.Add(time.Minute)
+	k.push(ctx, t, "c2", false) // dev2 has not built the fix yet
+	plan, g := k.gate(ctx, t)
+	req, _, err := k.svc.Request(ctx, plan, release.ModeFreezeGate, g, authz.Identity{User: "dev"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	admin := authz.Identity{User: "ada", Groups: []string{"k8s-admins"}}
+	held := func() bool {
+		info, _ := k.primary.store.OCIRepo(ctx, "flux-system", "payments-2.0.0-dev1")
+		return info.Suspended && info.GateHold != nil && info.GateHold.State == store.GateStateHeld
+	}
+
+	if _, _, err := k.svc.BreakGlass(ctx, req.ID, admin, "dev1 is down"); err == nil || !strings.Contains(err.Error(), "only an approved request") || !held() {
+		t.Fatalf("break-glass before approval: err %v held %v", err, held())
+	}
+	if _, _, err := k.svc.Approve(ctx, req.ID, authz.Identity{User: "lead"}, "hotfix"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := k.svc.BreakGlass(ctx, req.ID, admin, " \n "); err == nil || !held() {
+		t.Fatalf("break-glass without a reason: err %v held %v", err, held())
+	}
+	if _, err := k.svc.Clusters.FreezeWith(ctx, "primary", cluster.FreezeOptions{Reason: "change freeze", By: "ops"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := k.svc.BreakGlass(ctx, req.ID, admin, "dev1 is down"); err == nil || !strings.Contains(err.Error(), "primary is frozen") || !held() {
+		t.Fatalf("break-glass in a freeze: err %v held %v", err, held())
+	}
+	if _, err := k.svc.Clusters.Unfreeze(ctx, "primary"); err != nil {
+		t.Fatal(err)
+	}
+
+	got, msg, err := k.svc.BreakGlass(ctx, req.ID, admin, "dev1 is down;\n the fix cannot wait for dev2")
+	if err != nil || got.Status != release.RequestExecuted || held() {
+		t.Fatalf("break-glass: status %s msg %q err %v held %v", got.Status, msg, err, held())
+	}
+	want := "BREAK-GLASS by ada (waiting for backup: primary commit c2 differs from backup commit c1; reason: dev1 is down; the fix cannot wait for dev2): Released freeze-gate"
+	if !strings.HasPrefix(msg, want) || !strings.HasPrefix(got.Result, want) {
+		t.Fatalf("break-glass note:\n msg    %q\n result %q\n want   %q…", msg, got.Result, want)
+	}
+	if info, _ := k.primary.store.OCIRepo(ctx, "flux-system", "payments-2.0.0-dev1"); info.GateHold.TargetDigest != "sha256:dev1-c2" {
+		t.Fatalf("released %q, want the approved sha256:dev1-c2", info.GateHold.TargetDigest)
+	}
+	entries := k.svc.Audit.List("primary", 3)
+	if len(entries) == 0 || !strings.Contains(entries[0].User, "break-glass by ada") || !strings.Contains(entries[0].Detail, "BREAK-GLASS by ada") {
+		t.Fatalf("audit: %+v", entries)
 	}
 }

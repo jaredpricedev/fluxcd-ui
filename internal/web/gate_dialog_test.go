@@ -8,8 +8,21 @@ import (
 
 	"github.com/jaredpricedev/fluxcd-ui/internal/authz"
 	"github.com/jaredpricedev/fluxcd-ui/internal/demo"
+	"github.com/jaredpricedev/fluxcd-ui/internal/release"
 	"github.com/jaredpricedev/fluxcd-ui/internal/store"
 )
+
+// releasedTo reports whether the primary's source is fetching digest, or was
+// already held again on it (the demo fetches at once).
+func releasedTo(t *testing.T, g *demo.GateDemo, name, digest string) bool {
+	t.Helper()
+	cl, _ := g.Manager.Get(demo.GatePrimary)
+	info, err := cl.Store.OCIRepo(t.Context(), "flux-system", name)
+	if err != nil || info.GateHold == nil {
+		return false
+	}
+	return info.Digest == digest || info.GateHold.State == store.GateStateReleasing && info.GateHold.TargetDigest == digest
+}
 
 // A fix kmbldr just pushed: dev2 pulled it after the build was made (its
 // registry dates nothing, so that proves it) but has not soaked it. The release dialog says so, lets an admin release it
@@ -67,17 +80,83 @@ func TestGateDialogBreakGlass(t *testing.T) {
 		}
 	}
 
+	plan, err := srv.opts.Release.Plan(ctx, "ocirepositories", "flux-system", name, "", demo.GatePrimary)
+	if err != nil || plan.PendingDigest == "" {
+		t.Fatalf("no build waiting: %v", err)
+	}
+	pending := plan.PendingDigest
 	res, body := doAsOIDC(srv, http.MethodPost, "/promotions/execute",
 		form(url.Values{"override_gates": {"1"}, "reason": {"checkout is down in dev1,\n fix c2 cannot wait"}}), fleetAdmin)
 	if res.StatusCode != http.StatusOK || !strings.Contains(body, "BREAK-GLASS (payments-2.0.0-dev2") ||
 		!strings.Contains(body, "reason: checkout is down in dev1, fix c2 cannot wait): Released freeze-gate") {
 		t.Fatalf("break-glass release: %d %s", res.StatusCode, body)
 	}
-	if held() {
-		t.Fatal("the break-glass release left the gate held")
+	if !releasedTo(t, g, name, pending) {
+		t.Fatalf("the break-glass release did not fetch the waiting build %s", pending)
 	}
 	entries := srv.opts.Audit.List(demo.GatePrimary, 5)
 	if len(entries) == 0 || entries[0].User != fleetAdmin.User || !strings.HasPrefix(entries[0].Detail, "BREAK-GLASS (") {
 		t.Fatalf("audit: %+v", entries)
+	}
+}
+
+// A request in an approval stage, approved, waits for dev2 to soak the
+// build: its card offers admins (and only them) a break-glass release with
+// a reason.
+func TestRequestBreakGlass(t *testing.T) {
+	srv, g := newGateTestServer(t, gateDemo)
+	ctx := t.Context()
+	if _, err := g.PushBuild(ctx, "gitlab"); err != nil {
+		t.Fatal(err)
+	}
+	srv.opts.Release.InvalidateHeadCache()
+	const name = "gitlab-1.0.0-dev1"
+	operator := authz.Identity{User: "olu", Groups: []string{"k8s-engineers"}}
+	form := url.Values{"kind": {"ocirepositories"}, "ns": {"flux-system"}, "name": {name}, "to": {demo.GatePrimary}, "mode": {"freeze-gate"}}.Encode()
+	if res, body := doAsOIDC(srv, http.MethodPost, "/promotions/execute", form, fleetAdmin); res.StatusCode != http.StatusAccepted {
+		t.Fatalf("request: %d %s", res.StatusCode, body)
+	}
+	reqs, _ := srv.opts.Release.Requests.List(ctx)
+	if len(reqs) != 1 {
+		t.Fatalf("requests: %+v", reqs)
+	}
+	id := reqs[0].ID
+	res, body := doAsOIDC(srv, http.MethodPost, "/promotions/requests/"+id+"/approve", "comment=ok", fleetAdmin)
+	if res.StatusCode != http.StatusOK || !strings.Contains(body, "Approved; waiting:") {
+		t.Fatalf("approve: %d %s", res.StatusCode, body)
+	}
+
+	_, body = doAsOIDC(srv, http.MethodGet, "/promotions", "", fleetAdmin)
+	assertContains(t, body, "data-request-break-glass", `hx-post="/promotions/requests/`+id+`/break-glass"`, "Break-glass: release now")
+	if _, body = doAsOIDC(srv, http.MethodGet, "/promotions", "", operator); strings.Contains(body, "data-request-break-glass") {
+		t.Fatal("an operator is offered break-glass on a request")
+	}
+
+	held := func() bool {
+		cl, _ := g.Manager.Get(demo.GatePrimary)
+		info, err := cl.Store.OCIRepo(ctx, "flux-system", name)
+		return err == nil && info.Suspended && info.GateHold != nil && info.GateHold.State == store.GateStateHeld
+	}
+	for _, c := range []struct {
+		who    authz.Identity
+		reason string
+		status int
+		want   string
+	}{
+		{operator, "fix", http.StatusForbidden, "Only admins may release an approved request before its gates allow it"},
+		{fleetAdmin, "", http.StatusBadRequest, "Give the reason for releasing now"},
+	} {
+		res, body := doAsOIDC(srv, http.MethodPost, "/promotions/requests/"+id+"/break-glass", url.Values{"reason": {c.reason}}.Encode(), c.who)
+		if res.StatusCode != c.status || !strings.Contains(body, c.want) || !held() {
+			t.Fatalf("%s %q: %d %s (held %v)", c.who.User, c.reason, res.StatusCode, body, held())
+		}
+	}
+	res, body = doAsOIDC(srv, http.MethodPost, "/promotions/requests/"+id+"/break-glass", "reason=gitlab+is+down+in+dev1", fleetAdmin)
+	if res.StatusCode != http.StatusOK || !strings.Contains(body, "BREAK-GLASS by ada (") || !strings.Contains(body, "reason: gitlab is down in dev1): Released freeze-gate") ||
+		!releasedTo(t, g, name, reqs[0].TargetDigest) {
+		t.Fatalf("break-glass: %d %s (released %v)", res.StatusCode, body, releasedTo(t, g, name, reqs[0].TargetDigest))
+	}
+	if got, _ := srv.opts.Release.Requests.Get(ctx, id); got.Status != release.RequestExecuted {
+		t.Fatalf("request is %s", got.Status)
 	}
 }

@@ -245,6 +245,9 @@ type requestView struct {
 	CanApprove bool
 	CanReject  bool
 	CanCancel  bool
+	// CanBreakGlass: the request is approved but waits for its gates (a
+	// freeze-gate's proof, a soak), and the user may release it now.
+	CanBreakGlass bool
 	// WhyNot explains to a would-be approver why they cannot approve.
 	WhyNot string
 }
@@ -537,6 +540,9 @@ func (s *Server) requestViews(r *http.Request, rel *release.Service) []requestVi
 			v.CanApprove = allowed && why == nil && !req.HasApproved(id.User) && req.Status == release.RequestPending
 			v.CanReject = allowed && why == nil
 			v.CanCancel = id.User != "" && id.User == req.RequestedBy
+			v.CanBreakGlass = req.Status == release.RequestApproved && req.Waiting != "" &&
+				(s.opts.Clusters == nil || !s.opts.Clusters.FreezeOf(req.To).Covers(req.Namespace)) &&
+				s.allowedCtx(ctx, r, authz.VerbOverrideGates, ref)
 		}
 		out = append(out, v)
 	}
@@ -582,6 +588,24 @@ func (s *Server) handleRequestAction(w http.ResponseWriter, r *http.Request) {
 	case "cancel":
 		_, err = rel.Cancel(r.Context(), reqID, id)
 		msg = "Cancelled the request."
+	case "break-glass":
+		// Releasing an approved promotion before its gates allow it is
+		// admins' alone, with a reason for the audit log.
+		if err := s.authorize(authCtx, id, authz.VerbOverrideGates, ref); err != nil {
+			s.recordAudit(r, req.To, "break-glass", ref.String(), "request "+req.ID+" ("+req.Waiting+")", audit.StatusDenied, err)
+			s.render(w, http.StatusForbidden, "toast", toast{Error: true, Message: "Only admins may release an approved request before its gates allow it: " + err.Error()})
+			return
+		}
+		if strings.TrimSpace(r.FormValue("reason")) == "" {
+			s.render(w, http.StatusBadRequest, "toast", toast{Error: true, Message: "Give the reason for releasing now: it goes in the audit log."})
+			return
+		}
+		var done release.Request
+		done, msg, err = rel.BreakGlass(r.Context(), reqID, id, r.FormValue("reason"))
+		if err == nil && done.Status != release.RequestExecuted {
+			// Its gates allowed it meanwhile, or it is still waiting: say so.
+			msg = cmp.Or(msg, "Request "+string(done.Status)+".")
+		}
 	default:
 		http.NotFound(w, r)
 		return
