@@ -237,6 +237,10 @@ type promotionsPage struct {
 	View         string // "" (lanes) or "matrix"
 	DemoPush     bool
 	DemoApps     []string
+	// TL is the release timeline, and Inspector what its selected app
+	// waits for.
+	TL        *timeline
+	Inspector *inspectorView
 }
 
 // requestView is a promotion request and what the viewer may do with it.
@@ -258,6 +262,9 @@ type requestView struct {
 }
 
 func (s *Server) buildPromotionsPage(r *http.Request) promotionsPage {
+	// The page judges every lane at once, like a pass of the controller:
+	// read each cluster's freeze and lists once.
+	r = r.WithContext(store.WithPassCache(r.Context()))
 	nav := s.buildNav(r, "promotions")
 	ref := store.ObjectRef{Kind: "OCIRepository", Namespace: "flux-system"}
 	pp := promotionsPage{
@@ -271,6 +278,11 @@ func (s *Server) buildPromotionsPage(r *http.Request) promotionsPage {
 	}
 	f := s.buildFleet(r.Context())
 	pp.Groups = s.groupLanes(s.buildLanes(r, pp.Matrix, f))
+	if rel := s.opts.Release; rel != nil {
+		pp.Requests = s.requestViews(r, rel)
+	}
+	pp.TL = s.buildTimeline(r, &pp)
+	pp.Inspector = s.inspector(r, pp.TL)
 	for _, ci := range pp.Matrix.Clusters {
 		if ci.Freeze.Active {
 			pp.Frozen++
@@ -286,7 +298,6 @@ func (s *Server) buildPromotionsPage(r *http.Request) promotionsPage {
 	}
 	if rel := s.opts.Release; rel != nil {
 		pp.Pipelines = rel.Policy.Pipelines
-		pp.Requests = s.requestViews(r, rel)
 		pp.Release = s.releaseSection(r, rel)
 		for _, rq := range pp.Requests {
 			if rq.Status.Open() {
@@ -302,7 +313,22 @@ func (s *Server) handlePromotions(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePromotionsFragment(w http.ResponseWriter, r *http.Request) {
-	s.render(w, http.StatusOK, "promotions-live", s.buildPromotionsPage(r))
+	pp := s.buildPromotionsPage(r)
+	if pp.Inspector != nil {
+		pp.Inspector.OOB = true
+	}
+	s.render(w, http.StatusOK, "promotions-live", pp)
+}
+
+// handleReleaseInspector renders what the timeline's selected app waits
+// for (?lane=).
+func (s *Server) handleReleaseInspector(w http.ResponseWriter, r *http.Request) {
+	pp := s.buildPromotionsPage(r)
+	if pp.Inspector == nil {
+		http.NotFound(w, r)
+		return
+	}
+	s.render(w, http.StatusOK, "release-inspector", pp.Inspector)
 }
 
 func (s *Server) handleDemoPush(w http.ResponseWriter, r *http.Request) {

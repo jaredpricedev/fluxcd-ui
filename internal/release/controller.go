@@ -65,6 +65,16 @@ var defaultVerify = Verify{
 	Rollback:     new(false),
 }
 
+// EffectiveHealthyFor is how long a promotion must stay healthy to pass.
+func (v Verify) EffectiveHealthyFor() time.Duration {
+	return cmp.Or(v.HealthyFor.Duration, defaultVerify.HealthyFor.Duration)
+}
+
+// EffectiveTimeout is how long a promotion has to become healthy.
+func (v Verify) EffectiveTimeout() time.Duration {
+	return cmp.Or(v.Timeout.Duration, defaultVerify.Timeout.Duration)
+}
+
 // pipelineBy is who the controller acts as for a pipeline.
 func pipelineBy(name string) string { return "pipeline:" + name }
 
@@ -94,6 +104,7 @@ type controllerState struct {
 	headCache     map[string]cachedHead
 	manifestCache map[string]promote.OCIManifestMeta
 	lastTick      time.Time
+	firstTick     time.Time // when this replica began running the controller
 }
 
 func stageKey(obj, clusterName string) string { return obj + "|" + clusterName }
@@ -227,6 +238,11 @@ func (s *Service) pruneControllerState(activeStages, activeObjects, activeCandid
 // promotes versions that passed a stage into the next one where the
 // pipeline promotes automatically. Only one replica (the leader) runs it.
 func (s *Service) Reconcile(ctx context.Context) {
+	s.ctl.mu.Lock()
+	if s.ctl.firstTick.IsZero() {
+		s.ctl.firstTick = s.now()
+	}
+	s.ctl.mu.Unlock()
 	s.Tick(ctx)
 	s.applyFreezeWindows(ctx)
 	// From here on each Kustomization and HelmRelease list, and each
@@ -247,6 +263,15 @@ func (s *Service) Reconcile(ctx context.Context) {
 	s.ctl.mu.Lock()
 	s.ctl.lastTick = s.now()
 	s.ctl.mu.Unlock()
+}
+
+// WatchingSince is when this replica began running the controller (zero
+// when it is not the leader). What it first saw soon after had no earlier
+// observer here unless its records were kept in the cluster.
+func (s *Service) WatchingSince() time.Time {
+	s.ctl.mu.Lock()
+	defer s.ctl.mu.Unlock()
+	return s.ctl.firstTick
 }
 
 // LastReconcile is when this replica last ran the controller (zero when it

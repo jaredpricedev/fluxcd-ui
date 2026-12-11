@@ -824,9 +824,24 @@
     }
   });
 
+  // The release timeline marks the app its inspector shows.
+  const syncTimeline = () => {
+    const lane = document.getElementById('release-inspector')?.dataset.lane;
+    document.querySelectorAll('[data-tl-app]').forEach((el) => el.toggleAttribute('data-selected', el.dataset.tlApp === lane));
+  };
+  syncTimeline();
+  document.addEventListener('htmx:oobAfterSwap', syncTimeline);
+  // The timeline's refresh brings the inspector with it: keep it on the
+  // app someone picked.
+  document.addEventListener('htmx:configRequest', (e) => {
+    const lane = document.getElementById('release-inspector')?.dataset.lane;
+    if (e.detail.elt.id === 'promotions-live' && lane) e.detail.parameters.lane = lane;
+  });
+
   document.addEventListener('htmx:afterSwap', () => {
     renderWatchlist();
     syncBulkBar();
+    syncTimeline();
   });
 
   // Toasts disappear on their own; errors stay longer.

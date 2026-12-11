@@ -61,6 +61,9 @@ func NewService(p *Policy, mgr *cluster.Manager, exec *Executor, st state.Store,
 	}
 }
 
+// Now is the service's clock.
+func (s *Service) Now() time.Time { return s.now() }
+
 // SetClock replaces the clock, for tests.
 func (s *Service) SetClock(now func() time.Time) {
 	s.now = now

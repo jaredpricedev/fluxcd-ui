@@ -131,7 +131,7 @@ spec:
 		FromCluster:      from,
 		ToCluster:        to,
 		ToTier:           toCl.Config.Tier,
-		ToFrozen:         s.Clusters.FreezeOf(to).Covers(ns) && !cluster.FreezeExempt(toInfo.Annotations),
+		ToFrozen:         s.freezeOf(ctx, to).Covers(ns) && !cluster.FreezeExempt(toInfo.Annotations),
 		OCIURL:           toInfo.URL,
 		FromVersion:      fromVer,
 		FromDigest:       fromDig,
@@ -236,6 +236,14 @@ func (s *Service) loadGateRecords(ctx context.Context) map[string]gateRecord {
 		doc = map[string]gateRecord{}
 	}
 	return doc
+}
+
+// GatePending is the build the controller last saw waiting in the registry
+// for the held OCIRepository objKey ("kindID/ns/name") in clusterName, and
+// when it first saw it: the gate dates a build with no build time by that.
+func (s *Service) GatePending(ctx context.Context, objKey, clusterName string) (digest string, since time.Time) {
+	rec := s.loadGateRecords(ctx)[stageKey(objKey, clusterName)]
+	return rec.ObservedPrimaryDigest, rec.ObservedPrimaryAt
 }
 
 func (s *Service) updateGateRecord(ctx context.Context, key string, fn func(*gateRecord)) {
