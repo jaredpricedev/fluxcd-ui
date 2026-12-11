@@ -158,7 +158,7 @@ func (s *Server) whyVerifying(w *whyView, d *tlData, objKey string, now time.Tim
 	}
 	w.Steps = append(w.Steps, whyStep{State: "now", Title: "Healthy for " + release.FormatDuration(ro.HealthyFor), Detail: detail})
 	if ro.Rollback {
-		w.Steps = append(w.Steps, whyStep{State: "todo", Title: "Rolled back to " + cmp.Or(ro.PreviousLabel, ro.PreviousVersion) + " if it fails"})
+		w.Steps = append(w.Steps, whyStep{State: "todo", Title: "Rolled back to " + tlLabel(ro.PreviousVersion, ro.PreviousDigest, ro.PreviousLabel) + " if it fails"})
 	}
 }
 
