@@ -2,6 +2,7 @@ package flux
 
 import (
 	"cmp"
+	"encoding/json"
 	"slices"
 	"strconv"
 	"strings"
@@ -41,6 +42,10 @@ func describeOCIRepository(o *sourcev1.OCIRepository) Detail {
 	d.Revision = OCIRevision(o)
 	d.Label = OCILabel(o)
 	d.HasArtifact = o.Status.Artifact != nil
+	if gh := parseGateHold(o.Annotations); gh.State == "held" || gh.State == "releasing" {
+		d.GateHold, d.GatePipeline = gh.State, gh.Pipeline
+		d.GateHeld = gh.State == "held" && o.Spec.Suspend && apimeta.IsStatusConditionTrue(o.Status.Conditions, meta.ReadyCondition)
+	}
 
 	var f fields
 	f.add("URL", o.Spec.URL)
@@ -430,6 +435,19 @@ func formatDuration(d time.Duration) string {
 		s = strings.TrimSuffix(s, "0m")
 	}
 	return s
+}
+
+// GateHoldAnnotation marks an OCIRepository a freeze-gate pipeline holds; it
+// carries the hold as JSON (see store.GateHoldState).
+const GateHoldAnnotation = "fluxcd-ui.jaredpricedev.io/gate-hold"
+
+// parseGateHold reads the state and pipeline of a gate hold: what the rows
+// need of it.
+func parseGateHold(annotations map[string]string) (gh struct{ State, Pipeline string }) {
+	if raw := annotations[GateHoldAnnotation]; raw != "" {
+		_ = json.Unmarshal([]byte(raw), &gh)
+	}
+	return gh
 }
 
 // OCILabel is a readable name of an OCIRepository's artifact, from the OCI

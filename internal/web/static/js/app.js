@@ -164,6 +164,14 @@
     if (!bar || !count) return;
     const checked = document.querySelectorAll('[data-bulk-item]:checked');
     count.textContent = String(checked.length);
+    // Resuming a source a freeze gate holds would defeat the gate: the
+    // server refuses it, so the bar does not offer it.
+    const resume = bar.querySelector('[data-bulk-action="resume"]');
+    if (resume) {
+      const held = Array.from(checked).some((el) => el.hasAttribute('data-gate-hold'));
+      resume.disabled = held;
+      resume.title = held ? 'A selected source is held by a freeze gate: use Release gate on Releases' : '';
+    }
     if (checked.length > 0) {
       bar.classList.remove('hidden');
       bar.classList.add('flex');

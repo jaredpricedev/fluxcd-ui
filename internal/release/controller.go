@@ -69,9 +69,9 @@ var defaultVerify = Verify{
 func pipelineBy(name string) string { return "pipeline:" + name }
 
 const (
-	stageStatusKey        = "release/stage-status"
-	stageStatusRefresh    = 5 * time.Second
-	leaderStaleThreshold  = 45 * time.Second
+	stageStatusKey       = "release/stage-status"
+	stageStatusRefresh   = 5 * time.Second
+	leaderStaleThreshold = 45 * time.Second
 )
 
 // StageStatus is what the controller last decided about promoting an
@@ -285,18 +285,11 @@ func (s *Service) startRollout(ctx context.Context, d Deployment, plan *promote.
 		})
 		return
 	}
-	rolloutDigest := d.Digest
-	if d.Mode == ModeFreezeGate {
-		// In per-cluster kmbldr builds, backup's digest differs from primary's;
-		// verify primary against primary's pending digest (or the newly fetched
-		// digest updated by finishGateRelease).
-		rolloutDigest = plan.PendingDigest
-	}
 	r := Rollout{
 		ID: d.ID, Started: d.Time,
 		KindID: d.KindID, Kind: d.Kind, Namespace: d.Namespace, Name: d.Name,
 		Cluster: d.Cluster, Tier: d.Tier, Pipeline: d.Pipeline,
-		Version: d.Version, Digest: rolloutDigest, PreviousVersion: plan.ToVersion, PreviousDigest: plan.ToDigest,
+		Version: d.Version, Digest: d.Digest, PreviousVersion: plan.ToVersion, PreviousDigest: plan.ToDigest,
 		Label: d.Label, PreviousLabel: labelOf(plan.ToVersion, plan.ToLabel),
 		Mode: d.Mode, Trigger: d.Trigger, By: d.By,
 		Timeout:      cmp.Or(v.Timeout.Duration, defaultVerify.Timeout.Duration),
@@ -306,8 +299,8 @@ func (s *Service) startRollout(ctx context.Context, d Deployment, plan *promote.
 		// (its tag names the failed build), so it needs that digest.
 		Rollback: inPipeline && v.RollbackEnabled() && rollbackOf == "" && plan.ToVersion != "" &&
 			(d.Mode != ModeFreezeGate || plan.ToDigest != ""),
-		RollbackOf:   rollbackOf,
-		Message:      "waiting for " + d.Cluster + " to apply " + d.Shown(),
+		RollbackOf: rollbackOf,
+		Message:    "waiting for " + d.Cluster + " to apply " + d.Shown(),
 	}
 	if err := s.Rollouts.Add(ctx, r); err != nil {
 		s.Log.Warn("recording rollout", "object", r.Object(), "cluster", r.Cluster, "err", err)

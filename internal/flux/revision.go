@@ -47,3 +47,29 @@ func isHex(s string) bool {
 	}
 	return true
 }
+
+// RevisionCommit is the commit an org.opencontainers.image.revision names:
+// what follows its last "@", without the "<algo>:" prefix. A build system
+// that stamps the environment's version as well ("2.0.0-dev1@sha1:abc",
+// "2.0.0-dev2@sha1:abc") still names one commit, "abc".
+func RevisionCommit(rev string) string {
+	rev = strings.TrimSpace(rev)
+	if i := strings.LastIndex(rev, "@"); i >= 0 {
+		rev = rev[i+1:]
+	}
+	if _, commit, ok := strings.Cut(rev, ":"); ok {
+		rev = commit
+	}
+	return rev
+}
+
+// SameCommit reports whether two image revisions name the same commit,
+// ignoring the version before "@", the algorithm and letter case. Revisions
+// that name no commit are compared whole.
+func SameCommit(a, b string) bool {
+	ca, cb := RevisionCommit(a), RevisionCommit(b)
+	if ca == "" || cb == "" {
+		return a == b
+	}
+	return strings.EqualFold(ca, cb)
+}

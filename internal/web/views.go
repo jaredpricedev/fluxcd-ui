@@ -358,7 +358,7 @@ func (s *Server) handlePromotePreview(w http.ResponseWriter, r *http.Request) {
 		}
 		data.CanPromote = s.opts.Actions && s.allowedCtx(ctx, r, verb, ref)
 		data.CanOverrideFreeze = data.CanPromote && plan.ToFrozen && !data.Gate.NeedsApproval() && s.allowedCtx(ctx, r, authz.VerbOverrideFreeze, ref)
-		data.CanOverrideGates = data.CanPromote && !data.Gate.NeedsApproval() && !data.Gate.Ready() && s.allowedCtx(ctx, r, authz.VerbOverrideGates, ref)
+		data.CanOverrideGates = data.CanPromote && !data.Gate.NeedsApproval() && !data.Gate.Ready() && !data.Gate.NothingToRelease() && s.allowedCtx(ctx, r, authz.VerbOverrideGates, ref)
 		if !plan.Offers(release.ModeFreezeGate) {
 			if err := rel.Exec.CheckDirectPatch(r.Context(), plan); err != nil {
 				errors.As(err, &data.DirectPatch)
@@ -410,6 +410,14 @@ func (s *Server) handlePromoteExecute(w http.ResponseWriter, r *http.Request) {
 	authCtx := authz.WithClusterTier(r.Context(), plan.ToTier)
 	ref := store.ObjectRef{Kind: plan.Kind, Namespace: ns, Name: name}
 	gate := rel.Gate(r.Context(), plan)
+
+	// Releasing a gate with nothing waiting would only fetch the build the
+	// primary already runs, then verify a build that never changed: refuse
+	// it before any request or break-glass, which cannot make it useful.
+	if gate.NothingToRelease() {
+		s.render(w, http.StatusConflict, "toast", toast{Error: true, Message: fmt.Sprintf("Nothing to release: %s already runs the build its tag holds (%s).", plan.ToCluster, plan.ToLabel)})
+		return
+	}
 
 	// A stage that requires approval turns the promotion into a request.
 	if gate.NeedsApproval() {
@@ -932,7 +940,7 @@ func (s *Server) handleBulkAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	authCtx := authz.WithClusterTier(r.Context(), info.Tier)
-	okCount, failCount := 0, 0
+	okCount, failCount, gated := 0, 0, 0
 	for _, raw := range items {
 		parts := strings.SplitN(raw, "/", 3)
 		if len(parts) != 3 {
@@ -954,7 +962,12 @@ func (s *Server) handleBulkAction(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		case "suspend", "resume":
-			if err = s.authorize(authCtx, id, authz.VerbSuspend, ref); err == nil {
+			if err = s.authorize(authCtx, id, authz.VerbSuspend, ref); err == nil && action == "resume" {
+				if err = s.gateHeld(r.Context(), be, k, ref, info.Name); errors.As(err, &gateHeldError{}) {
+					gated++
+				}
+			}
+			if err == nil {
 				err = be.SetSuspended(r.Context(), k, ns, name, action == "suspend")
 			}
 		default:
@@ -963,7 +976,11 @@ func (s *Server) handleBulkAction(w http.ResponseWriter, r *http.Request) {
 		}
 		if err != nil {
 			failCount++
-			s.recordAudit(r, info.Name, "bulk-"+action, ref.String(), "", audit.StatusError, err)
+			st := audit.StatusError
+			if errors.As(err, &gateHeldError{}) {
+				st = audit.StatusDenied
+			}
+			s.recordAudit(r, info.Name, "bulk-"+action, ref.String(), "", st, err)
 		} else {
 			okCount++
 			s.recordAudit(r, info.Name, "bulk-"+action, ref.String(), "bulk action", audit.StatusOK, nil)
@@ -972,6 +989,9 @@ func (s *Server) handleBulkAction(w http.ResponseWriter, r *http.Request) {
 	msg := fmt.Sprintf("Bulk %s completed: %d succeeded", action, okCount)
 	if failCount > 0 {
 		msg += fmt.Sprintf(", %d failed", failCount)
+	}
+	if gated > 0 {
+		msg += fmt.Sprintf(" (%d held by a freeze gate: use Release gate on Releases)", gated)
 	}
 	s.render(w, http.StatusOK, "toast", toast{Message: msg + ".", Error: failCount > 0 && okCount == 0})
 }

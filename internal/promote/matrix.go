@@ -60,6 +60,7 @@ type Cell struct {
 	GateState         string // "held" or "releasing"
 	GatePendingDigest string // newer digest waiting in registry (from OCI HEAD)
 	GatePendingCommit string // org.opencontainers.image.revision of pending digest, when available
+	GateUpToDate      bool   // the registry says the primary already runs what its tag holds: nothing to release
 	GateWarning       string // e.g. controller owns spec.suspend in managedFields
 }
 

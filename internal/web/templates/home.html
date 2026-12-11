@@ -46,6 +46,7 @@
           {{- if $f.Health.Failed}}<span class="font-semibold text-red-600 dark:text-red-400">{{$f.Health.Failed}} failing</span>{{else}}<span class="text-emerald-600 dark:text-emerald-400">nothing failing</span>{{end}}
           {{- if $f.Health.Progressing}} · {{$f.Health.Progressing}} progressing{{end}}
           {{- if $f.Health.Suspended}} · {{$f.Health.Suspended}} suspended{{end}}
+          {{- if $f.Health.Held}} · {{$f.Health.Held}} held by gate{{end}}
         </p>
       </div>
     </div>

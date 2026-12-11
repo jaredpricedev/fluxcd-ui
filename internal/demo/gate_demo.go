@@ -521,11 +521,15 @@ func (g *GateDemo) fetchOnRelease(ctx context.Context, cli client.Client, ref st
 	if oci.Spec.Suspend || gh == nil || gh.State != store.GateStateReleasing || oci.Spec.Reference == nil {
 		return
 	}
-	ns, name, tag := oci.Namespace, oci.Name, oci.Spec.Reference.Tag
+	ns, name, tag, pin := oci.Namespace, oci.Name, oci.Spec.Reference.Tag, oci.Spec.Reference.Digest
 	repo := strings.TrimPrefix(oci.Spec.URL, "oci://"+gateReg+"/")
 	go func() {
 		time.Sleep(g.FetchDelay)
 		digest, ok := g.reg.get(repo, tag)
+		if pin != "" {
+			// source-controller pulls a pinned digest whatever the tag holds.
+			digest, ok = pin, true
+		}
 		if !ok {
 			return
 		}

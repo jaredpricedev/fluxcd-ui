@@ -335,7 +335,11 @@
         <div class="min-w-0">
           {{- if .Offers "freeze-gate"}}
           <p class="text-xs text-slate-500">Build waiting for {{.ToCluster}}</p>
+          {{- if $.Gate.NothingToRelease}}
+          <p class="mt-0.5 font-mono text-sm font-semibold text-slate-500">none</p>
+          {{- else}}
           <p class="mt-0.5 font-mono text-sm font-semibold break-all text-emerald-600 dark:text-emerald-400"{{if ne .FromLabel .FromVersion}} title="tag {{.FromVersion}}"{{end}}>{{.FromLabel}}</p>
+          {{- end}}
           {{- with .FromDigest}}<p class="font-mono text-xs text-slate-400">backup {{$.Plan.FromCluster}} runs {{shortRev .}}</p>{{end}}
           {{- else}}
           <p class="text-xs text-slate-500">Source ({{.FromCluster}})</p>
@@ -345,14 +349,17 @@
         </div>
         <div class="min-w-0">
           <p class="text-xs text-slate-500">Target ({{.ToCluster}} · {{.ToTier}})</p>
-          <p class="mt-0.5 font-mono text-sm font-semibold break-all text-slate-700 dark:text-slate-200">{{or .ToLabel "none"}} → <span class="text-indigo-600 dark:text-indigo-400">{{.FromLabel}}</span></p>
+          <p class="mt-0.5 font-mono text-sm font-semibold break-all text-slate-700 dark:text-slate-200">{{or .ToLabel "none"}}{{if not $.Gate.NothingToRelease}} → <span class="text-indigo-600 dark:text-indigo-400">{{.FromLabel}}</span>{{end}}</p>
           {{- with .BumpType}}<span class="mt-1 inline-block rounded-full px-2 py-0.5 text-[11px] font-medium ring-1 ring-inset {{bumpClass .}}">{{.}} bump</span>{{end}}
         </div>
       </div>
 
       {{- if .ToFrozen}}
       <div class="rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200">
-        <strong>❄ Target cluster is frozen:</strong> Unfreeze {{.ToCluster}} before promoting, or confirm an emergency override below.
+        <strong>❄ Target cluster is frozen:</strong>
+        {{- if $.Gate.NeedsApproval}} you can request it now, but once approved it waits for the freeze on {{.ToCluster}} to end: neither approval nor break-glass lifts a freeze.
+        {{- else if $.CanOverrideFreeze}} Unfreeze {{.ToCluster}} before promoting, or confirm an emergency override below.
+        {{- else}} Unfreeze {{.ToCluster}} before promoting; an emergency override needs an admin.{{end}}
       </div>
       {{- end}}
 
@@ -362,7 +369,7 @@
         <p><strong>Pipeline {{$.Gate.Stage.Pipeline.Name}}</strong> · stage {{add $.Gate.Stage.Index 1}} of {{len $.Gate.Stage.Pipeline.Stages}}:
           {{range $i, $s := $.Gate.Stage.Pipeline.Stages}}{{if $i}} → {{end}}<span class="font-mono {{if eq $i $.Gate.Stage.Index}}font-bold underline{{end}}">{{$s.Cluster}}</span>{{end}}</p>
         {{- if $.Gate.FreezeGate}}
-        <p data-gate-proof>{{if $.Gate.Unproven}}⏳ Proof: {{$.Gate.Unproven}}.{{else if $.Gate.UpToDate}}✓ {{.ToCluster}} already runs the build its tag holds: a release only fetches it again.{{else if $.Gate.Proof}}✓ Proof: {{$.Gate.Proof}}.{{end}}</p>
+        <p data-gate-proof>{{if $.Gate.Unproven}}⏳ Proof: {{$.Gate.Unproven}}.{{else if $.Gate.UpToDate}}✓ Nothing to release: {{.ToCluster}} already runs the build its tag holds.{{else if $.Gate.Proof}}✓ Proof: {{$.Gate.Proof}}.{{end}}</p>
         <p data-gate-soak>{{if and $.Gate.SoakMet $.Gate.Source.Healthy (not $.Gate.SourceErr)}}✓{{else}}⏳{{end}} Soak: {{$.Gate.SoakStatusLabel .FromVersion .FromLabel .FromCluster}}.</p>
         {{- else if gt $.Gate.Soak 0}}
         <p>{{if $.Gate.SoakMet}}✓{{else}}⏳{{end}} Soak: {{$.Gate.SoakStatusLabel .FromVersion .FromLabel .FromCluster}}.</p>
@@ -376,7 +383,7 @@
       </div>
       {{- end}}
 
-      {{- if .Offers "freeze-gate"}}
+      {{- if and (.Offers "freeze-gate") (not $.Gate.NothingToRelease)}}
       <div data-freeze-gate-preview>
         <p class="mb-1.5 text-xs font-semibold tracking-wide text-slate-500 uppercase">OCIRepository Freeze-Gate Release</p>
         <p class="rounded-lg border border-violet-200 bg-violet-50 p-3 font-mono text-xs dark:border-violet-500/30 dark:bg-violet-500/10">
@@ -407,7 +414,11 @@
       </div>
       {{- end}}
 
-      {{- if $.CanPromote}}
+      {{- if $.Gate.NothingToRelease}}
+      <p class="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs text-slate-600 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-400" data-nothing-to-release>
+        Nothing to release: {{.ToCluster}} already runs the build its tag holds. The gate offers a release once the registry has a new build for it.
+      </p>
+      {{- else if $.CanPromote}}
       <form hx-post="/promotions/execute" hx-swap="none" class="sticky -bottom-6 -mx-6 -mb-6 space-y-3 border-t border-slate-200 bg-white px-6 pt-4 pb-6 shadow-[0_-8px_16px_-12px_rgb(15_23_42/0.25)] dark:border-slate-800 dark:bg-slate-900" data-modal-actions>
         <input type="hidden" name="kind" value="{{.KindID}}">
         <input type="hidden" name="ns" value="{{.Namespace}}">
@@ -415,7 +426,9 @@
         <input type="hidden" name="from" value="{{.FromCluster}}">
         <input type="hidden" name="to" value="{{.ToCluster}}">
         {{- if .ToFrozen}}
-        {{- if $.CanOverrideFreeze}}
+        {{- if $.Gate.NeedsApproval}}
+        <p class="text-xs text-amber-700 dark:text-amber-300" data-frozen-request>{{.ToCluster}} is frozen: the request can be approved now, and it is made once the freeze ends.</p>
+        {{- else if $.CanOverrideFreeze}}
         <label class="flex items-center gap-2 text-xs text-amber-700 dark:text-amber-300">
           <input type="checkbox" name="override_freeze" value="1">
           <span>Emergency override: promote even though {{.ToCluster}} is frozen{{if eq .KindID "helmreleases"}} (a direct patch also resumes this release){{end}}</span>
@@ -447,7 +460,7 @@
         <p class="text-xs text-violet-700 dark:text-violet-300">Promotion opens once the soak completes ({{dur $.Gate.SoakRemaining}} left); only an admin can skip it.</p>
         {{- end}}
         {{- else if and $.Gate.NeedsApproval (not $.Gate.Ready)}}
-        <p class="text-xs text-violet-700 dark:text-violet-300" data-gate-request-wait>Not ready yet: {{$.Gate.Blocker .FromVersion .FromLabel .FromCluster}}. Request it now: once approved, it waits {{if $.Gate.FreezeGate}}for {{.FromCluster}} to prove and soak it{{else}}for the soak{{end}}, and if it cannot wait an admin can release it with break-glass from its card under Releases.</p>
+        <p class="text-xs text-violet-700 dark:text-violet-300" data-gate-request-wait>Not ready yet: {{$.Gate.Blocker .FromVersion .FromLabel .FromCluster}}. Request it now: once approved, it waits {{if $.Gate.FreezeGate}}for {{.FromCluster}} to prove and soak it{{else}}for the soak{{end}}{{if .ToFrozen}} and for the freeze to end{{else}}, and if it cannot wait an admin can release it with break-glass from its card under Releases{{end}}.</p>
         {{- end}}
         <div class="flex flex-wrap items-center justify-end gap-2">
           <button type="button" data-close-modal class="rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300">Cancel</button>

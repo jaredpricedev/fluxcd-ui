@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/jaredpricedev/fluxcd-ui/internal/authz"
+	"github.com/jaredpricedev/fluxcd-ui/internal/cluster"
 	"github.com/jaredpricedev/fluxcd-ui/internal/demo"
 	"github.com/jaredpricedev/fluxcd-ui/internal/release"
 	"github.com/jaredpricedev/fluxcd-ui/internal/store"
@@ -111,6 +112,96 @@ func TestGateDialogBreakGlass(t *testing.T) {
 	if len(entries) == 0 || entries[0].User != fleetAdmin.User || !strings.HasPrefix(entries[0].Detail, "BREAK-GLASS (") {
 		t.Fatalf("audit: %+v", entries)
 	}
+}
+
+// Nothing waits for dev1's inventory: its tag holds the build it runs. The
+// dialog offers no release, and the server refuses one, break-glass or not,
+// so no verification of an unchanged build starts.
+func TestGateDialogNothingToRelease(t *testing.T) {
+	srv, g := newGateTestServer(t, gateDemo)
+	ctx := t.Context()
+	const name = "inventory-1.0.0-dev1"
+	_, body := doAsOIDC(srv, http.MethodGet, "/promotions/preview?kind=ocirepositories&ns=flux-system&name="+name+"&to="+demo.GatePrimary, "", fleetAdmin)
+	assertContains(t, body, "data-nothing-to-release", "Nothing to release: dev1 already runs the build its tag holds")
+	for _, offered := range []string{`value="freeze-gate"`, "data-break-glass", "data-freeze-gate-preview"} {
+		if strings.Contains(body, offered) {
+			t.Fatalf("the dialog offers %s with nothing to release", offered)
+		}
+	}
+	if _, body = doAsOIDC(srv, http.MethodGet, "/promotions", "", fleetAdmin); strings.Contains(body, "Manual release…") {
+		t.Fatal("the matrix offers a manual release with nothing to release")
+	}
+
+	held := func() bool {
+		cl, _ := g.Manager.Get(demo.GatePrimary)
+		info, err := cl.Store.OCIRepo(ctx, "flux-system", name)
+		return err == nil && info.Suspended && info.GateHold != nil && info.GateHold.State == store.GateStateHeld
+	}
+	for _, extra := range []url.Values{nil, {"override_gates": {"1"}, "reason": {"just to be sure"}}} {
+		v := url.Values{"kind": {"ocirepositories"}, "ns": {"flux-system"}, "name": {name}, "to": {demo.GatePrimary}, "mode": {"freeze-gate"}}
+		for k, vs := range extra {
+			v[k] = vs
+		}
+		res, body := doAsOIDC(srv, http.MethodPost, "/promotions/execute", v.Encode(), fleetAdmin)
+		if res.StatusCode != http.StatusConflict || !strings.Contains(body, "Nothing to release: dev1 already runs the build its tag holds") || !held() {
+			t.Fatalf("%v: %d %s (held %v)", extra, res.StatusCode, body, held())
+		}
+	}
+	if rs, _ := srv.opts.Release.Rollouts.List(ctx); len(rs) != 0 {
+		t.Fatalf("a verification of nothing started: %+v", rs)
+	}
+}
+
+// In a frozen cluster the dialog says what the server allows, by stage and
+// by role: on an approval stage anyone allowed to request may request, and
+// the approved request waits for the freeze to end (no one can override
+// it there); elsewhere only an admin can override the freeze.
+func TestGateDialogFrozenCluster(t *testing.T) {
+	srv, g := newGateTestServer(t, gateDemo)
+	ctx := t.Context()
+	for _, app := range []string{"gitlab", "payments"} {
+		if _, err := g.PushBuild(ctx, app); err != nil {
+			t.Fatal(err)
+		}
+	}
+	srv.opts.Release.InvalidateHeadCache()
+	if _, err := g.Manager.FreezeWith(ctx, demo.GatePrimary, cluster.FreezeOptions{Reason: "change freeze", By: "ops"}); err != nil {
+		t.Fatal(err)
+	}
+	operator := authz.Identity{User: "olu", Groups: []string{"k8s-engineers"}}
+	preview := func(name string, who authz.Identity) string {
+		_, body := doAsOIDC(srv, http.MethodGet, "/promotions/preview?kind=ocirepositories&ns=flux-system&name="+name+"&to="+demo.GatePrimary, "", who)
+		return body
+	}
+	refuse := func(body string, said ...string) {
+		t.Helper()
+		for _, s := range said {
+			if strings.Contains(body, s) {
+				t.Fatalf("the dialog says %q", s)
+			}
+		}
+	}
+
+	// Approval stage: the same for an admin and an operator.
+	for _, who := range []authz.Identity{fleetAdmin, operator} {
+		body := preview("gitlab-1.0.0-dev1", who)
+		assertContains(t, body, "you can request it now, but once approved it waits for the freeze on dev1 to end",
+			"data-frozen-request", "dev1 is frozen: the request can be approved now, and it is made once the freeze ends",
+			"Request Gate Release (dev1)", "and for the freeze to end.")
+		refuse(body, "Only an admin can", "needs an admin", "emergency override", `name="override_freeze"`, "release it with break-glass from its card")
+	}
+	form := url.Values{"kind": {"ocirepositories"}, "ns": {"flux-system"}, "name": {"gitlab-1.0.0-dev1"}, "to": {demo.GatePrimary}, "mode": {"freeze-gate"}}.Encode()
+	if res, body := doAsOIDC(srv, http.MethodPost, "/promotions/execute", form, operator); res.StatusCode != http.StatusAccepted {
+		t.Fatalf("an operator's request in a freeze: %d %s", res.StatusCode, body)
+	}
+
+	// No approval: an admin may override the freeze, an operator may not.
+	body := preview("payments-2.0.0-dev1", fleetAdmin)
+	assertContains(t, body, "or confirm an emergency override below", `name="override_freeze"`)
+	refuse(body, "Only an admin can", "needs an admin", "data-frozen-request")
+	body = preview("payments-2.0.0-dev1", operator)
+	assertContains(t, body, "Unfreeze dev1 before promoting; an emergency override needs an admin", "Only an admin can promote into a frozen cluster")
+	refuse(body, "confirm an emergency override below", `name="override_freeze"`, "data-frozen-request")
 }
 
 // A request in an approval stage, approved, waits for dev2 to soak the

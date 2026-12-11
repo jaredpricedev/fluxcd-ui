@@ -426,7 +426,7 @@
                           class="inline-flex items-center gap-1 rounded-lg border border-indigo-300 bg-indigo-50 px-2.5 py-1 text-xs font-medium text-indigo-700 hover:bg-indigo-100 dark:border-indigo-500/30 dark:bg-indigo-500/15 dark:text-indigo-300 dark:hover:bg-indigo-500/25">
                     {{- if $cell.GateHeld}}Release gate ({{$cell.PromoteFrom}} → {{$cell.Cluster}}) →{{else}}Promote {{$cell.PromoteLabel}} from {{$cell.PromoteFrom}} →{{end}}
                   </button>
-                  {{- else if and $cell.GateHeld $.CanPromote}}
+                  {{- else if and $cell.GateHeld $.CanPromote (not $cell.GateUpToDate)}}
                   <button type="button"
                           hx-get="/promotions/preview?kind={{$row.KindID}}&ns={{$row.Namespace}}&name={{$row.Name}}&from={{$cell.PromoteFrom}}&to={{$cell.Cluster}}"
                           hx-target="#modal" hx-swap="innerHTML"
