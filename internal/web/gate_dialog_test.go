@@ -123,7 +123,7 @@ func TestGateDialogNothingToRelease(t *testing.T) {
 	const name = "inventory-1.0.0-dev1"
 	_, body := doAsOIDC(srv, http.MethodGet, "/promotions/preview?kind=ocirepositories&ns=flux-system&name="+name+"&to="+demo.GatePrimary, "", fleetAdmin)
 	assertContains(t, body, "data-nothing-to-release", "Nothing to release: dev1 already runs the build its tag holds")
-	for _, offered := range []string{`value="freeze-gate"`, "data-break-glass", "data-freeze-gate-preview"} {
+	for _, offered := range []string{`value="freeze-gate"`, "data-break-glass", "data-freeze-gate-preview", " bump</span>", "After promotion", "Proposed Target Manifest"} {
 		if strings.Contains(body, offered) {
 			t.Fatalf("the dialog offers %s with nothing to release", offered)
 		}

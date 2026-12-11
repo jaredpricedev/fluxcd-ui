@@ -350,7 +350,7 @@
         <div class="min-w-0">
           <p class="text-xs text-slate-500">Target ({{.ToCluster}} · {{.ToTier}})</p>
           <p class="mt-0.5 font-mono text-sm font-semibold break-all text-slate-700 dark:text-slate-200">{{or .ToLabel "none"}}{{if not $.Gate.NothingToRelease}} → <span class="text-indigo-600 dark:text-indigo-400">{{.FromLabel}}</span>{{end}}</p>
-          {{- with .BumpType}}<span class="mt-1 inline-block rounded-full px-2 py-0.5 text-[11px] font-medium ring-1 ring-inset {{bumpClass .}}">{{.}} bump</span>{{end}}
+          {{- with and (not $.Gate.NothingToRelease) .BumpType}}<span class="mt-1 inline-block rounded-full px-2 py-0.5 text-[11px] font-medium ring-1 ring-inset {{bumpClass .}}">{{.}} bump</span>{{end}}
         </div>
       </div>
 
@@ -377,7 +377,7 @@
         {{- if $.Gate.NeedsApproval}}
         <p>✋ Needs {{$st.Approval.MinApprovals}} approval{{if gt $st.Approval.MinApprovals 1}}s{{end}}{{with $st.Approval.Groups}} from {{join . ", "}}{{end}}{{if not $st.Approval.AllowSelfApproval}}, by someone other than you{{end}}: promoting opens a request, made once approved{{if $.Gate.FreezeGate}} and {{.FromCluster}} has proven and soaked the build{{else if gt $.Gate.Soak 0}} and soaked{{end}}.</p>
         {{- end}}
-        {{- if not $st.Verify.Disabled}}
+        {{- if and (not $st.Verify.Disabled) (not $.Gate.NothingToRelease)}}
         <p>🩺 After promotion, {{.ToCluster}} must be healthy within {{dur $st.Verify.Timeout.Duration}}{{if $st.Verify.RollbackEnabled}}, or it is rolled back to {{or .ToLabel "the previous version"}}{{end}}.</p>
         {{- end}}
       </div>
@@ -399,7 +399,7 @@
         <p class="mt-1 text-xs text-slate-500">The tag {{.ToCluster}} follows is moved to the digest {{.FromCluster}} runs; the OCIRepository in {{.ToCluster}} is not changed, only reconciled.</p>
       </div>
       {{- end}}
-      {{- if or (not $.DirectPatch) (.Offers "git-pr")}}
+      {{- if and (or (not $.DirectPatch) (.Offers "git-pr")) (not $.Gate.NothingToRelease)}}
       <details class="group">
         <summary class="cursor-pointer text-xs font-semibold tracking-wide text-slate-500 uppercase hover:text-slate-700 dark:hover:text-slate-300">Proposed Target Manifest{{if .Offers "oci-retag"}} (cluster-patch, git-pr){{end}}</summary>
         <pre class="mt-1.5 max-h-52 overflow-auto rounded-lg border border-slate-200 bg-slate-50 p-3 font-mono text-xs dark:border-slate-800 dark:bg-slate-950">{{.ProposedYAML}}</pre>
