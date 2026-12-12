@@ -388,7 +388,7 @@
   {{- if not .Can.Suspend}}
   {{- else if and (eq .Detail.Status.State "Suspended") .Detail.GateHold}}
   <a href="/promotions" class="{{$btn}} {{$secondary}}" data-gate-held
-     title="Resuming would let a build through that its backup may not have proven">🔒 Held by the freeze gate{{with .Detail.GatePipeline}} of pipeline {{.}}{{end}}: use Release gate on Releases</a>
+     title="Resuming would let a build through that its backup may not have proven">🔒 Held by the freeze gate{{with .Detail.GatePipeline}} of pipeline {{.}}{{end}}: inspect the gate on Releases</a>
   {{- else if eq .Detail.Status.State "Suspended"}}
   <button type="button" data-action hx-post="{{$base}}/resume{{.ClusterQS}}" hx-swap="none" hx-disabled-elt="this" class="{{$btn}} {{$secondary}}">
     <svg viewBox="0 0 20 20" fill="currentColor" class="size-4" aria-hidden="true"><path d="M6.3 2.84A1.5 1.5 0 0 0 4 4.11v11.78a1.5 1.5 0 0 0 2.3 1.27l9.34-5.89a1.5 1.5 0 0 0 0-2.54L6.3 2.84Z"/></svg>

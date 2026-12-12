@@ -1173,7 +1173,7 @@ func (s *Server) attention(r *http.Request, f *fleet, lanes []*lane, requests []
 			case "held":
 				// Automatic stages open a request themselves after proof. Until
 				// then the release is visible in the flow, with no decision due.
-				if t.Auto || !s.opts.Actions {
+				if t.Auto || t.PreviewURL == "" || !s.opts.Actions {
 					continue
 				}
 				cards = append(cards, attentionCard{

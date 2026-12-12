@@ -13,6 +13,7 @@ import (
 	"github.com/jaredpricedev/fluxcd-ui/internal/cluster"
 	"github.com/jaredpricedev/fluxcd-ui/internal/demo"
 	"github.com/jaredpricedev/fluxcd-ui/internal/flux"
+	"github.com/jaredpricedev/fluxcd-ui/internal/promote"
 	"github.com/jaredpricedev/fluxcd-ui/internal/release"
 	"github.com/jaredpricedev/fluxcd-ui/internal/state"
 	"github.com/jaredpricedev/fluxcd-ui/internal/store"
@@ -210,3 +211,32 @@ func TestPairedVariantsMakeOneLane(t *testing.T) {
 }
 
 func clusterInfo(name string) cluster.Info { return cluster.Info{Name: name} }
+
+func TestOneLanePerProtectedTarget(t *testing.T) {
+	srv, g := newGateTestServer(t, gateDemo)
+	policy, err := release.LoadPolicy("../../docs/gitlab-protection.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.Policy.Pipelines = policy.Pipelines
+	r := httptest.NewRequest("GET", "/promotions", nil)
+	row := promote.MatrixRow{Key: "ocirepositories/flux-system/payments", KindID: "ocirepositories", Kind: "OCIRepository", Namespace: "flux-system", Name: "payments"}
+	for _, name := range []string{"dev1", "dev2", "dev3", "dev4"} {
+		row.Cells = append(row.Cells, promote.Cell{Cluster: name, Pipeline: "payments", Present: true, ProtectionOnly: true, AutoPromote: true, GateHeld: name != "dev2", Behind: name != "dev2", PromoteFrom: "dev2"})
+	}
+	lanes := primaryLanes(srv.buildLanes(r, &promote.Matrix{Rows: []promote.MatrixRow{row}}, srv.buildFleet(r.Context())))
+	if len(lanes) != 3 {
+		t.Fatalf("got %d lanes", len(lanes))
+	}
+	seen := map[string]bool{}
+	for _, l := range lanes {
+		if seen[l.ID] || len(l.Stages) != 2 || l.Stages[0].Info.Name != "dev2" || l.Stages[1].Info.Name != l.ProtectedCluster || l.NextAction() != nil {
+			t.Fatalf("wrong gate %+v", l)
+		}
+		seen[l.ID] = true
+		want := map[string]string{"dev1": "healthy for 1m · automatic", "dev3": "healthy for 30m · automatic", "dev4": "healthy for 1m · approval required"}
+		if rule := l.ProtectionRule(); rule != "dev2 → "+l.ProtectedCluster+" · "+want[l.ProtectedCluster] {
+			t.Fatal(rule)
+		}
+	}
+}

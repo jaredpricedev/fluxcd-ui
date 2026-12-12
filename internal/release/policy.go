@@ -52,9 +52,11 @@ type Policy struct {
 // whose cluster does not run an object are skipped for that object, so one
 // pipeline serves apps deployed to only some of its clusters.
 type Pipeline struct {
-	Name   string  `json:"name"`
-	Match  Match   `json:"match,omitzero"`
-	Stages []Stage `json:"stages"`
+	// ProvingCluster makes all remaining stages independent gates on the first.
+	ProvingCluster string  `json:"provingCluster,omitempty"`
+	Name           string  `json:"name"`
+	Match          Match   `json:"match,omitzero"`
+	Stages         []Stage `json:"stages"`
 }
 
 // Match selects the objects a pipeline applies to; empty lists match all.
@@ -178,6 +180,16 @@ func (p *Policy) Normalize() error {
 		if len(pl.Stages) < 2 {
 			errs = append(errs, fmt.Errorf("pipeline %q needs at least two stages", pl.Name))
 		}
+		if pl.ProvingCluster != "" {
+			if len(pl.Match.Kinds) == 0 {
+				pl.Match.Kinds = []string{"OCIRepository"}
+			}
+			for _, kind := range pl.Match.Kinds {
+				if !strings.EqualFold(kind, "OCIRepository") && !strings.EqualFold(kind, "ocirepositories") {
+					errs = append(errs, fmt.Errorf("pipeline %q: provingCluster supports only OCIRepository", pl.Name))
+				}
+			}
+		}
 		seen := map[string]bool{}
 		for j := range pl.Stages {
 			st := &pl.Stages[j]
@@ -191,6 +203,14 @@ func (p *Policy) Normalize() error {
 			st.Mode = cmp.Or(st.Mode, ModeClusterPatch)
 			if !slices.Contains([]string{ModeClusterPatch, ModeGitPR, ModeOCIRetag, ModeFreezeGate}, st.Mode) {
 				errs = append(errs, fmt.Errorf("pipeline %q stage %s: unknown mode %q", pl.Name, st.Cluster, st.Mode))
+			}
+			if pl.ProvingCluster != "" {
+				switch {
+				case j == 0 && (st.Cluster != pl.ProvingCluster || st.AutoPromote || st.Approval.Required || st.Mode != ModeClusterPatch || st.Soak.Duration != 0):
+					errs = append(errs, fmt.Errorf("pipeline %q: provingCluster %q must be the first stage with no promotion, soak or approval settings", pl.Name, pl.ProvingCluster))
+				case j > 0 && (st.Mode != ModeFreezeGate || !st.AutoPromote || st.Soak.Duration < 0):
+					errs = append(errs, fmt.Errorf("pipeline %q: protected stage %q needs mode freeze-gate, autoPromote true and a nonnegative soak", pl.Name, st.Cluster))
+				}
 			}
 			if st.Mode == ModeFreezeGate {
 				if st.FreezeGate.BuildSkew.Duration <= 0 {
@@ -240,7 +260,7 @@ func (p *Policy) Warnings() []string {
 	var out []string
 	for _, pl := range p.Pipelines {
 		for _, st := range pl.Stages {
-			if st.Mode != ModeFreezeGate || st.Soak.Duration <= 0 {
+			if pl.ProvingCluster != "" || st.Mode != ModeFreezeGate || st.Soak.Duration <= 0 {
 				continue
 			}
 			if skew := st.FreezeGate.BuildSkew.Duration; skew >= st.Soak.Duration {
@@ -263,6 +283,9 @@ func (r StageRef) Stage() Stage { return r.Pipeline.Stages[r.Index] }
 
 // Valid reports whether r points at a stage.
 func (r StageRef) Valid() bool { return r.Pipeline != nil }
+
+// ProtectionOnly includes the proving stage. GitLab initiates the deployment.
+func (r StageRef) ProtectionOnly() bool { return r.Valid() && r.Pipeline.ProvingCluster != "" }
 
 // Matches reports whether the pipeline applies to an object.
 func (pl *Pipeline) Matches(kindID, kind, namespace, name string) bool {

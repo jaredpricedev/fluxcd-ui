@@ -336,6 +336,12 @@ func (tl *timeline) SelectedApp() *tlApp { return tl.app(tl.Selected) }
 
 // stageRole names what a stage is to its pipeline.
 func stageRole(l *lane, i int) string {
+	if l.ProvingCluster != "" {
+		if i == 0 {
+			return "proving"
+		}
+		return "protected"
+	}
 	st := l.Stages[i]
 	if st.Stage != nil && st.Stage.Mode == release.ModeFreezeGate {
 		return "primary"

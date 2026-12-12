@@ -55,7 +55,11 @@ type whyFact struct {
 func (s *Server) whyFor(r *http.Request, l *lane, d *tlData, now time.Time) *whyView {
 	w := &whyView{LaneID: l.ID, Name: l.Name, App: l.App, Status: l.Status, Tone: l.Tone, Kind: "done", Summary: l.Status}
 	for _, n := range append([]string{l.Name}, l.Paired...) {
-		w.History = append(w.History, d.byObject[l.Row.KindID+"/"+l.Row.Namespace+"/"+n]...)
+		for _, dep := range d.byObject[l.Row.KindID+"/"+l.Row.Namespace+"/"+n] {
+			if l.ProvingCluster == "" || dep.Cluster == l.ProvingCluster || dep.Cluster == l.ProtectedCluster {
+				w.History = append(w.History, dep)
+			}
+		}
 	}
 	slices.SortFunc(w.History, func(a, b release.Deployment) int { return b.Time.Compare(a.Time) })
 	w.History = w.History[:min(len(w.History), 8)]
@@ -89,7 +93,14 @@ func (s *Server) whyFor(r *http.Request, l *lane, d *tlData, now time.Time) *why
 	objKey := l.Row.ObjectKey(c)
 	w.Request = d.openRequest(objKey, w.To)
 	if stg := st.Stage; stg != nil {
-		w.Policy = stagePolicy(*stg)
+		if l.ProvingCluster != "" {
+			target := *stg
+			target.Soak.Duration = t.SoakDur
+			w.Policy = stagePolicy(target)
+			w.Policy[0] = whyFact{"Deployment", l.ProtectionRule()}
+		} else {
+			w.Policy = stagePolicy(*stg)
+		}
 	}
 	switch {
 	case t.Kind == "verifying" || d.verifying(objKey, w.To) != nil:
@@ -252,7 +263,9 @@ func (s *Server) whyWaiting(r *http.Request, w *whyView, l *lane, idx int, d *tl
 			step.State, step.Detail = "blocked", "cannot judge "+g.SourceName+" in "+w.From+": "+g.SourceErr.Error()
 		case g.Unproven != "":
 			step.State, step.Detail = "now", g.Unproven
-			w.Caveat = s.firstSeenCaveat(r, w, l.Row.ObjectKey(c))
+			if !g.Stage.ProtectionOnly() {
+				w.Caveat = s.firstSeenCaveat(r, w, l.Row.ObjectKey(c))
+			}
 		default:
 			step.State, step.Detail = "done", g.Proof
 		}
@@ -370,6 +383,11 @@ func (s *Server) whyWaiting(r *http.Request, w *whyView, l *lane, idx int, d *tl
 		w.Summary = g.Blocker(c.PromoteVer, label, w.From)
 	case frozen:
 		w.Summary = "Ready, but " + w.To + " is frozen."
+	case l.ProvingCluster != "" && !st.Transition.Auto && w.Request == nil:
+		w.Summary = "Automatic release is paused in " + w.To + "."
+		w.ETA = time.Time{}
+	case l.ProvingCluster != "" && pendingApproval && w.Request == nil:
+		w.Summary = "The controller will request approval for " + w.To + " on its next check."
 	case pendingApproval && w.Request == nil:
 		w.Summary = "Ready to request: releases into " + w.To + " need approval."
 	case pendingApproval:

@@ -49,6 +49,7 @@
         <a href="/apps/{{.App}}" class="text-base font-semibold hover:text-indigo-600 dark:hover:text-indigo-400">{{.Name}}</a>
         <span class="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-300">{{.Row.Kind}}</span>
         <span class="text-xs text-slate-400">{{.Row.Namespace}}</span>
+        {{- with .ProtectionRule}}<span class="chip chip-slate">{{.}}</span>{{end}}
         <span class="text-xs font-medium {{laneTone .Tone}}">● {{.Status}}</span>
       </div>
       {{- with .Row.OCIURL}}<p class="mt-0.5 max-w-xl truncate font-mono text-[11px] text-slate-400" title="{{.}}">{{.}}</p>{{end}}
@@ -154,12 +155,16 @@
     <section class="flex flex-wrap items-end justify-between gap-4">
       <div>
         <h1 class="text-2xl font-semibold tracking-tight">Release timeline</h1>
-        <p class="mt-1 text-sm text-slate-500 dark:text-slate-400">Track promotions, review requests and manage change freezes.</p>
+        <p class="mt-1 text-sm text-slate-500 dark:text-slate-400">{{if .ProtectionOnly}}GitLab publishes the builds. Each target checks the proving environment independently.{{else}}Track promotions, review requests and manage change freezes.{{end}}</p>
       </div>
       <div class="flex flex-wrap items-center gap-2 text-xs">
         <a class="btn" href="/recovery">Recovery</a><a class="btn" href="/audit?all=1&tab=releases">Release history</a>
+        {{- if .ProtectionOnly}}
+        <span class="chip chip-slate">GitLab deployments</span>
+        {{- else}}
         <span class="chip {{if .Matrix.OCIPromoteReady}}bg-emerald-50 text-emerald-700 ring-emerald-600/20 dark:bg-emerald-500/10 dark:text-emerald-300{{else}}chip-slate{{end}}">OCI Re-Tag: {{if .Matrix.OCIPromoteReady}}Ready{{else}}Configure credentials{{end}}</span>
         <span class="chip {{if .Matrix.GitPRReady}}bg-emerald-50 text-emerald-700 ring-emerald-600/20 dark:bg-emerald-500/10 dark:text-emerald-300{{else}}chip-slate{{end}}">GitOps PR: {{if .Matrix.GitPRReady}}Ready{{else}}Configure --git-provider{{end}}</span>
+        {{- end}}
       </div>
     </section>
 
@@ -238,7 +243,7 @@
     <section class="card overflow-hidden scroll-mt-28" aria-label="Promotion requests" id="promotion-requests">
       <div class="card-head block">
         <h2 class="flex items-center gap-2 text-sm font-semibold">{{template "icon" "user"}}Promotion requests</h2>
-        <p class="text-xs text-slate-500">Promotions into stages that require approval. An approved request is made as soon as its soak time has passed (for a freeze-gate, once the backup has proven and soaked the build) and its target is not frozen. An admin can release an approved request before then with break-glass. To get a fix out before the backup has soaked it, open its release gate and request the release: once approved, break-glass appears on its card.</p>
+        <p class="text-xs text-slate-500">Review the build and target before approving. The controller rechecks the gates and waits for any freeze to end.</p>
       </div>
       <ul class="divide-y divide-slate-100 dark:divide-slate-800">
         {{- range .}}
@@ -258,7 +263,7 @@
             {{- with .Waiting}}<p class="text-xs text-sky-700 dark:text-sky-300">⏳ {{.}}</p>{{end}}
             {{- if .Judged}}
             {{- if .AfterBlocked}}<p class="text-xs text-amber-700 dark:text-amber-300" data-request-after>Once approved: {{.AfterBlocked}}.</p>
-            {{- else if .AfterWait}}<p class="text-xs text-sky-700 dark:text-sky-300" data-request-after>⏳ Once approved, it waits: {{.AfterWait}}. If it cannot wait, an admin can then release it with break-glass.</p>
+            {{- else if .AfterWait}}<p class="text-xs text-sky-700 dark:text-sky-300" data-request-after>⏳ Once approved, it waits: {{.AfterWait}}. {{if not .ProtectionOnly}}If it cannot wait, an admin can then release it with break-glass.{{end}}</p>
             {{- else}}<p class="text-xs text-emerald-700 dark:text-emerald-300" data-request-after>✓ {{if eq .Mode "freeze-gate"}}{{.From}} has proven and soaked this build: once approved, it is released to {{.To}} at once.{{else}}Its gates are met: once approved, it is promoted at once.{{end}}</p>
             {{- end}}
             {{- end}}
@@ -394,7 +399,9 @@
                   {{- with $cell.GatePendingDigest}}<p class="font-mono text-[11px] text-violet-600 dark:text-violet-400" title="Pending digest waiting in registry (OCI HEAD)">next {{shortRev .}}</p>{{end}}
                   {{- with $cell.GateProblem}}<p class="mt-1 text-xs text-red-600 dark:text-red-300">{{.}}</p>{{end}}
                   {{- with $cell.GateWarning}}<p class="max-w-56 text-[11px] text-amber-700 dark:text-amber-300" data-gate-warning>⚠ {{.}}</p>{{end}}
-                  {{- if $cell.Behind}}
+                  {{- if $cell.ProtectionOnly}}
+                  <span class="text-[11px] text-slate-500">GitLab{{with $cell.PromoteFrom}} · waits for {{.}}{{end}}</span>
+                  {{- else if $cell.Behind}}
                   <button type="button"
                           hx-get="/promotions/preview?kind={{$row.KindID}}&ns={{$row.Namespace}}&name={{$row.Name}}&from={{$cell.PromoteFrom}}&to={{$cell.Cluster}}"
                           hx-target="#modal" hx-swap="innerHTML"

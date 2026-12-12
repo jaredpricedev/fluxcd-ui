@@ -245,20 +245,21 @@ func (s *Server) handleTopology(w http.ResponseWriter, r *http.Request) {
 
 type promotionsPage struct {
 	navPage
-	Matrix       *promote.Matrix
-	CanPromote   bool
-	CanFreeze    bool
-	Requests     []requestView
-	Pipelines    []release.Pipeline
-	Release      releaseSection
-	Groups       []pipelineGroup
-	LaneCount    int
-	InFlight     int
-	OpenRequests int
-	Frozen       int
-	View         string // "" (lanes) or "matrix"
-	DemoPush     bool
-	DemoApps     []string
+	Matrix         *promote.Matrix
+	ProtectionOnly bool
+	CanPromote     bool
+	CanFreeze      bool
+	Requests       []requestView
+	Pipelines      []release.Pipeline
+	Release        releaseSection
+	Groups         []pipelineGroup
+	LaneCount      int
+	InFlight       int
+	OpenRequests   int
+	Frozen         int
+	View           string // "" (lanes) or "matrix"
+	DemoPush       bool
+	DemoApps       []string
 	// TL is the release timeline, and Inspector what its selected app
 	// waits for.
 	TL        *timeline
@@ -273,7 +274,8 @@ type requestView struct {
 	CanCancel  bool
 	// CanBreakGlass: the request is approved but waits for its gates (a
 	// freeze-gate's proof, a soak), and the user may release it now.
-	CanBreakGlass bool
+	CanBreakGlass  bool
+	ProtectionOnly bool
 	// WhyNot explains to a would-be approver why they cannot approve.
 	WhyNot string
 	// For a pending request, what approving it would do now: release it at
@@ -320,6 +322,13 @@ func (s *Server) buildPromotionsPage(r *http.Request) promotionsPage {
 	}
 	if rel := s.opts.Release; rel != nil {
 		pp.Pipelines = rel.Policy.Pipelines
+		pp.ProtectionOnly = len(pp.Pipelines) > 0
+		for _, pl := range pp.Pipelines {
+			if pl.ProvingCluster == "" {
+				pp.ProtectionOnly = false
+				break
+			}
+		}
 		pp.Release = s.releaseSection(r, rel)
 		for _, rq := range pp.Requests {
 			if rq.Status == release.RequestPending {
@@ -404,7 +413,7 @@ func (s *Server) handlePromotePreview(w http.ResponseWriter, r *http.Request) {
 		if data.Gate.NeedsApproval() {
 			verb = authz.VerbRequestPromotion
 		}
-		data.CanPromote = s.opts.Actions && s.allowedCtx(ctx, r, verb, ref)
+		data.CanPromote = !data.Gate.Stage.ProtectionOnly() && s.opts.Actions && s.allowedCtx(ctx, r, verb, ref)
 		data.CanOverrideFreeze = data.CanPromote && plan.ToFrozen && !data.Gate.NeedsApproval() && s.allowedCtx(ctx, r, authz.VerbOverrideFreeze, ref)
 		data.CanOverrideGates = data.CanPromote && !data.Gate.NeedsApproval() && !data.Gate.Ready() && !data.Gate.NothingToRelease() && s.allowedCtx(ctx, r, authz.VerbOverrideGates, ref)
 		if !plan.Offers(release.ModeFreezeGate) {
@@ -458,6 +467,10 @@ func (s *Server) handlePromoteExecute(w http.ResponseWriter, r *http.Request) {
 	authCtx := authz.WithClusterTier(r.Context(), plan.ToTier)
 	ref := store.ObjectRef{Kind: plan.Kind, Namespace: ns, Name: name}
 	gate := rel.Gate(r.Context(), plan)
+	if gate.Stage.ProtectionOnly() {
+		s.render(w, http.StatusConflict, "toast", toast{Error: true, Message: "GitLab initiates this deployment. The controller checks each target and requests approvals automatically."})
+		return
+	}
 	if gate.FreezeGate != (mode == release.ModeFreezeGate) {
 		s.render(w, http.StatusConflict, "toast", toast{Error: true, Message: "Release mode has changed. Review the current pipeline."})
 		return
@@ -603,6 +616,10 @@ func (s *Server) requestViews(r *http.Request, rel *release.Service) []requestVi
 			}
 		}
 		v := requestView{Request: req}
+		if req.Status.Open() {
+			stage, _ := rel.StageOf(r.Context(), req.KindID, req.Kind, req.Namespace, req.Name, req.To)
+			v.ProtectionOnly = stage.ProtectionOnly()
+		}
 		if req.Status == release.RequestPending {
 			v.Judged = true
 			v.AfterWait, v.AfterBlocked = rel.ApprovalOutlook(r.Context(), req)
@@ -623,7 +640,7 @@ func (s *Server) requestViews(r *http.Request, rel *release.Service) []requestVi
 			v.CanApprove = allowed && why == nil && !req.HasApproved(id.User) && req.Status == release.RequestPending
 			v.CanReject = allowed && why == nil
 			v.CanCancel = id.User != "" && id.User == req.RequestedBy
-			v.CanBreakGlass = req.Status == release.RequestApproved && req.Waiting != "" &&
+			v.CanBreakGlass = !v.ProtectionOnly && req.Status == release.RequestApproved && req.Waiting != "" &&
 				(s.opts.Clusters == nil || !s.opts.Clusters.FreezeOf(req.To).Covers(req.Namespace)) &&
 				s.allowedCtx(ctx, r, authz.VerbOverrideGates, ref)
 		}

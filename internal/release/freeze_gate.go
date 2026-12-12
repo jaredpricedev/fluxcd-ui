@@ -48,9 +48,13 @@ type gateRecord struct {
 // cluster is offline, allowing audited break-glass release).
 func (s *Service) Plan(ctx context.Context, kindID, ns, name, from, to string) (*promote.Plan, error) {
 	if kindID == "ocirepositories" {
-		if ref, ok := s.StageOf(ctx, kindID, sourcev1.OCIRepositoryKind, ns, name, to); ok && ref.Stage().Mode == ModeFreezeGate {
+		ref, ok := s.StageOf(ctx, kindID, sourcev1.OCIRepositoryKind, ns, name, to)
+		if ref.ProtectionOnly() && ref.Index == 0 {
+			return nil, errors.New("deploy to the proving cluster through GitLab")
+		}
+		if ok && ref.Stage().Mode == ModeFreezeGate {
 			plan, err := s.planFreezeGate(ctx, ref, ns, name, from, to)
-			if !errors.Is(err, errNoGateTag) {
+			if ref.ProtectionOnly() || !errors.Is(err, errNoGateTag) {
 				return plan, err
 			}
 		}
@@ -76,7 +80,12 @@ func (s *Service) planFreezeGate(ctx context.Context, ref StageRef, ns, name, fr
 	if toInfo.Tag == "" {
 		return nil, fmt.Errorf("OCIRepository %s/%s in %s %w", ns, name, to, errNoGateTag)
 	}
-	if from == "" && ref.Index > 0 {
+	if ref.ProtectionOnly() {
+		if from != "" && from != ref.Pipeline.ProvingCluster {
+			return nil, fmt.Errorf("only %s can prove this deployment", ref.Pipeline.ProvingCluster)
+		}
+		from = ref.Pipeline.ProvingCluster
+	} else if from == "" && ref.Index > 0 {
 		from = ref.Pipeline.Stages[ref.Index-1].Cluster
 	}
 	srcName := stage.SourceName(name)
@@ -325,7 +334,7 @@ func (s *Service) reconcileFreezeGates(ctx context.Context, activeStages, active
 				activeStages[sk] = true
 				activeObjects[sk] = true
 
-				// Find paired backup cluster (nearest earlier stage).
+				// Find the configured proving cluster or nearest earlier stage.
 				srcCluster, srcStage := s.freezeGateSourceStage(ref, toInfo.Namespace, toInfo.Name)
 				srcName := stage.SourceName(toInfo.Name)
 				if srcCluster != "" {
@@ -363,7 +372,8 @@ func (s *Service) reconcileFreezeGates(ctx context.Context, activeStages, active
 					s.setStatus(objKey, st.Cluster, StageStatus{Pipeline: ref.Pipeline.Name, Auto: false, Message: msg})
 					continue
 				}
-				if toInfo.GateHold == nil || !toInfo.Suspended {
+				hold := toInfo.GateHold
+				if hold == nil || !toInfo.Suspended || (ref.ProtectionOnly() && (hold.SourceCluster != srcCluster || hold.SourceObject != toInfo.Namespace+"/"+srcName || hold.Pipeline != ref.Pipeline.Name)) {
 					hold := &store.GateHoldState{
 						State:         store.GateStateHeld,
 						Pipeline:      ref.Pipeline.Name,
@@ -397,6 +407,9 @@ func (s *Service) reconcileFreezeGates(ctx context.Context, activeStages, active
 }
 
 func (s *Service) freezeGateSourceStage(ref StageRef, ns, targetName string) (string, Stage) {
+	if ref.ProtectionOnly() {
+		return ref.Pipeline.ProvingCluster, ref.Pipeline.Stages[0]
+	}
 	stage := ref.Stage()
 	srcName := stage.SourceName(targetName)
 	for j := ref.Index - 1; j >= 0; j-- {
@@ -559,7 +572,8 @@ type gateEval struct {
 // build to release. Registry read access is required to pin it.
 // The controller records what it observes (record); the release dialog
 // asks without writing anything.
-func (s *Service) evalGatePending(ctx context.Context, toCl *cluster.Cluster, toInfo store.OCIRepoInfo, srcInfo *store.OCIRepoInfo, stage Stage, rec gateRecord, record bool) gateEval {
+func (s *Service) evalGatePending(ctx context.Context, toCl *cluster.Cluster, toInfo store.OCIRepoInfo, srcInfo *store.OCIRepoInfo, ref StageRef, rec gateRecord, record bool) gateEval {
+	stage := ref.Stage()
 	sk := stageKey("ocirepositories/"+toInfo.Namespace+"/"+toInfo.Name, toCl.Config.Name)
 	skew := cmp.Or(stage.FreezeGate.BuildSkew.Duration, 15*time.Minute)
 	now := s.now().UTC()
@@ -595,6 +609,9 @@ func (s *Service) evalGatePending(ctx context.Context, toCl *cluster.Cluster, to
 			return gateEval{pending: true, pendingDigest: head.Digest, pendingCommit: head.Revision, usedHead: true, waitReason: reason}
 		}
 		if srcInfo == nil {
+			if ref.ProtectionOnly() {
+				return wait("proving source unavailable in " + ref.Pipeline.ProvingCluster)
+			}
 			return wait("backup cluster unavailable")
 		}
 		// Exact commit correlation when org.opencontainers.image.revision is
@@ -602,12 +619,19 @@ func (s *Service) evalGatePending(ctx context.Context, toCl *cluster.Cluster, to
 		// Only the commit counts: a revision that also names the
 		// environment's version ("2.0.0-dev1@sha1:abc") differs between the
 		// two builds of one commit.
+		if ref.ProtectionOnly() && (strings.TrimSpace(flux.RevisionCommit(srcInfo.RevisionMeta)) == "" || strings.TrimSpace(flux.RevisionCommit(head.Revision)) == "") {
+			// Publication times alone cannot distinguish consecutive pushes.
+			return wait("held · GitLab variants need org.opencontainers.image.revision on both builds")
+		}
 		if srcInfo.RevisionMeta != "" && head.Revision != "" {
 			if !flux.SameCommit(srcInfo.RevisionMeta, head.Revision) {
+				if ref.ProtectionOnly() {
+					return wait(fmt.Sprintf("waiting for %s to run commit %s (currently %s)", ref.Pipeline.ProvingCluster, flux.ShortRevision(head.Revision), flux.ShortRevision(srcInfo.RevisionMeta)))
+				}
 				return wait(fmt.Sprintf("waiting for backup: primary commit %s differs from backup commit %s", flux.ShortRevision(head.Revision), flux.ShortRevision(srcInfo.RevisionMeta)))
 			}
 			return gateEval{pending: true, pendingDigest: head.Digest, pendingCommit: head.Revision, usedHead: true,
-				proof: "the backup runs the same commit " + flux.ShortRevision(head.Revision)}
+				proof: cmp.Or(ref.Pipeline.ProvingCluster, "the backup") + " runs the same commit " + flux.ShortRevision(head.Revision)}
 		}
 		// Build time: the manifest's created annotation, else the registry's
 		// Last-Modified, else when this app first saw the digest. The backup
@@ -642,6 +666,10 @@ func (s *Service) freezeGateGate(ctx context.Context, plan *promote.Plan, g Gate
 	stage := ref.Stage()
 	srcName := cmp.Or(plan.SourceObjectName, plan.Name)
 	g.SourceName = srcName
+	if ref.ProtectionOnly() && (plan.FromCluster != ref.Pipeline.ProvingCluster || srcName != stage.SourceName(plan.Name)) {
+		g.Unproven = "proving source changed"
+		return g
+	}
 
 	var srcStage Stage
 	for _, st := range ref.Pipeline.Stages[:ref.Index] {
@@ -664,6 +692,16 @@ func (s *Service) freezeGateGate(ctx context.Context, plan *promote.Plan, g Gate
 		g.SourceErr = err
 		return g
 	}
+	if ref.ProtectionOnly() {
+		if toInfo.GateHold == nil || toInfo.GateHold.State != store.GateStateHeld || !toInfo.Suspended || cluster.FreezeExempt(toInfo.Annotations) {
+			g.Unproven = "waiting for the target hold"
+			return g
+		}
+		if auto, err := strconv.ParseBool(strings.TrimSpace(toInfo.Annotations[AnnotationAutoPromote])); err == nil && !auto {
+			g.Unproven = "automatic release paused by annotation"
+			return g
+		}
+	}
 	var srcInfo *store.OCIRepoInfo
 	if fromCl, ok := s.Clusters.Get(plan.FromCluster); ok && fromCl.Store != nil && fromCl.Store.CheckWatchHealth(ctx) == nil {
 		if info, err := fromCl.Store.OCIRepo(ctx, plan.Namespace, srcName); err == nil {
@@ -684,7 +722,7 @@ func (s *Service) freezeGateGate(ctx context.Context, plan *promote.Plan, g Gate
 	g.Source, g.HealthyFor, g.SourceErr = s.sourceHealth(ctx, "ocirepositories", plan.Namespace, srcName, plan.FromCluster, srcInfo.Version, srcInfo.Digest)
 
 	rec := s.loadGateRecords(ctx)[stageKey("ocirepositories/"+plan.Namespace+"/"+plan.Name, plan.ToCluster)]
-	eval := s.evalGatePending(ctx, toCl, toInfo, srcInfo, stage, rec, false)
+	eval := s.evalGatePending(ctx, toCl, toInfo, srcInfo, ref, rec, false)
 	switch {
 	case eval.pending && (eval.pendingDigest != plan.PendingDigest || toInfo.Digest != plan.ToDigest || srcInfo.Digest != plan.FromDigest):
 		g.Unproven = "build changed during review. Refresh the plan"
@@ -732,7 +770,7 @@ func (s *Service) reconcileOneFreezeGate(
 		s.markSourceUnhealthy("ocirepositories/"+toInfo.Namespace+"/"+srcName, srcCluster)
 	}
 
-	eval := s.evalGatePending(ctx, toCl, toInfo, srcInfo, stage, rec, true)
+	eval := s.evalGatePending(ctx, toCl, toInfo, srcInfo, ref, rec, true)
 	if !eval.pending {
 		if !eval.usedHead {
 			if srcUnreachable {
@@ -790,6 +828,9 @@ func (s *Service) reconcileOneFreezeGate(
 	}
 
 	if !auto {
+		if ref.ProtectionOnly() {
+			return "held · automatic release paused by annotation"
+		}
 		return fmt.Sprintf("ready to release (%s healthy in %s for %s)", srcName, srcCluster, FormatDuration(healthy))
 	}
 

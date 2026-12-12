@@ -47,13 +47,14 @@ type Cell struct {
 	PromoteDig   string // digest available from PromoteFrom
 
 	// Release pipeline annotations (set by the release service).
-	Pipeline     string // pipeline the object follows into this cluster
-	AutoPromote  bool   // the stage is promoted into automatically
-	StageNote    string // what the release controller waits for or did
-	RolloutPhase string // phase of the latest rollout here: verifying, succeeded, ...
-	RolloutNote  string
-	Blocked      string // a version blocked from automatic promotion
-	Request      string // an open promotion request into this cell ("1.2.0 awaiting approval 0/1")
+	Pipeline       string // pipeline the object follows into this cluster
+	ProtectionOnly bool   // GitLab initiates deployments for this pipeline
+	AutoPromote    bool   // the stage is promoted into automatically
+	StageNote      string // what the release controller waits for or did
+	RolloutPhase   string // phase of the latest rollout here: verifying, succeeded, ...
+	RolloutNote    string
+	Blocked        string // a version blocked from automatic promotion
+	Request        string // an open promotion request into this cell ("1.2.0 awaiting approval 0/1")
 
 	// Freeze-gate state (for mode: freeze-gate OCIRepository stages).
 	GateHeld                bool   // OCIRepository is managed by a freeze-gate hold

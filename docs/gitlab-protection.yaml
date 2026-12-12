@@ -1,0 +1,27 @@
+# Example for --policy-config or the Helm values.pipelines field.
+# Enroll existing tagged OCIRepositories before publishing the next build.
+# GitLab sets org.opencontainers.image.revision on all variants.
+pipelines:
+  - name: payments
+    provingCluster: dev2
+    match:
+      kinds: [OCIRepository]
+      namespaces: [flux-system]
+      names: ["payments-[0-9]*-dev[1234]"]
+    stages:
+      - cluster: dev2
+        verify: {healthyFor: 1m}
+      - cluster: dev1
+        mode: freeze-gate
+        autoPromote: true
+        freezeGate: {sourceSuffix: "-dev2", targetSuffix: "-dev1"}
+      - cluster: dev3
+        mode: freeze-gate
+        autoPromote: true
+        soak: 30m
+        freezeGate: {sourceSuffix: "-dev2", targetSuffix: "-dev3"}
+      - cluster: dev4
+        mode: freeze-gate
+        autoPromote: true
+        approval: {required: true, minApprovals: 1, groups: [k8s-admins]}
+        freezeGate: {sourceSuffix: "-dev2", targetSuffix: "-dev4"}

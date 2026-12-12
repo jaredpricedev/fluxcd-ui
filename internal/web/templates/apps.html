@@ -182,8 +182,13 @@
     <section class="card overflow-hidden" aria-label="Promotion">
       <div class="card-head">
         <div>
+          {{- if (index . 0).ProvingCluster}}
+          <h2 class="text-sm font-semibold">Deployment protection</h2>
+          <p class="text-xs text-slate-500">GitLab publishes each variant. Every target checks the proving environment independently.</p>
+          {{- else}}
           <h2 class="text-sm font-semibold">Path to production</h2>
           <p class="text-xs text-slate-500">What each environment runs and what the next version waits for.</p>
+          {{- end}}
         </div>
       </div>
       <div class="divide-y divide-slate-100 dark:divide-slate-800/80">{{range .}}{{template "lane-full" .}}{{end}}</div>

@@ -99,6 +99,9 @@ multiCluster:
 #           buildSkew: 15m            # max CI skew when commit metadata is absent
 #           fetchTimeout: 2m          # max time unsuspended while fetching 1 build
 #         approval: {required: true, minApprovals: 1, groups: ["k8s-admins"]}
+# For GitLab deployments with independent targets, see docs/gitlab-protection.yaml.
+# Set provingCluster to the first stage and include matching revision metadata
+# on every OCI variant. Check target holds before publishing.
 pipelines: []
 
 # Scheduled freeze windows: the clusters they select are frozen (Kustomizations

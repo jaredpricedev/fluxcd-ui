@@ -193,6 +193,27 @@ A tag is not a version: `1.5.0` can be pushed again with other content. fluxcd-u
 
 With `oci-retag`, each cluster's OCIRepository follows its own tag (`ociTag`: `dev1`, `staging`, …) and a promotion moves that tag in the registry to the digest the previous stage runs; the cluster's objects do not change. The tag then says where, not what, so fluxcd-ui shows what it holds: the artifact's `org.opencontainers.image.version` annotation (set by `helm push`), else its `org.opencontainers.image.revision` (set by `flux push artifact --revision`, e.g. `1.4.0@sha1:3ea6de0`). Clusters are compared by digest; HelmReleases taking their chart from such a source are judged by the digest helm-controller appends to the chart version (`6.8.0+d0ab3dd8da70`).
 
+#### GitLab deployment protection
+
+GitLab publishes every environment variant in one deployment. Give each application a pipeline with a `provingCluster` to keep its other environments on the last working build while Flux applies the first variant. The [example policy](docs/gitlab-protection.yaml) uses these independent rules for payments.
+
+| Environment | What happens after GitLab publishes |
+| --- | --- |
+| dev2 | Flux fetches its variant immediately on its normal reconciliation cycle. This is the proving environment. |
+| dev1 | Fetch automatically after dev2 has been healthy for one minute. |
+| dev3 | Fetch after 30 continuous healthy minutes on dev2, even if dev1 is frozen. |
+| dev4 | Request approval after one healthy minute on dev2. Recheck proof and health before fetching. |
+
+Use the example as `--policy-config` or copy its `pipelines` into Helm values. Put specific application matches before broader rules. The first stage must be the proving cluster. Keep only the targets each app uses. For identical object names omit both suffixes. Every target uses `mode: freeze-gate` and `autoPromote: true` so the controller can open any required request. Each target waits for the longer of its own `soak` and the proving stage’s `verify.healthyFor` (default one minute). Timers run concurrently. Omitting `provingCluster` preserves the sequential policy below.
+
+**Before the next GitLab deployment**
+
+1. Enable actions and give the controller registry read access and permission to manage the tagged variant OCIRepositories. Publish a common, immutable Git revision as `org.opencontainers.image.revision` on each variant. Missing or different revisions hold the target. This mode never uses timing alone to match builds. A repeated build of the same commit carries the same proof, so use a unique shared revision per build if you need to distinguish retries.
+2. Check **Releases** for a separate path from the proving cluster to each target. Confirm each target has a gate hold and `spec.suspend: true`, and that the proving source can reconcile. A newly created or exempt source, a tagless reference, a controller overwriting the hold, or a job writing directly to Kubernetes can bypass this protection. The initial enrollment cannot undo a fetch that already happened.
+3. Deploy in GitLab. The controller reads each target’s own digest, checks the proving source and its Flux consumers, then temporarily resumes a target for one pinned fetch and holds it again. A failed proving build keeps still-pending targets held. Already released targets follow their own verification and recovery policies.
+
+The Releases page shows each target’s rule, build evidence and approval status. Direct promotions and break-glass overrides are disabled for these pipeline stages. The controller does not dispatch GitLab jobs or copy builds between environments.
+
 #### Freeze-gate mode (per-cluster builds on overwritten tags)
 
 When CI builds a separate OCI artifact per environment (baking its values into each build) and overwrites the same tag, `oci-retag` cannot copy the backup environment's digest onto the primary. `mode: freeze-gate` gates promotion from a backup to a primary environment with **no change to the builder**.

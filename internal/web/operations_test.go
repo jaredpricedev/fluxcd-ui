@@ -198,3 +198,24 @@ func TestApprovalEvidenceAndCommitHistory(t *testing.T) {
 		assertContains(t, body, "checked", req.ID, deps[0].ID, req.TargetCommit, "approve", "promote")
 	}
 }
+
+func TestProtectionOnlyReleases(t *testing.T) {
+	srv, g := newGateTestServer(t, gateDemo)
+	for i := range g.Policy.Pipelines {
+		g.Policy.Pipelines[i].ProvingCluster = "dev2"
+	}
+	if err := g.Policy.Normalize(); err != nil {
+		t.Fatal(err)
+	}
+	_, body := doAsOIDC(srv, "GET", "/promotions", "", fleetAdmin)
+	assertContains(t, body, "GitLab deployments", "dev2 → dev1", "approval required", "automatic", "proving", "protected")
+	assertNotContains(t, body, "Manual release…", "/promotions/preview?", "OCI Re-Tag", "GitOps PR")
+	_, body = doAsOIDC(srv, "GET", "/apps/payments", "", fleetAdmin)
+	assertContains(t, body, "Deployment protection", "dev2 → dev1")
+	assertNotContains(t, body, "/promotions/preview?")
+	form := "kind=ocirepositories&name=payments-2.0.0-dev1&ns=flux-system&from=dev2&to=dev1&mode=freeze-gate&override_gates=1"
+	res, body := doAsOIDC(srv, "POST", "/promotions/execute", form, fleetAdmin)
+	if res.StatusCode != http.StatusConflict || !strings.Contains(body, "GitLab initiates") {
+		t.Fatalf("manual release %d %s", res.StatusCode, body)
+	}
+}

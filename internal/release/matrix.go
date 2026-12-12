@@ -76,6 +76,7 @@ func (s *Service) AnnotateMatrix(ctx context.Context, m *promote.Matrix) {
 				continue
 			}
 			c.Pipeline = ref.Pipeline.Name
+			c.ProtectionOnly = ref.ProtectionOnly()
 			c.Behind, c.BumpType, c.PromoteFrom, c.PromoteVer, c.PromoteLabel, c.PromoteDig = false, "", "", "", "", ""
 			if ref.Index == 0 {
 				if row.KindID == "ocirepositories" {
@@ -96,6 +97,9 @@ func (s *Service) AnnotateMatrix(ctx context.Context, m *promote.Matrix) {
 					if toInfo, err := toCl.Store.OCIRepo(ctx, row.Namespace, row.Name); err == nil {
 						c.Commit = toInfo.RevisionMeta
 						c.GateProblem = gateProblem(toInfo)
+						if ref.ProtectionOnly() && cluster.FreezeExempt(toInfo.Annotations) {
+							c.GateProblem = "The source is exempt from deployment protection."
+						}
 						if toInfo.GateHold != nil {
 							c.GateHeld = c.GateProblem == ""
 							c.GateState = toInfo.GateHold.State
@@ -111,7 +115,7 @@ func (s *Service) AnnotateMatrix(ctx context.Context, m *promote.Matrix) {
 								srcInfo = &si
 							}
 						}
-						eval := s.evalGatePending(ctx, toCl, toInfo, srcInfo, ref.Stage(), gateRecords[stageKey(row.Key, c.Cluster)], false)
+						eval := s.evalGatePending(ctx, toCl, toInfo, srcInfo, ref, gateRecords[stageKey(row.Key, c.Cluster)], false)
 						c.GatePendingDigest = eval.pendingDigest
 						c.GatePendingCommit = eval.pendingCommit
 						c.GateUpToDate = eval.usedHead && !eval.pending
@@ -239,7 +243,7 @@ func (s *Service) PairRows(ctx context.Context, m *promote.Matrix) {
 			src := m.Rows[si]
 			earlier := map[string]bool{}
 			for _, st := range ref.Pipeline.Stages[:ref.Index] {
-				earlier[st.Cluster] = true
+				earlier[st.Cluster] = !ref.ProtectionOnly() || st.Cluster == ref.Pipeline.ProvingCluster
 			}
 			rest := false // the source row runs somewhere it cannot be folded
 			for i, sc := range src.Cells {

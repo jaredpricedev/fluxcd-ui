@@ -915,3 +915,181 @@ func TestFreezeGateRollbackIsOptIn(t *testing.T) {
 		t.Error("a freeze-gate stage should not roll back unless verify.rollback is true")
 	}
 }
+
+// All four clusters use the same object name. An implicit nearest-neighbour
+// lookup would use dev1 for dev3, then dev3 for dev4.
+func TestIndependentProtection(t *testing.T) {
+	ctx := t.Context()
+	now := time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
+	policy, err := release.LoadPolicy("../../docs/gitlab-protection.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pl := &policy.Pipelines[0]
+	pl.Match.Names = []string{"payments"}
+	for i := range pl.Stages {
+		pl.Stages[i].FreezeGate = release.FreezeGate{}
+	}
+	const ns = "flux-system"
+	const name = "payments"
+	const key = "ocirepositories/flux-system/payments"
+	var mu sync.Mutex
+	build := "old"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		tag := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
+		w.Header().Set("Docker-Content-Digest", "sha256:"+tag+"-"+build)
+		if r.Method != http.MethodHead {
+			rev := build
+			if build == "unknown" {
+				rev = ""
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"schemaVersion": 2, "annotations": map[string]string{"org.opencontainers.image.revision": rev}})
+		}
+	}))
+	defer srv.Close()
+	url := "oci://" + strings.TrimPrefix(srv.URL, "http://") + "/org/payments"
+	scheme, err := flux.NewScheme()
+	if err != nil {
+		t.Fatal(err)
+	}
+	log := slog.New(slog.DiscardHandler)
+	broker := store.NewBroker(time.Millisecond)
+	mgr := cluster.NewManager(broker, log)
+	fixtures := map[string]gateClusterFixture{}
+	for i, st := range pl.Stages {
+		tag := st.Cluster
+		old := now.Add(-time.Hour)
+		oci := gateOCI(name, url, tag, "sha256:"+tag+"-old", "old", old)
+		ks := gateKS(name, name, oci.Status.Artifact.Revision, old)
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(oci, ks).Build()
+		src := store.New(c, broker, "ocirepositories", "kustomizations", "helmreleases")
+		mgr.Add(cluster.ClusterConfig{Name: tag, Tier: "dev", Order: i + 1}, src, nil)
+		fixtures[tag] = gateClusterFixture{c, src}
+	}
+	svc := release.NewService(policy, mgr, &release.Executor{Clusters: mgr, OCI: promote.NewOCIPromoter(promote.OCIConfig{Insecure: true})}, state.NewMemory(), audit.New(50, nil), log)
+	svc.SetClock(func() time.Time { return now })
+	check := func(target string, held bool) {
+		t.Helper()
+		repo, err := fixtures[target].store.OCIRepo(ctx, ns, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h := repo.GateHold
+		if repo.Suspended != held || h == nil || h.SourceCluster != "dev2" || (held && h.State != store.GateStateHeld) || (!held && (h.State != store.GateStateReleasing || h.TargetDigest != "sha256:"+target+"-new")) {
+			st, _ := svc.StageStatus(key, target)
+			t.Fatalf("%s want held=%t, suspended=%t hold=%+v status=%s", target, held, repo.Suspended, h, st.Message)
+		}
+	}
+	publish := func(rev string) {
+		mu.Lock()
+		build = rev
+		mu.Unlock()
+		now = now.Add(time.Minute)
+		svc.Reconcile(ctx)
+		for _, target := range []string{"dev1", "dev3", "dev4"} {
+			check(target, true)
+		}
+	}
+	publish("old")
+	if repo, err := fixtures["dev2"].store.OCIRepo(ctx, ns, name); err != nil || repo.Suspended || repo.GateHold != nil {
+		t.Fatalf("proving cluster gated: %+v %v", repo, err)
+	}
+	publish("unknown")
+	if st, _ := svc.StageStatus(key, "dev1"); !strings.Contains(st.Message, "image.revision") {
+		t.Fatal(st.Message)
+	}
+	publish("new")
+	if _, err = svc.Plan(ctx, "ocirepositories", ns, name, "dev1", "dev3"); err == nil {
+		t.Fatal("accepted sibling as proof")
+	}
+	if _, err = svc.Plan(ctx, "ocirepositories", ns, name, "dev1", "dev2"); err == nil {
+		t.Fatal("allowed initiating deployment to proving environment")
+	}
+	if p, err := svc.Plan(ctx, "ocirepositories", ns, name, "", "dev4"); err != nil || p.FromCluster != "dev2" {
+		t.Fatalf("plan %+v %v", p, err)
+	}
+	c := fixtures["dev2"].client
+	obj := client.ObjectKey{Namespace: ns, Name: name}
+	source := &sourcev1.OCIRepository{}
+	if err := c.Get(ctx, obj, source); err != nil {
+		t.Fatal(err)
+	}
+	source.Status = gateOCI(name, url, "dev2", "sha256:dev2-new", "new", now).Status
+	if err := c.Update(ctx, source); err != nil {
+		t.Fatal(err)
+	}
+	health := func(ready metav1.ConditionStatus) {
+		ks := &kustomizev1.Kustomization{}
+		if err := c.Get(ctx, obj, ks); err != nil {
+			t.Fatal(err)
+		}
+		ks.Status.LastAppliedRevision = source.Status.Artifact.Revision
+		ks.Status.Conditions[0].Status = ready
+		ks.Status.Conditions[0].LastTransitionTime = metav1.NewTime(now)
+		if err := c.Update(ctx, ks); err != nil {
+			t.Fatal(err)
+		}
+		svc.Reconcile(ctx)
+	}
+	health(metav1.ConditionFalse)
+	now = now.Add(time.Hour)
+	health(metav1.ConditionTrue)
+	for _, target := range []string{"dev1", "dev3", "dev4"} {
+		check(target, true)
+	}
+	now = now.Add(time.Minute)
+	svc.Reconcile(ctx)
+	check("dev1", false)
+	check("dev3", true)
+	check("dev4", true)
+	reqs, err := svc.Requests.List(ctx)
+	if err != nil || len(reqs) != 1 || reqs[0].From != "dev2" || reqs[0].To != "dev4" || reqs[0].TargetDigest != "sha256:dev4-new" {
+		t.Fatalf("requests %+v %v", reqs, err)
+	}
+	now = now.Add(28 * time.Minute)
+	svc.Reconcile(ctx)
+	check("dev3", true)
+	now = now.Add(time.Minute)
+	svc.Reconcile(ctx)
+	check("dev3", false)
+	check("dev4", true)
+	health(metav1.ConditionFalse)
+	admin := authz.Identity{User: "reviewer", Groups: []string{"k8s-admins"}}
+	if _, _, err := svc.Approve(ctx, reqs[0].ID, admin, "checked"); err != nil {
+		t.Fatal(err)
+	}
+	check("dev4", true)
+	if _, _, err := svc.BreakGlass(ctx, reqs[0].ID, admin, "test"); err == nil {
+		t.Fatal("bypassed proving cluster")
+	}
+	health(metav1.ConditionTrue)
+	check("dev4", true)
+	now = now.Add(2 * time.Minute)
+	svc.Reconcile(ctx)
+	check("dev4", false)
+}
+
+func TestProtectionPolicyValidation(t *testing.T) {
+	for name, mutate := range map[string]func(*release.Pipeline){
+		"missing root":  func(p *release.Pipeline) { p.ProvingCluster = "absent" },
+		"sibling":       func(p *release.Pipeline) { p.ProvingCluster = "dev3" },
+		"gated root":    func(p *release.Pipeline) { p.Stages[0].Mode = release.ModeFreezeGate },
+		"direct target": func(p *release.Pipeline) { p.Stages[1].Mode = release.ModeClusterPatch },
+		"manual":        func(p *release.Pipeline) { p.Stages[1].AutoPromote = false },
+		"negative soak": func(p *release.Pipeline) { p.Stages[1].Soak = dur(-time.Second) },
+		"wrong kind":    func(p *release.Pipeline) { p.Match.Kinds = []string{"HelmRelease"} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			p, err := release.LoadPolicy("../../docs/gitlab-protection.yaml")
+			if err != nil {
+				t.Fatal(err)
+			}
+			mutate(&p.Pipelines[0])
+			if p.Normalize() == nil {
+				t.Fatal("invalid protection policy accepted")
+			}
+		})
+	}
+}

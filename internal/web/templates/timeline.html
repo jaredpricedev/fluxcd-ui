@@ -221,7 +221,8 @@
           <button type="button" hx-get="/fragments/releases/inspect?lane={{.ID}}&window={{.Win}}" hx-target="#release-inspector" hx-swap="outerHTML" hx-push-url="/promotions?{{.Q}}"
                   class="sticky left-2 z-20 flex items-center gap-1.5 rounded bg-white px-1 text-sm font-semibold hover:text-indigo-600 dark:bg-slate-900 dark:hover:text-indigo-400 [&_svg]:size-3.5" title="Why is it waiting?">{{template "icon" "layers"}}{{.App}}</button>
           <span class="text-[11px] font-medium {{laneTone .Tone}}">● {{.Status}}</span>
-          {{- with .Pipeline}}<span class="chip chip-slate px-1.5 text-[10px]">pipeline {{.}}</span>{{end}}
+          {{- if .ProtectionRule}}<span class="chip chip-slate text-[11px]">{{.ProtectionRule}}</span>
+          {{- else}}{{with .Pipeline}}<span class="chip chip-slate px-1.5 text-[10px]">pipeline {{.}}</span>{{end}}{{end}}
           <span class="min-w-0 truncate font-mono text-[10.5px] text-slate-400" title="{{.Row.OCIURL}}">{{.Name}}{{with .Paired}} · {{join . ", "}}{{end}}</span>
           {{- with .NextAction}}
           <button type="button" hx-get="{{.Transition.PreviewURL}}" hx-target="#modal" hx-swap="innerHTML" class="btn btn-primary ml-auto py-0.5">{{.Transition.ActionLabel}}{{if ne .Transition.Kind "held"}} {{.Cell.PromoteLabel}}{{end}} → {{.Info.Name}}</button>

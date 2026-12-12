@@ -503,6 +503,9 @@ func (s *Service) BreakGlass(ctx context.Context, reqID string, id authz.Identit
 	if req.Status != RequestApproved {
 		return req, "", fmt.Errorf("request is %s: only an approved request can be released by break-glass", req.Status)
 	}
+	if s.protectedRequest(ctx, req) {
+		return req, "", errors.New("cannot bypass the proving cluster for a GitLab deployment")
+	}
 	return s.tryExecute(ctx, req, &breakGlass{by: cmp.Or(id.User, "anonymous"), reason: reason})
 }
 
@@ -627,9 +630,18 @@ type judgement struct {
 	wait, say string
 }
 
+func (s *Service) protectedRequest(ctx context.Context, req Request) bool {
+	ref, _ := s.StageOf(ctx, req.KindID, req.Kind, req.Namespace, req.Name, req.To)
+	return ref.ProtectionOnly()
+}
+
 // judge says what making req's promotion would do now. It changes nothing.
 func (s *Service) judge(ctx context.Context, req Request) judgement {
 	var j judgement
+	if req.Mode != ModeFreezeGate && s.protectedRequest(ctx, req) {
+		j.planErr = errors.New("GitLab deployment protection is enabled. Cancel the old promotion")
+		return j
+	}
 	if req.Mode == ModeFreezeGate {
 		j.plan, j.planErr = s.Plan(ctx, req.KindID, req.Namespace, req.Name, req.From, req.To)
 	} else {

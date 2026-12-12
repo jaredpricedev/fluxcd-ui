@@ -37,16 +37,18 @@ type laneAlert struct {
 }
 
 type lane struct {
-	ID       string // for anchors
-	Row      promote.MatrixRow
-	Name     string
-	App      string // the app it belongs to
-	Pipeline string
-	Stages   []laneStage
-	Alerts   []laneAlert
-	InFlight bool
-	Status   string // what is happening, in a few words
-	Tone     string // ok, active, wait, fail
+	ID               string // for anchors
+	Row              promote.MatrixRow
+	Name             string
+	App              string // the app it belongs to
+	Pipeline         string
+	ProvingCluster   string
+	ProtectedCluster string
+	Stages           []laneStage
+	Alerts           []laneAlert
+	InFlight         bool
+	Status           string // what is happening, in a few words
+	Tone             string // ok, active, wait, fail
 	// Paired names the objects of other stages when they are named apart
 	// (x-2.0.0-dev2 feeding x-2.0.0-dev1).
 	Paired []string
@@ -131,6 +133,77 @@ func previewURL(row promote.MatrixRow, from, to string) string {
 	return "/promotions/preview?" + v.Encode()
 }
 
+// A matrix row may have either shared or environment-specific object names.
+// Show one source/target pair per observed protected variant.
+type lanePath struct {
+	row      promote.MatrixRow
+	pipeline *release.Pipeline
+	target   string
+}
+
+func lanePaths(m *promote.Matrix, rel *release.Service) []lanePath {
+	byName := map[string]*release.Pipeline{}
+	if rel != nil && rel.Policy != nil {
+		for i := range rel.Policy.Pipelines {
+			pl := &rel.Policy.Pipelines[i]
+			byName[pl.Name] = pl
+		}
+	}
+	var paths []lanePath
+	for _, row := range m.Rows {
+		start := len(paths)
+		var first *release.Pipeline
+		for _, c := range row.Cells {
+			pl := byName[c.Pipeline]
+			if pl == nil {
+				continue
+			}
+			if first == nil {
+				first = pl
+			}
+			if !c.Present || pl.ProvingCluster == "" {
+				continue
+			}
+			if i := pl.StageIndex(c.Cluster); i > 0 {
+				pair := *pl
+				pair.Stages = []release.Stage{pl.Stages[0], pl.Stages[i]}
+				paths = append(paths, lanePath{row, &pair, c.Cluster})
+			}
+		}
+		if len(paths) == start {
+			if first != nil && first.ProvingCluster != "" {
+				source := *first
+				source.Stages = source.Stages[:1]
+				first = &source
+			}
+			paths = append(paths, lanePath{row, first, ""})
+		}
+	}
+	return paths
+}
+
+func (l *lane) ProtectionRule() string {
+	if l.ProvingCluster == "" {
+		return ""
+	}
+	if l.ProtectedCluster == "" {
+		return "GitLab → " + l.ProvingCluster + " · no protected target observed"
+	}
+	t := l.Stages[1].Transition
+	rule := "automatic"
+	if t.Approval {
+		rule = "approval required"
+	}
+	if !t.Auto {
+		rule = "paused"
+	}
+	health := "healthy"
+	if t.SoakDur > 0 {
+		health += " for " + release.FormatDuration(t.SoakDur)
+	}
+	return l.ProvingCluster + " → " + l.ProtectedCluster + " · " + health + " · " + rule
+}
+
 // buildLanes turns the matrix into lanes, in-flight ones first.
 func (s *Server) buildLanes(r *http.Request, m *promote.Matrix, f *fleet) []*lane {
 	rel := s.opts.Release
@@ -141,21 +214,18 @@ func (s *Server) buildLanes(r *http.Request, m *promote.Matrix, f *fleet) []*lan
 	idx := indexFleetDeployments(f)
 	var lanes []*lane
 	var namer *appNamer
-	for _, row := range m.Rows {
+	for _, path := range lanePaths(m, rel) {
+		row, pl := path.row, path.pipeline
 		l := &lane{Row: row, Name: row.Name, ID: row.KindID + "-" + row.Namespace + "-" + row.Name}
 		cells := map[string]promote.Cell{}
 		for _, c := range row.Cells {
 			cells[c.Cluster] = c
-			if l.Pipeline == "" {
-				l.Pipeline = c.Pipeline
-			}
 		}
-		var pl *release.Pipeline
-		if rel != nil && l.Pipeline != "" {
-			for i := range rel.Policy.Pipelines {
-				if rel.Policy.Pipelines[i].Name == l.Pipeline {
-					pl = &rel.Policy.Pipelines[i]
-				}
+		if pl != nil {
+			l.Pipeline = pl.Name
+			l.ProvingCluster, l.ProtectedCluster = pl.ProvingCluster, path.target
+			if path.target != "" {
+				l.ID += "--" + path.target
 			}
 		}
 		var order []string
@@ -347,7 +417,12 @@ func (s *Server) transition(r *http.Request, rel *release.Service, row promote.M
 		t.Gate = st.Mode == release.ModeFreezeGate
 		t.SoakDur = st.Soak.Duration
 	}
-	if c.AutoPromote {
+	if c.ProtectionOnly {
+		t.Auto = c.AutoPromote
+		if len(prev) > 0 && prev[0].Stage != nil && !prev[0].Stage.Verify.Disabled {
+			t.SoakDur = max(t.SoakDur, prev[0].Stage.Verify.EffectiveHealthyFor())
+		}
+	} else if c.AutoPromote {
 		t.Auto = true
 	}
 	var upstream *promote.Cell
@@ -378,7 +453,7 @@ func (s *Server) transition(r *http.Request, rel *release.Service, row promote.M
 		t.Detail = c.Request
 	case c.GateHeld && c.Behind:
 		t.PreviewURL = previewURL(row, c.PromoteFrom, c.Cluster)
-		upstreamFailing := (upstream != nil && upstream.State == flux.StateFailed) ||
+		upstreamFailing := (c.ProtectionOnly && upstream == nil) || (upstream != nil && upstream.State == flux.StateFailed) ||
 			strings.Contains(c.StageNote, "not healthy") ||
 			strings.Contains(c.StageNote, "unreachable")
 		if upstreamFailing {
@@ -483,6 +558,9 @@ func (s *Server) transition(r *http.Request, rel *release.Service, row promote.M
 	default:
 		t.Kind, t.Label = "synced", "In sync"
 	}
+	if c.ProtectionOnly {
+		t.PreviewURL = ""
+	}
 	return t
 }
 
@@ -583,6 +661,9 @@ func laneRank(l *lane) [3]int {
 	r := [3]int{1, 1, -len(l.Stages)}
 	if l.Pipeline != "" {
 		r[0] = 0
+		if l.ProvingCluster != "" {
+			r[0] = -1
+		}
 	}
 	switch l.Row.KindID {
 	case "ocirepositories", "gitrepositories", "helmcharts", "buckets":
@@ -612,7 +693,7 @@ func laneFor(lanes []*lane, app string) *lane {
 	return found
 }
 
-// primaryLanes keeps one lane per app, in order: a HelmRelease charting
+// primaryLanes keeps all independent targets, otherwise one lane per app: a HelmRelease charting
 // from a promoted OCIRepository moves with it, and its lane, or the lane of
 // the same release in another namespace, would repeat the source's.
 func primaryLanes(lanes []*lane) []*lane {
@@ -624,7 +705,7 @@ func primaryLanes(lanes []*lane) []*lane {
 	}
 	var out []*lane
 	for _, l := range lanes {
-		if l.App == "" || best[l.App] == l {
+		if l.ProvingCluster != "" || l.App == "" || best[l.App] == l {
 			out = append(out, l)
 		}
 	}
