@@ -133,3 +133,13 @@
     font-feature-settings: "cv02", "cv03", "cv04", "cv11", "tnum" 0;
   }
 }
+
+#change-review :is(th, td) {
+  padding: 0.85rem 1rem;
+  overflow-wrap: anywhere;
+  vertical-align: top;
+}
+#change-review td:last-child {
+  background: color-mix(in srgb, var(--color-emerald-500) 8%, transparent);
+  font-weight: 600;
+}

@@ -156,6 +156,7 @@
         <p class="mt-1 text-sm text-slate-500 dark:text-slate-400">Track promotions, review requests and manage change freezes.</p>
       </div>
       <div class="flex flex-wrap items-center gap-2 text-xs">
+        <a class="btn" href="/recovery">Recovery</a><a class="btn" href="/audit?all=1&tab=releases">Release history</a>
         <span class="chip {{if .Matrix.OCIPromoteReady}}bg-emerald-50 text-emerald-700 ring-emerald-600/20 dark:bg-emerald-500/10 dark:text-emerald-300{{else}}chip-slate{{end}}">OCI Re-Tag: {{if .Matrix.OCIPromoteReady}}Ready{{else}}Configure credentials{{end}}</span>
         <span class="chip {{if .Matrix.GitPRReady}}bg-emerald-50 text-emerald-700 ring-emerald-600/20 dark:bg-emerald-500/10 dark:text-emerald-300{{else}}chip-slate{{end}}">GitOps PR: {{if .Matrix.GitPRReady}}Ready{{else}}Configure --git-provider{{end}}</span>
       </div>
@@ -307,6 +308,7 @@
           {{- with .OCITag}}<p>OCI channel tag: <span class="text-slate-700 dark:text-slate-300">:{{.}}</span></p>{{end}}
           {{- with .GitRepo}}<p>GitOps repo: <span class="text-slate-700 dark:text-slate-300">{{.}}</span>{{with $.Cluster}}{{end}}</p>{{end}}
         </div>
+        {{if and .Freeze.Active (not $.CanFreeze)}}<p class="mt-2 text-xs">{{.Freeze.Reason}} · {{.Freeze.By}} · {{if .Freeze.Namespaces}}{{join .Freeze.Namespaces ", "}}{{else}}all namespaces{{end}}{{if not .Freeze.ExpiresAt.IsZero}} until {{datetime .Freeze.ExpiresAt}}{{end}}</p>{{end}}
         {{- if $.CanFreeze}}
         <div class="mt-3 border-t border-slate-100 pt-3 dark:border-slate-800">
           {{- if .Freeze.Active}}

@@ -337,6 +337,8 @@
           <p class="text-xs text-slate-500">Build waiting for {{.ToCluster}}</p>
           {{- if $.Gate.NothingToRelease}}
           <p class="mt-0.5 font-mono text-sm font-semibold text-slate-500">none</p>
+          {{- else if not .PendingDigest}}
+          <p class="mt-0.5 text-sm text-amber-600">Registry unavailable</p>
           {{- else}}
           <p class="mt-0.5 font-mono text-sm font-semibold break-all text-emerald-600 dark:text-emerald-400"{{if ne .FromLabel .FromVersion}} title="tag {{.FromVersion}}"{{end}}>{{.FromLabel}}</p>
           {{- end}}
@@ -349,7 +351,7 @@
         </div>
         <div class="min-w-0">
           <p class="text-xs text-slate-500">Target ({{.ToCluster}} · {{.ToTier}})</p>
-          <p class="mt-0.5 font-mono text-sm font-semibold break-all text-slate-700 dark:text-slate-200">{{or .ToLabel "none"}}{{if not $.Gate.NothingToRelease}} → <span class="text-indigo-600 dark:text-indigo-400">{{.FromLabel}}</span>{{end}}</p>
+          <p class="mt-0.5 font-mono text-sm font-semibold break-all text-slate-700 dark:text-slate-200">{{or .ToLabel "none"}}{{if and (not $.Gate.NothingToRelease) (or (not $.Gate.FreezeGate) .PendingDigest)}} → <span class="text-indigo-600 dark:text-indigo-400">{{.FromLabel}}</span>{{end}}</p>
           {{- with and (not $.Gate.NothingToRelease) .BumpType}}<span class="mt-1 inline-block rounded-full px-2 py-0.5 text-[11px] font-medium ring-1 ring-inset {{bumpClass .}}">{{.}} bump</span>{{end}}
         </div>
       </div>
@@ -387,7 +389,10 @@
       <div data-freeze-gate-preview>
         <p class="mb-1.5 text-xs font-semibold tracking-wide text-slate-500 uppercase">OCIRepository Freeze-Gate Release</p>
         <p class="rounded-lg border border-violet-200 bg-violet-50 p-3 font-mono text-xs dark:border-violet-500/30 dark:bg-violet-500/10">
-          {{.Namespace}}/{{.Name}} in <strong>{{.ToCluster}}</strong>: resume → fetch{{with .PendingDigest}} {{shortRev .}}{{else}} latest build{{end}} → re-hold immediately
+          {{.Namespace}}/{{.Name}} in <strong>{{.ToCluster}}</strong>: {{if .PendingDigest}}resume → fetch {{shortRev .PendingDigest}} → re-hold immediately
+          <span class="mt-2 block break-all">Before · {{or .ToDigest "No artifact"}}</span>
+          <span class="mt-1 block break-all">After · {{.PendingDigest}}</span>
+          <span class="mt-1 block">spec.suspend true → false → true · temporary spec.ref.digest pin</span>{{else}}Waiting for registry digest{{end}}
         </p>
         <p class="mt-1 text-xs text-slate-500">Kustomizations and HelmReleases stay active so drift correction and self-healing continue uninterrupted. The OCIRepository is re-suspended as soon as source-controller pulls the new digest.</p>
       </div>
@@ -395,7 +400,7 @@
       {{- if and (.Offers "oci-retag") .FromDigest}}
       <div data-retag-preview>
         <p class="mb-1.5 text-xs font-semibold tracking-wide text-slate-500 uppercase">Registry change (oci-retag)</p>
-        <p class="rounded-lg border border-slate-200 bg-slate-50 p-3 font-mono text-xs dark:border-slate-800 dark:bg-slate-950">{{.OCIURL}}:<strong>{{.TargetOCITag}}</strong> → {{shortRev .FromDigest}}{{if ne .FromLabel .FromVersion}} ({{.FromLabel}}){{end}}</p>
+        <p class="rounded-lg border border-slate-200 bg-slate-50 p-3 font-mono text-xs dark:border-slate-800 dark:bg-slate-950">{{.OCIURL}}:<strong>{{.TargetOCITag}}</strong> · {{or (shortRev .ToDigest) "unknown"}} → {{shortRev .FromDigest}}{{if ne .FromLabel .FromVersion}} ({{.FromLabel}}){{end}}</p>
         <p class="mt-1 text-xs text-slate-500">The tag {{.ToCluster}} follows is moved to the digest {{.FromCluster}} runs; the OCIRepository in {{.ToCluster}} is not changed, only reconciled.</p>
       </div>
       {{- end}}
@@ -418,6 +423,8 @@
       <p class="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs text-slate-600 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-400" data-nothing-to-release>
         Nothing to release: {{.ToCluster}} already runs the build its tag holds. The gate offers a release once the registry has a new build for it.
       </p>
+      {{- else if and $.Gate.FreezeGate (not .PendingDigest)}}
+      <p role="alert" class="card p-4 text-sm">No primary digest available. Check registry read access and refresh before requesting a release.</p>
       {{- else if $.CanPromote}}
       <form hx-post="/promotions/execute" hx-swap="none" class="sticky -bottom-6 -mx-6 -mb-6 space-y-3 border-t border-slate-200 bg-white px-6 pt-4 pb-6 shadow-[0_-8px_16px_-12px_rgb(15_23_42/0.25)] dark:border-slate-800 dark:bg-slate-900" data-modal-actions>
         <input type="hidden" name="kind" value="{{.KindID}}">
@@ -425,6 +432,7 @@
         <input type="hidden" name="name" value="{{.Name}}">
         <input type="hidden" name="from" value="{{.FromCluster}}">
         <input type="hidden" name="to" value="{{.ToCluster}}">
+        <input type="hidden" name="reviewed" value="{{.FromVersion}}|{{.FromDigest}}|{{.ToVersion}}|{{.ToDigest}}|{{.PendingDigest}}">
         {{- if .ToFrozen}}
         {{- if $.Gate.NeedsApproval}}
         <p class="text-xs text-amber-700 dark:text-amber-300" data-frozen-request>{{.ToCluster}} is frozen: the request can be approved now, and it is made once the freeze ends.</p>
@@ -517,17 +525,19 @@
   <main id="main" tabindex="-1" class="mx-auto max-w-screen-2xl space-y-4 px-4 py-6 sm:px-6">
     <div class="flex flex-wrap items-center justify-between gap-3">
       <div>
-        <h1 class="text-2xl font-semibold tracking-tight">Operator Audit Trail</h1>
-        <p class="text-sm text-slate-500">Every reconcile, suspend, promote, approval, freeze, restart, and release inspection performed through the UI.
+        <h1 class="text-2xl font-semibold tracking-tight">{{if .History}}Release history{{else}}Operator Audit Trail{{end}}</h1>
+        <p class="text-sm text-slate-500">{{if .History}}Deployments, verification outcomes and recovery times for retained releases.{{else}}Operator actions and pipeline decisions recorded by Flux UI.{{end}}
           {{- if .Durable}} Kept in the cluster and shared by every replica.{{else}} <span class="text-amber-700 dark:text-amber-400">Kept in memory only: set <code class="font-mono text-xs">--state-namespace</code> to keep it across restarts.</span>{{end}}</p>
       </div>
       {{- if .MultiCluster}}
       <div class="flex items-center gap-1 rounded-lg border border-slate-200 bg-white p-0.5 text-xs dark:border-slate-800 dark:bg-slate-900">
-        <a href="/audit?cluster={{.Cluster}}" class="rounded-md px-2.5 py-1 {{if not .All}}bg-indigo-600 text-white{{else}}text-slate-600 dark:text-slate-400{{end}}">{{.Cluster}} only</a>
-        <a href="/audit?cluster={{.Cluster}}&all=1" class="rounded-md px-2.5 py-1 {{if .All}}bg-indigo-600 text-white{{else}}text-slate-600 dark:text-slate-400{{end}}">All clusters</a>
+        <a href="/audit?cluster={{.Cluster}}&q={{.Query}}&status={{.Outcome}}&start={{.Start}}&end={{.End}}{{if .History}}&tab=releases{{end}}" class="rounded-md px-2.5 py-1 {{if not .All}}bg-indigo-600 text-white{{else}}text-slate-600 dark:text-slate-400{{end}}">{{.Cluster}} only</a>
+        <a href="/audit?cluster={{.Cluster}}&all=1&q={{.Query}}&status={{.Outcome}}&start={{.Start}}&end={{.End}}{{if .History}}&tab=releases{{end}}" class="rounded-md px-2.5 py-1 {{if .All}}bg-indigo-600 text-white{{else}}text-slate-600 dark:text-slate-400{{end}}">All clusters</a>
       </div>
       {{- end}}
     </div>
+    {{template "report-filters" .}}
+    {{if .History}}{{template "report-releases" .}}{{else}}
     <section class="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-xs dark:border-slate-800 dark:bg-slate-900">
       <div class="overflow-x-auto">
         <table class="w-full text-left text-sm">
@@ -554,12 +564,13 @@
               <td class="px-4 py-2.5"><span class="rounded-full px-2 py-0.5 text-xs font-medium ring-1 ring-inset {{auditStatusClass (printf "%s" .Status)}}">{{.Status}}</span></td>
             </tr>
             {{- else}}
-            <tr><td colspan="7" class="px-4 py-8 text-center text-sm text-slate-500">No operator actions recorded yet.</td></tr>
+            <tr><td colspan="7" class="px-4 py-8 text-center text-sm text-slate-500">{{if or .Query .Start .End .Outcome}}No matching actions.{{else}}No operator actions recorded yet.{{end}}</td></tr>
             {{- end}}
           </tbody>
         </table>
       </div>
     </section>
+    {{end}}
   </main>
 {{- template "chrome-foot" .}}
 {{- end}}

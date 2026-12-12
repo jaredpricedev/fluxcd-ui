@@ -62,11 +62,11 @@ type PodDiag struct {
 
 // WorkloadDetail holds live Pod status and Pod events for a managed workload.
 type WorkloadDetail struct {
-	Kind      string
-	Namespace string
-	Name      string
-	Pods      []PodDiag
-	Events    []Event
+	Kind       string
+	Namespace  string
+	Name       string
+	Pods       []PodDiag
+	Events     []Event
 	CanRestart bool
 }
 
@@ -651,3 +651,34 @@ var (
 	_ *appsv1.Deployment
 	_ *batchv1.Job
 )
+
+// RestartedAt reads only the pod-template annotation shown in a restart preview.
+func (s *Store) RestartedAt(ctx context.Context, kind, namespace, name string) (string, error) {
+	if s.clientset == nil {
+		return "", errors.New("workload restart is not available")
+	}
+	api := s.clientset.AppsV1()
+	const key = "kubectl.kubernetes.io/restartedAt"
+	switch kind {
+	case "Deployment":
+		obj, err := api.Deployments(namespace).Get(ctx, name, metav1.GetOptions{})
+		if err != nil {
+			return "", err
+		}
+		return obj.Spec.Template.Annotations[key], nil
+	case "DaemonSet":
+		obj, err := api.DaemonSets(namespace).Get(ctx, name, metav1.GetOptions{})
+		if err != nil {
+			return "", err
+		}
+		return obj.Spec.Template.Annotations[key], nil
+	case "StatefulSet":
+		obj, err := api.StatefulSets(namespace).Get(ctx, name, metav1.GetOptions{})
+		if err != nil {
+			return "", err
+		}
+		return obj.Spec.Template.Annotations[key], nil
+	default:
+		return "", fmt.Errorf("rollout restart not supported for %s", kind)
+	}
+}

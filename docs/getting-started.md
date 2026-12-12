@@ -90,7 +90,7 @@ in the preview):
 | How the target cluster's OCIRepository gets its version | Mode | Notes |
 | --- | --- | --- |
 | A Kustomization applies it, and its `spec.ref.tag` is the cluster's own tag (`dev2`, `staging`) | `oci-retag` | fluxcd-ui moves that tag in the registry to the digest the previous cluster runs, then reconciles the OCIRepository. Nothing in the cluster or in Git changes. **Tested end to end.** |
-| Each cluster gets its own per-cluster build on an overwritten tag (e.g. `1.0.0`), and you cannot change the builder | `freeze-gate` | fluxcd-ui holds the target `OCIRepository` suspended (`gate-hold` annotation) while keeping Kustomizations/HelmReleases active, detects pending builds via OCI `HEAD` (or backup-driven fallback), resumes for one fetch once backup soaks/approves, and immediately re-holds. |
+| Each cluster gets its own per-cluster build on an overwritten tag (e.g. `1.0.0`), and you cannot change the builder | `freeze-gate` | fluxcd-ui holds the target `OCIRepository` suspended (`gate-hold` annotation) while keeping Kustomizations/HelmReleases active, detects pending builds via OCI `HEAD`, resumes for one fetch once backup soaks/approves, and immediately re-holds. |
 | A Kustomization applies it, and the version is written in Git | `git-pr` | Opens a PR changing the tag (and pinning the digest). Not tested in the lab. |
 | Created by hand / not applied by a Kustomization | `cluster-patch` (default) | Patches `spec.ref` in the cluster, pinning the tested digest. |
 
@@ -121,8 +121,9 @@ Kustomization.
    survive `source-controller` pod restarts while `OCIRepository` objects are
    held suspended.
 4. Provide read-only registry credentials (`promotion.oci.existingSecret`)
-   for OCI `HEAD` pending-digest detection and digest-pinned approvals;
-   without credentials, `freeze-gate` falls back to backup-driven releases.
+   to resolve the primary digest with OCI `HEAD`. A release requires a known
+   primary digest, including during an emergency override. Keep untagged
+   manifests through the rollback window. See [Release safety](release-safety.md).
 
 **HelmReleases using `chartRef`.** Promote the chart's OCIRepository row
 (with `oci-retag`); the HelmReleases consuming it follow. fluxcd-ui judges

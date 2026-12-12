@@ -51,6 +51,8 @@ func TestScaleFleetPages(t *testing.T) {
 		{"/", "Fleet map"},
 		{"/apps", "svc23"},
 		{"/apps/svc07", "Where it runs"},
+		{"/apps/svc07/activity?fragment=1", "Controller events"},
+		{"/recovery", "Emergency operations"},
 		{"/promotions", "svc23-2.0.0-dev1"},
 		{"/fragments/promotions", "svc23-2.0.0-dev1"},
 		{"/topology", "svc23"},

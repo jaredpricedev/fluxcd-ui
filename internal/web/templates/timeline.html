@@ -71,7 +71,7 @@
 <aside id="release-inspector" class="card min-w-0 overflow-hidden xl:sticky xl:top-20" data-lane="{{.LaneID}}" aria-label="Release inspector"{{if .OOB}} hx-swap-oob="true"{{end}}>
   <div class="card-head">
     <div class="min-w-0">
-      <p class="eyebrow">Release inspector</p>
+      <a class="eyebrow hover:underline" href="/apps/{{.App}}/activity">Cluster activity ↗</a>
       <h2 class="mt-0.5 truncate text-base font-semibold"><a href="/apps/{{.App}}" class="hover:text-indigo-600 dark:hover:text-indigo-400">{{.App}}</a>{{with .To}} <span class="font-normal text-slate-400">→ {{.}}</span>{{end}}</h2>
     </div>
     <span class="text-[11px] font-medium {{laneTone .Tone}}">● {{.Status}}</span>

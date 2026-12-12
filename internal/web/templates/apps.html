@@ -164,6 +164,7 @@
         </div>
       </div>
       <div class="flex items-center gap-2">
+        <a href="/apps/{{$a.Key}}/activity" class="btn btn-primary">Cluster activity</a>
         {{- with .Lane}}<a href="/compare?kind={{.Row.KindID}}&ns={{.Row.Namespace}}&name={{.Row.Name}}" class="btn">Compare environments</a>{{end}}
         <a href="/topology?q={{$a.Key}}" class="btn">{{template "icon" "topology"}}Topology</a>
       </div>

@@ -452,6 +452,63 @@ func (m *Manager) Freeze(ctx context.Context, clusterName, reason, user string, 
 	return m.FreezeWith(ctx, clusterName, FreezeOptions{Reason: reason, By: user, Duration: duration})
 }
 
+// FreezeTargets is shared by the review screen and the freeze writer.
+func (m *Manager) FreezeTargets(ctx context.Context, name string, namespaces []string) ([]string, error) {
+	cl, ok := m.Get(name)
+	if !ok || cl.Store == nil {
+		return nil, fmt.Errorf("cluster %q not available", name)
+	}
+	fs := FreezeState{Active: true, Namespaces: namespaces}
+	var targets []string
+	for _, id := range store.FreezeKinds {
+		k, ok := flux.KindByID(id)
+		if !ok || !cl.Store.State(id).Synced {
+			continue
+		}
+		rows, err := cl.Store.List(ctx, k)
+		if err != nil {
+			return nil, err
+		}
+		for _, r := range rows {
+			if r.Status.State == flux.StateSuspended || !fs.Covers(r.Namespace) {
+				continue
+			}
+			ann, err := cl.Store.Annotations(ctx, k, r.Namespace, r.Name)
+			if err != nil {
+				return nil, err
+			}
+			if !FreezeExempt(ann) {
+				targets = append(targets, id+"/"+r.Namespace+"/"+r.Name)
+			}
+		}
+	}
+	slices.Sort(targets)
+	return targets, nil
+}
+
+// UnfreezeTargets includes only objects still owned by this freeze.
+func (m *Manager) UnfreezeTargets(ctx context.Context, cl *Cluster) []string {
+	name := cl.Config.Name
+	fs := m.FreezeOf(name)
+
+	// The annotations are the source of truth: an object an operator resumed
+	// or suspended explicitly during the freeze has lost its annotation and
+	// is left alone. Only while the cache is not synced, fall back to the
+	// objects this process recorded.
+	targets := map[string]bool{}
+	if objs, synced, err := cl.Store.FrozenObjects(ctx); err == nil && synced {
+		for _, o := range objs {
+			targets[o.KindID+"/"+o.Namespace+"/"+o.Name] = true
+		}
+	} else {
+		for _, t := range fs.Targets {
+			targets[t] = true
+		}
+	}
+
+	return slices.Sorted(maps.Keys(targets))
+}
+
 // FreezeWith freezes clusterName as opts describe: the Kustomizations and
 // HelmReleases in its namespaces are suspended, except those annotated
 // AnnotationFreezeExempt.
@@ -480,31 +537,19 @@ func (m *Manager) FreezeWith(ctx context.Context, clusterName string, opts Freez
 		return FreezeState{}, err
 	}
 
-	var freezeErr error
-kinds:
-	for _, id := range store.FreezeKinds {
-		k, ok := flux.KindByID(id)
-		if !ok || !cl.Store.State(id).Synced {
-			continue
-		}
-		rows, err := cl.Store.List(ctx, k)
-		if err != nil {
-			freezeErr = err
+	targets, freezeErr := m.FreezeTargets(ctx, clusterName, opts.Namespaces)
+	if freezeErr != nil {
+		return FreezeState{}, freezeErr
+	}
+	for _, target := range targets {
+		id, path, _ := strings.Cut(target, "/")
+		ns, name, _ := strings.Cut(path, "/")
+		k, _ := flux.KindByID(id)
+		if err := cl.Store.SetFrozen(ctx, k, ns, name, string(raw)); err != nil {
+			freezeErr = fmt.Errorf("suspending %s %s/%s: %w", k.GVK.Kind, ns, name, err)
 			break
 		}
-		for _, r := range rows {
-			if r.Status.State == flux.StateSuspended || !fs.Covers(r.Namespace) {
-				continue
-			}
-			if ann, err := cl.Store.Annotations(ctx, k, r.Namespace, r.Name); err == nil && FreezeExempt(ann) {
-				continue
-			}
-			if err := cl.Store.SetFrozen(ctx, k, r.Namespace, r.Name, string(raw)); err != nil {
-				freezeErr = fmt.Errorf("suspending %s %s/%s: %w", k.GVK.Kind, r.Namespace, r.Name, err)
-				break kinds
-			}
-			fs.Targets = append(fs.Targets, id+"/"+r.Namespace+"/"+r.Name)
-		}
+		fs.Targets = append(fs.Targets, target)
 	}
 	// Record the freeze even when it failed part way: the objects it did
 	// suspend must still be resumed by Unfreeze.
@@ -529,26 +574,11 @@ func (m *Manager) Unfreeze(ctx context.Context, clusterName string) (int, error)
 	}
 	name := cl.Config.Name
 	fs := m.FreezeOf(name)
-
-	// The annotations are the source of truth: an object an operator resumed
-	// or suspended explicitly during the freeze has lost its annotation and
-	// is left alone. Only while the cache is not synced, fall back to the
-	// objects this process recorded.
-	targets := map[string]bool{}
-	if objs, synced, err := cl.Store.FrozenObjects(ctx); err == nil && synced {
-		for _, o := range objs {
-			targets[o.KindID+"/"+o.Namespace+"/"+o.Name] = true
-		}
-	} else {
-		for _, t := range fs.Targets {
-			targets[t] = true
-		}
-	}
-
+	targets := m.UnfreezeTargets(ctx, cl)
 	resumed := 0
 	var errs []error
 	var remaining []string
-	for _, t := range slices.Sorted(maps.Keys(targets)) {
+	for _, t := range targets {
 		parts := strings.SplitN(t, "/", 3)
 		if len(parts) != 3 {
 			continue

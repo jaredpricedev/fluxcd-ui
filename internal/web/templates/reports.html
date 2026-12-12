@@ -1,0 +1,43 @@
+{{define "report-filters"}}
+<div class="card space-y-4 p-4">
+  <div class="flex flex-wrap items-center gap-2">
+   <a class="btn {{if not .History}}btn-primary{{end}}" href="/audit?cluster={{.Cluster}}&all={{if .All}}1{{end}}&q={{.Query}}&start={{.Start}}&end={{.End}}">Operator actions</a>
+   <a class="btn {{if .History}}btn-primary{{end}}" href="/audit?tab=releases&cluster={{.Cluster}}&all={{if .All}}1{{end}}&q={{.Query}}&start={{.Start}}&end={{.End}}">Release history</a>
+   <span class="ml-auto text-xs text-slate-500">{{.Count}} results</span>
+   <a class="btn" href="{{.Export}}" download>Export CSV ↓</a>
+  </div>
+  <form method="get" action="/audit" class="flex flex-wrap items-end gap-3 text-xs">
+   {{if .History}}<input type="hidden" name="tab" value="releases">{{end}}
+   <input type="hidden" name="cluster" value="{{.Cluster}}">{{if .All}}<input type="hidden" name="all" value="1">{{end}}
+   <label class="min-w-48 flex-1">Search<input type="search" class="input mt-1 block w-full" name="q" value="{{.Query}}" placeholder="App, digest, user or action"></label>
+   <label>Outcome<select class="input mt-1 block" name="status"><option value="">Any</option>
+    {{if .History}}
+    <option {{if eq .Outcome "succeeded"}}selected{{end}}>succeeded</option><option {{if eq .Outcome "failed"}}selected{{end}}>failed</option><option {{if eq .Outcome "rolled-back"}}selected{{end}}>rolled-back</option><option {{if eq .Outcome "superseded"}}selected{{end}}>superseded</option><option {{if eq .Outcome "pending"}}selected{{end}}>pending</option>
+    {{else}}<option {{if eq .Outcome "ok"}}selected{{end}}>ok</option><option {{if eq .Outcome "denied"}}selected{{end}}>denied</option><option {{if eq .Outcome "error"}}selected{{end}}>error</option>{{end}}
+   </select></label>
+   <label>From (UTC)<input class="input mt-1 block" type="date" name="start" value="{{.Start}}"></label>
+   <label>Through (UTC)<input class="input mt-1 block" type="date" name="end" value="{{.End}}"></label>
+   <button class="btn btn-primary" type="submit">Apply</button>
+   <a class="btn" href="/audit?cluster={{.Cluster}}&all={{if .All}}1{{end}}{{if .History}}&tab=releases{{end}}">Clear</a>
+  </form>
+</div>
+{{end}}
+{{define "report-releases"}}
+<section class="card overflow-hidden">
+ {{if .Err}}<p role="alert" class="p-4 text-red-600">{{.Err}}</p>{{else}}
+ <div class="overflow-x-auto">
+ <table class="w-full text-left text-sm">
+ <thead class="bg-slate-100 text-xs text-slate-500 dark:bg-slate-800"><tr><th class="p-4">Time (UTC)</th><th>Target</th><th>Release</th><th>Requested by</th><th>Outcome</th></tr></thead>
+ <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
+ {{range .Deployments}}
+ <tr class="align-top text-xs">
+ <td class="p-4 whitespace-nowrap">{{.Time.UTC.Format "2006-01-02 15:04:05"}}</td>
+ <td class="py-4 pr-3"><strong>{{.Cluster}}</strong><p>{{.Namespace}}/{{.Name}}</p></td>
+ <td class="max-w-sm py-4 pr-3"><span class="font-mono">{{or .PreviousShown "—"}} → {{.Shown}}</span>{{with .PreviousDigest}}<p class="mt-1 break-all text-slate-500">Before · {{.}}</p>{{end}}{{with .Digest}}<p class="mt-1 break-all text-slate-500">Target · {{.}}</p>{{end}}</td>
+ <td class="py-4 pr-3">{{.By}}<p class="text-slate-500">{{.Pipeline}} · {{.Trigger}}</p></td>
+ <td class="max-w-sm py-4 pr-4"><strong class="{{if .Failed}}text-orange-600{{else if eq .Result "succeeded"}}text-emerald-600{{end}}">{{or .Result "pending"}}</strong><p class="break-words">{{.Message}}</p>{{if not .RestoredAt.IsZero}}Restored {{datetime .RestoredAt}}{{end}}</td>
+ </tr>
+ {{else}}<tr><td colspan="5" class="p-8 text-center">No matching releases in retained history.</td></tr>{{end}}
+ </tbody></table></div>{{end}}
+</section>
+{{end}}

@@ -37,6 +37,7 @@
       <a href="/resources{{$cqs}}" class="navlink"{{if eq .ActiveNav "resources"}} aria-current="page"{{end}}>{{template "icon" "cube"}}Resources</a>
       <a href="/topology{{$cqs}}" class="navlink"{{if eq .ActiveNav "topology"}} aria-current="page"{{end}}>{{template "icon" "topology"}}Topology</a>
       <a href="/automation{{$cqs}}" class="navlink"{{if eq .ActiveNav "automation"}} aria-current="page"{{end}}>{{template "icon" "automation"}}Automation</a>
+      <a href="/recovery" class="navlink"{{if eq .ActiveNav "recovery"}} aria-current="page"{{end}}>{{template "icon" "pulse"}}Recovery</a>
       <a href="/audit{{$cqs}}" class="navlink"{{if eq .ActiveNav "audit"}} aria-current="page"{{end}}>{{template "icon" "history"}}Audit log</a>
     </nav>
     {{- if .Clusters}}
@@ -99,6 +100,27 @@
 {{- end}}
 
 {{define "chrome-foot" -}}
+  <dialog id="change-review" aria-labelledby="review-title" class="card m-auto w-[min(56rem,94vw)] dark:bg-slate-900 text-sm text-inherit shadow-xl backdrop:bg-slate-950/60">
+    <form method="dialog">
+      <div class="space-y-2 p-5">
+        <p class="eyebrow">Proposed changes</p>
+        <h2 id="review-title" class="text-lg font-semibold">Review changes</h2>
+        <p data-note role="status" class="break-words text-slate-600 dark:text-slate-300"></p>
+      </div>
+      <div class="max-h-[50vh] overflow-auto">
+        <table class="w-full table-fixed text-left text-xs">
+          <thead class="sticky top-0 bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+            <tr><th>Target</th><th>Field</th><th>Before</th><th>After</th></tr>
+          </thead>
+          <tbody class="divide-y divide-slate-100 font-mono dark:divide-slate-800"></tbody>
+        </table>
+      </div>
+      <div class="flex justify-end gap-3 border-t border-slate-200 p-4 dark:border-slate-800">
+        <button class="btn" value="cancel" autofocus>Cancel</button>
+        <button class="btn btn-primary disabled:opacity-50" value="apply" data-confirm disabled>Confirm</button>
+      </div>
+    </form>
+  </dialog>
   <dialog id="shortcuts" class="card m-auto w-[min(24rem,92vw)] p-5 text-sm text-inherit shadow-xl backdrop:bg-slate-950/50" aria-labelledby="keys-title">
     <form method="dialog" class="mb-4 flex items-center justify-between">
       <h2 id="keys-title" class="text-base font-semibold">Keyboard shortcuts</h2>

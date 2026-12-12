@@ -88,6 +88,10 @@ func (s *Server) whyFor(r *http.Request, l *lane, d *tlData, now time.Time) *why
 	switch {
 	case t.Kind == "verifying" || d.verifying(objKey, w.To) != nil:
 		s.whyVerifying(w, d, objKey, now)
+	case c.GateRegistryUnavailable && c.Blocked == "":
+		w.Kind, w.Summary = "blocked", t.Detail
+		w.NoETA = "No release until the primary digest is known."
+		w.Action = nil
 	case t.Kind == "blocked" && c.Blocked != "":
 		w.Kind, w.Summary = "blocked", c.Blocked
 		w.Steps = []whyStep{

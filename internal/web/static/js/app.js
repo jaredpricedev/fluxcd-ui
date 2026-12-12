@@ -78,7 +78,7 @@
   // can't be an hx-trigger filter ("every 30s [!document.hidden]"): filters
   // are evaluated as JavaScript, which the CSP and allowEval:false forbid.
   document.addEventListener('htmx:beforeRequest', (e) => {
-    if (document.hidden && e.detail.elt.hasAttribute('data-poll-visible')) e.preventDefault();
+    if ((document.hidden || review?.open) && e.detail.elt.hasAttribute('data-poll-visible')) e.preventDefault();
   });
   window.addEventListener('pagehide', closeAllSSE);
   window.addEventListener('beforeunload', closeAllSSE);
@@ -252,6 +252,70 @@
     renderWatchlist();
   };
 
+  // A read-only server plan precedes each write. Promotions have their own
+  // full manifest review, including the digests checked again on submission.
+  const review = document.getElementById('change-review');
+  const previewChange = async (path, body) => {
+    if (!review || review.open) return;
+    const accept = review.querySelector('[data-confirm]');
+    const note = review.querySelector('[data-note]');
+    const rows = review.querySelector('tbody');
+    const title = review.querySelector('h2');
+    const controller = new AbortController();
+    let fingerprint;
+    title.textContent = 'Review changes';
+    rows.replaceChildren();
+    note.textContent = 'Reading current state…';
+    accept.disabled = true;
+    accept.textContent = 'Confirm';
+    review.returnValue = '';
+    const answer = new Promise(resolve => {
+      review.addEventListener('close', () => {
+        controller.abort();
+        resolve(review.returnValue === 'apply' ? fingerprint : undefined);
+      }, { once: true });
+    });
+    review.showModal();
+    fetch('/preview' + path, { method: 'POST', body, signal: controller.signal })
+      .then(async response => {
+        if (!response.ok) throw new Error(await response.text());
+        const plan = await response.json();
+        if (controller.signal.aborted) return;
+        fingerprint = response.headers.get('X-Flux-Preview');
+        if (!fingerprint || !plan.Rows?.length) throw new Error('No changes available.');
+        title.textContent = 'Review ' + plan.Action + (plan.Cluster ? ' · ' + plan.Cluster : '');
+        for (const row of plan.Rows) {
+          const tr = rows.insertRow();
+          for (const value of [row.Target, row.Field, row.Before, row.After]) tr.insertCell().textContent = value;
+        }
+        note.textContent = plan.Note || 'Check each target before confirming.';
+        accept.textContent = 'Confirm ' + plan.Action;
+        accept.disabled = false;
+      }).catch(error => {
+        if (!controller.signal.aborted) note.textContent = 'Unable to preview. ' + error.message;
+      });
+    return answer;
+  };
+
+  const reviewed = new WeakMap();
+  document.addEventListener('htmx:confirm', async e => {
+    const { verb, path, elt, issueRequest } = e.detail;
+    if (verb !== 'post' || path === '/demo/push' || path === '/promotions/execute') return;
+    e.preventDefault();
+    const form = elt.closest('form');
+    if (form && !form.reportValidity()) return;
+    const body = new URLSearchParams(form ? new FormData(form) : undefined);
+    const key = await previewChange(path, body);
+    if (!key || !elt.isConnected) return;
+    reviewed.set(elt, key);
+    issueRequest(true);
+    reviewed.delete(elt);
+  });
+  document.addEventListener('htmx:configRequest', e => {
+    const key = reviewed.get(e.detail.elt);
+    if (key) e.detail.headers['X-Flux-Preview'] = key;
+  });
+
   // --- Bulk Selection Bar ---
   // Reapply selection on a live row swap, but never across a filter change.
   const selectedRows = new Set();
@@ -279,14 +343,17 @@
       bar.classList.remove('flex');
     }
   };
-  const runBulkAction = (action) => {
+  const runBulkAction = async (action) => {
     const values = Array.from(document.querySelectorAll('[data-bulk-item]:checked')).map((el) => el.value);
     if (!values.length) return;
     const body = new URLSearchParams();
     values.forEach((v) => body.append('item', v));
-    fetch(`/objects/bulk/${action}${clusterParam()}`, {
+    const path = `/objects/bulk/${action}${clusterParam()}`;
+    const key = await previewChange(path, body);
+    if (!key) return;
+    fetch(path, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'X-Flux-Preview': key },
       body: body.toString(),
     }).then((r) => r.text()).then((html) => {
       const tmp = document.createElement('div');
@@ -897,7 +964,7 @@
 
   document.addEventListener('keydown', (e) => {
     if (!(e.target instanceof Element)) return;
-    if (shortcuts?.open) return;
+    if (shortcuts?.open || review?.open) return;
     if (e.key === 'Escape' && document.body.classList.contains('nav-open')) {
       hideNav();
       return;
@@ -964,7 +1031,7 @@
   // Swap 404 responses into the drawer, refusals (401, 403), and action errors.
   document.addEventListener('htmx:beforeSwap', (e) => {
     const { xhr, target, requestConfig } = e.detail;
-    if (([401, 403, 404].includes(xhr.status) && target.closest('#drawer')) || requestConfig?.elt?.closest('[data-action]')) {
+    if (([401, 403, 404].includes(xhr.status) && target.closest('#drawer')) || requestConfig?.elt?.closest('[data-action], [hx-post]')) {
       e.detail.shouldSwap = true;
       e.detail.isError = false;
     }

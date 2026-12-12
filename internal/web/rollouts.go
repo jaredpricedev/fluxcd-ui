@@ -13,6 +13,7 @@ import (
 
 // releaseSection is the rollouts and blocked versions of the promotions page.
 type releaseSection struct {
+	Err      string
 	Rollouts []release.Rollout
 	Blocked  []blockedView
 	Windows  []release.WindowStatus
@@ -30,7 +31,10 @@ const maxFinishedRollouts = 8
 
 func (s *Server) releaseSection(r *http.Request, rel *release.Service) releaseSection {
 	sec := releaseSection{Windows: rel.Windows(r.Context())}
-	all, _ := rel.Rollouts.List(r.Context())
+	all, err := rel.Rollouts.List(r.Context())
+	if err != nil {
+		sec.Err = "Rollout state unavailable. "
+	}
 	finished := 0
 	for _, ro := range all {
 		if !ro.Active() {
@@ -41,7 +45,10 @@ func (s *Server) releaseSection(r *http.Request, rel *release.Service) releaseSe
 		}
 		sec.Rollouts = append(sec.Rollouts, ro)
 	}
-	blocked, _ := rel.Rollouts.Blocked(r.Context())
+	blocked, err := rel.Rollouts.Blocked(r.Context())
+	if err != nil {
+		sec.Err += "Blocked builds unavailable."
+	}
 	for obj, bs := range blocked {
 		kindID, nsName, _ := strings.Cut(obj, "/")
 		ns, name, _ := strings.Cut(nsName, "/")

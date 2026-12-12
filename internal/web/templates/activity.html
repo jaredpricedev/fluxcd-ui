@@ -1,0 +1,80 @@
+{{define "activity-page"}}
+{{template "page-shell-open" .}}
+<main id="main" tabindex="-1" class="mx-auto max-w-screen-2xl space-y-5 px-6 py-6">
+  <div class="flex flex-wrap items-center justify-between gap-3">
+    <div>
+      <a class="text-xs text-indigo-600 dark:text-indigo-300" href="/apps/{{.App.Key}}">← {{.App.Key}}</a>
+      <h1 class="mt-1 text-2xl font-semibold tracking-tight">Cluster activity</h1>
+    </div>
+    <div class="flex gap-2"><a class="btn" href="/audit?all=1&q={{.App.Key}}">Search history</a><a class="btn btn-primary" href="/promotions{{with .Lane}}?lane={{.ID}}{{end}}">Review release →</a></div>
+  </div>
+  <div hx-get="/apps/{{.App.Key}}/activity?fragment=1" hx-trigger="every 5s" data-poll-visible hx-swap="innerHTML" hx-sync="this:drop">
+    {{template "activity-content" .}}
+  </div>
+</main>
+{{template "chrome-foot" .}}
+{{end}}
+{{define "activity-content"}}
+<div class="mb-4 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
+  <span>Management cluster observations and Flux events. Kubernetes Events may expire or be grouped.</span>
+  <span>Checked {{.Trace.Observed.Format "15:04:05"}} UTC · refreshes every 5s</span>
+</div>
+<div class="grid gap-4 xl:grid-cols-2">
+ <section class="min-w-0 space-y-4">
+  <div class="card overflow-hidden">
+   <div class="card-head"><h2 class="flex items-center gap-2 font-semibold">{{template "icon" "rocket"}} Flux UI</h2><span class="chip chip-slate">Release state</span></div>
+   {{range .Lanes}}{{template "lane-compact" .}}{{else}}<p class="p-4 text-sm">No promotion pipeline for this application.</p>{{end}}
+  </div>
+  <div class="card overflow-hidden">
+   <div class="card-head"><h2 class="text-sm font-semibold">Operator and pipeline actions</h2></div>
+   <ol class="divide-y divide-slate-100 dark:divide-slate-800">
+    {{range .Trace.Actions}}
+    <li class="space-y-1 px-4 py-3 text-xs">
+     <div class="flex flex-wrap items-center gap-2"><strong>{{.Action}}</strong><span class="chip chip-slate">{{.Cluster}}</span><span class="ml-auto text-slate-500" title="{{timestamp .Time}}">{{.Time.UTC.Format "Jan 02 15:04:05"}} UTC</span></div>
+     <p class="break-words">{{.User}} · {{.Target}}</p>
+     <p class="break-words text-slate-500 dark:text-slate-400">{{.Detail}}</p>
+     {{if ne .Status "ok"}}<p class="text-red-600 dark:text-red-300">{{.Status}} {{.Error}}</p>{{end}}
+    </li>
+    {{else}}<li class="p-4 text-sm text-slate-500">No matching actions in the retained audit log.</li>{{end}}
+   </ol>
+  </div>
+ </section>
+ <section class="min-w-0 space-y-4">
+  <div class="card overflow-hidden">
+   <div class="card-head"><h2 class="flex items-center gap-2 font-semibold">{{template "icon" "cube"}} Kubernetes</h2><span class="chip chip-slate">Observed state</span></div>
+   {{range .Trace.Sources}}
+   <div class="space-y-2 border-b border-slate-100 p-4 text-xs dark:border-slate-800">
+    <button class="font-semibold text-indigo-600 dark:text-indigo-300" hx-get="/objects/ocirepositories/{{.Namespace}}/{{.Name}}?cluster={{.Cluster}}" hx-target="#drawer">{{.Cluster}} · {{.Namespace}}/{{.Name}} ↗</button>
+    {{if .Err}}<p class="text-amber-700">{{.Err}}</p>{{else}}{{with .Info}}
+    <div class="grid grid-cols-2 gap-2">
+     <p>spec.suspend <strong>{{.Suspended}}</strong></p><p>gate-hold <strong>{{with .GateHold}}{{.State}}{{else}}—{{end}}</strong></p>
+     <p class="break-all">spec.ref.tag <strong>{{or .Tag "—"}}</strong></p><p>resourceVersion <strong>{{or .ResourceVersion "—"}}</strong></p>
+    </div>
+    <p class="break-all font-mono text-[11px]">spec.ref.digest · {{or .PinnedDigest "unset"}}</p>
+    <p class="break-all font-mono text-[11px]">Fetched revision · {{or .Digest .Version "unknown"}}</p>
+    {{end}}{{end}}
+   </div>
+   {{end}}
+   <ul class="divide-y divide-slate-100 dark:divide-slate-800">
+   {{range .App.Deployments}}
+    <li class="px-4 py-3 text-xs">
+     <button class="flex w-full flex-wrap items-center gap-2 text-left" hx-get="{{.DrawerURL}}" hx-target="#drawer"><span class="size-2 rounded-full {{dotClass .State}}"></span><strong>{{.Cluster}} · {{.Ref}}</strong><span class="ml-auto">{{.State}} ↗</span></button>
+     <p class="mt-1 break-all text-slate-500 dark:text-slate-400">{{with .TargetName}}{{.}} · {{end}}{{or .Revision .Version .Reason "No revision reported"}}</p>
+    </li>
+   {{end}}
+   </ul>
+  </div>
+  <div class="card overflow-hidden">
+   <div class="card-head"><h2 class="text-sm font-semibold">Controller events</h2></div>
+   <ol class="divide-y divide-slate-100 dark:divide-slate-800">
+   {{range .Events}}
+    <li class="space-y-1 px-4 py-3 text-xs">
+     <div class="flex flex-wrap items-center gap-2"><strong>{{.Reporter}} {{.Reason}}</strong><span class="ml-auto text-slate-500">{{.LastSeen.UTC.Format "Jan 02 15:04:05"}} UTC</span></div>
+     <p>{{.Cluster}} · {{.Object}}</p><p class="break-words text-slate-500 dark:text-slate-400">{{.Message}}</p>
+    </li>
+   {{else}}<li class="p-4 text-sm text-slate-500">No retained Kubernetes events for these objects.</li>{{end}}
+   </ol>
+  </div>
+ </section>
+</div>
+{{end}}

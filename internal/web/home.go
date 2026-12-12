@@ -55,6 +55,7 @@ type homePage struct {
 }
 
 func (s *Server) buildHome(r *http.Request) homeData {
+	r = r.WithContext(store.WithPassCache(r.Context()))
 	ctx := r.Context()
 	f := s.buildFleetWithControllers(ctx)
 	m := s.buildMatrix(r)
@@ -119,7 +120,7 @@ func (h *homeData) deployStats(deps []release.Deployment) {
 	}
 	tier := ""
 	for _, d := range deps {
-		if d.Time.After(now) || d.Trigger == release.TriggerRollback {
+		if d.Time.After(now) || d.Result == release.ResultSuperseded || d.Trigger == release.TriggerRollback {
 			continue
 		}
 		// Lower ranks are closer to production. Break ties consistently.
@@ -200,6 +201,7 @@ type appsPage struct {
 }
 
 func (s *Server) handleApps(w http.ResponseWriter, r *http.Request) {
+	r = r.WithContext(store.WithPassCache(r.Context()))
 	ctx := r.Context()
 	f := s.buildFleet(ctx)
 	m := s.buildMatrix(r)
@@ -289,6 +291,7 @@ func (a *fleetApp) matchHealth(h string) bool {
 
 // appPage is one app across the fleet.
 type appPage struct {
+	Trace activity
 	navPage
 	App        *fleetApp
 	Lane       *lane
@@ -305,6 +308,7 @@ type appEvent struct {
 }
 
 func (s *Server) handleApp(w http.ResponseWriter, r *http.Request) {
+	r = r.WithContext(store.WithPassCache(r.Context()))
 	ctx := r.Context()
 	key, _ := url.PathUnescape(r.PathValue("app"))
 	f := s.buildFleet(ctx)
@@ -377,6 +381,15 @@ func (s *Server) handleApp(w http.ResponseWriter, r *http.Request) {
 	slices.SortFunc(p.Events, func(x, y appEvent) int { return y.LastSeen.Compare(x.LastSeen) })
 	if len(p.Events) > 20 {
 		p.Events = p.Events[:20]
+	}
+	if r.Pattern == "GET /apps/{app}/activity" {
+		p.Trace = s.activityFor(ctx, &p)
+		view := "activity-page"
+		if r.URL.Query().Get("fragment") == "1" {
+			view = "activity-content"
+		}
+		s.render(w, http.StatusOK, view, p)
+		return
 	}
 	s.render(w, http.StatusOK, "app-page", p)
 }

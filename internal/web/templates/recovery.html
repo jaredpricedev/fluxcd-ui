@@ -1,0 +1,41 @@
+{{define "recovery-page"}}
+{{template "page-shell-open" .}}
+<main id="main" tabindex="-1" class="mx-auto max-w-screen-2xl space-y-5 px-6 py-6">
+ <div class="flex flex-wrap items-center justify-between gap-4">
+  <div><h1 class="text-2xl font-semibold tracking-tight">Emergency operations</h1>
+  <p class="mt-1 text-sm text-slate-500 dark:text-slate-400">Check the affected targets, contain changes and verify recovery.</p></div>
+  <div class="flex flex-wrap gap-2"><a class="btn" href="/audit?all=1&tab=releases">Release history</a><a class="btn" href="/recovery">Refresh</a></div>
+ </div>
+ {{if .Unavailable}}<div role="alert" class="card border-amber-400 p-4 text-sm">{{.Unavailable}} disconnected. Counts may be incomplete. {{range .Matrix.Clusters}}{{if not .Connected}}<strong>{{.Name}}</strong> {{end}}{{end}}</div>{{end}}
+ {{if .Release.Err}}<p role="alert" class="card border-amber-400 p-4">{{.Release.Err}}</p>{{end}}
+ <div class="grid grid-cols-2 gap-3 lg:grid-cols-4">
+  <a href="#failures" class="card p-4"><span class="eyebrow">Failing pipelines</span><strong class="mt-2 block text-3xl {{if .Incidents}}text-red-600{{end}}">{{len .Incidents}}</strong></a>
+  <a href="#verification" class="card p-4"><span class="eyebrow">Blocked builds</span><strong class="mt-2 block text-3xl {{if .Release.Blocked}}text-orange-600{{end}}">{{len .Release.Blocked}}</strong></a>
+  <a href="#freeze" class="card p-4"><span class="eyebrow">Frozen clusters</span><strong class="mt-2 block text-3xl {{if .Frozen}}text-sky-600{{end}}">{{.Frozen}}</strong></a>
+  <a href="#verification" class="card p-4"><span class="eyebrow">Verifying</span><strong class="mt-2 block text-3xl">{{.Verifying}}</strong></a>
+ </div>
+ <section class="card scroll-mt-24 overflow-hidden" id="failures">
+  <div class="card-head"><h2 class="text-sm font-semibold">Affected releases</h2><a class="btn" href="/promotions">Release timeline →</a></div>
+  {{range .Incidents}}
+  <div class="flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 p-4 text-sm dark:border-slate-800">
+   <div><strong>{{.App}}</strong> <span class="ml-2 text-red-600 dark:text-red-300">{{.Status}}</span>
+   {{range .Alerts}}<p class="mt-1 max-w-3xl break-words text-xs">{{.Reason}}</p>{{end}}</div>
+   <a href="/apps/{{.App}}/activity" class="btn btn-primary">Inspect activity</a>
+  </div>
+  {{else}}<p class="p-4 text-sm text-slate-500">No failing release paths reported.</p>{{end}}
+ </section>
+ <section class="scroll-mt-24 space-y-3" id="freeze">
+  <h2 class="font-semibold">Change freezes</h2>
+  <p class="text-sm text-slate-500 dark:text-slate-400">Scope a freeze by namespace or leave it empty for all namespaces. A freeze suspends eligible Kustomizations and HelmReleases. A release gate holds only the source.</p>
+  {{template "freeze-windows" .Release.Windows}}
+  {{template "freeze-panel" .}}
+ </section>
+ <section class="scroll-mt-24 space-y-3" id="verification">
+  <h2 class="font-semibold">Recovery and verification</h2>
+  <p class="text-sm text-slate-500 dark:text-slate-400">Confirm that the previous digest is healthy. A new digest qualifies separately. Unblock only to retry the same build.</p>
+  {{if or .Release.Rollouts .Release.Blocked}}{{template "release-rollouts" .Release}}{{else if not .Release.Err}}<p class="card p-4 text-sm">No active rollouts or blocked builds.</p>{{end}}
+ </section>
+ {{if .Requests}}<h2 class="font-semibold">Approved releases still waiting</h2>{{template "promotion-requests" .Requests}}{{end}}
+</main>
+{{template "chrome-foot" .}}
+{{end}}

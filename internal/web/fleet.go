@@ -1350,11 +1350,14 @@ func (s *Server) activity(ctx context.Context, f *fleet, limit int) []activityIt
 				URL:   "/objects/" + d.KindID + "/" + d.Namespace + "/" + d.Name + "?cluster=" + url.QueryEscape(d.Cluster),
 			}
 			prev := cmp.Or(d.PreviousLabel, d.PreviousVersion)
-			trigger := map[string]string{"auto": "auto-promoted", "approval": "approved", "manual": "promoted", "rollback": "rolled back"}[d.Trigger]
+			trigger := map[string]string{"auto": "auto-promoted", "approval": "approved", "manual": "promoted", "rollback": "rollback requested"}[d.Trigger]
 			it.Detail = strings.TrimSpace(cmp.Or(trigger, d.Trigger) + " from " + cmp.Or(prev, "nothing") + " · " + d.Mode)
 			switch d.Result {
 			case release.ResultSucceeded:
 				it.Tone = "ok"
+			case release.ResultSuperseded:
+				it.Tone = "info"
+				it.Detail += " · superseded"
 			case release.ResultPending:
 				it.Tone = "pending"
 				it.Detail += " · verifying"

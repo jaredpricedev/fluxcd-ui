@@ -233,6 +233,8 @@ func (s *Server) buildLanes(r *http.Request, m *promote.Matrix, f *fleet) []*lan
 						CompareURL:  cmpURL,
 						CanUnblock:  canUnblock,
 					})
+				} else if c.GateRegistryUnavailable && ls.Transition.Kind == "blocked" {
+					l.Alerts = append(l.Alerts, laneAlert{ToCluster: c.Cluster, Heading: ls.Transition.Label, Reason: ls.Transition.Detail})
 				} else if c.GateHeld && c.Behind && ls.Transition.Kind == "blocked" {
 					from := c.PromoteFrom
 					if from == "" && len(l.Stages) > 0 {
@@ -364,6 +366,9 @@ func (s *Server) transition(r *http.Request, rel *release.Service, row promote.M
 		} else {
 			t.Detail = "failed verification in " + c.Cluster
 		}
+	case c.GateRegistryUnavailable && c.RolloutPhase != release.PhaseVerifying:
+		t.Kind, t.Label = "blocked", "Registry unavailable for "+c.Cluster
+		t.Detail = "Restore registry access to resolve the primary digest."
 	case c.Request != "":
 		t.Kind, t.Label = "awaiting", "Awaiting approval"
 		t.Detail = c.Request

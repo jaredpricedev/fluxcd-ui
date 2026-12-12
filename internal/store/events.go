@@ -27,6 +27,7 @@ const maxEvents = 25
 
 // Event is a Kubernetes Event about a Flux object.
 type Event struct {
+	Reporter string
 	Object   ObjectRef // the object the event is about
 	Type     string    // "Normal" or "Warning"
 	Reason   string
@@ -146,6 +147,7 @@ func (s *Store) Events(ctx context.Context, refs ...ObjectRef) []Event {
 	for _, e := range raw {
 		o := e.InvolvedObject
 		events = append(events, Event{
+			Reporter: cmp.Or(e.ReportingController, e.Source.Component),
 			Object:   ObjectRef{Kind: o.Kind, Namespace: o.Namespace, Name: o.Name},
 			Type:     e.Type,
 			Reason:   e.Reason,

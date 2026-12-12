@@ -589,6 +589,9 @@ func tlDeploySpan(tl *timeline, dep release.Deployment, rollouts map[string]rele
 	}
 	if ro.RollbackOf != "" {
 		sp.Icon, sp.Label = "rollback", "Rollback to "+lbl
+		if ro.Phase == release.PhaseFailed {
+			sp.Label = "Rollback failed • " + lbl
+		}
 		if ro.Phase == release.PhaseSucceeded {
 			sp.Tone, sp.Label = "wait", "Rolled back to "+lbl
 		}

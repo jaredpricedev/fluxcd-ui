@@ -69,13 +69,13 @@ func (p navPage) PageTitle() string {
 	return map[string]string{
 		"home": "Overview", "apps": "Applications", "promotions": "Releases",
 		"compare": "Compare", "resources": "Resources", "topology": "Topology",
-		"insights": "Insights", "automation": "Automation", "audit": "Audit log",
+		"insights": "Insights", "automation": "Automation", "audit": "Audit log", "recovery": "Emergency operations",
 	}[p.ActiveNav]
 }
 
 func (p navPage) FleetWide() bool {
 	switch p.ActiveNav {
-	case "home", "apps", "promotions", "compare", "insights":
+	case "home", "apps", "promotions", "compare", "insights", "recovery":
 		return true
 	}
 	return false
@@ -454,6 +454,18 @@ func (s *Server) handlePromoteExecute(w http.ResponseWriter, r *http.Request) {
 	authCtx := authz.WithClusterTier(r.Context(), plan.ToTier)
 	ref := store.ObjectRef{Kind: plan.Kind, Namespace: ns, Name: name}
 	gate := rel.Gate(r.Context(), plan)
+	if gate.FreezeGate != (mode == release.ModeFreezeGate) {
+		s.render(w, http.StatusConflict, "toast", toast{Error: true, Message: "Release mode has changed. Review the current pipeline."})
+		return
+	}
+	if reviewed := r.FormValue("reviewed"); reviewed != "" && reviewed != strings.Join([]string{plan.FromVersion, plan.FromDigest, plan.ToVersion, plan.ToDigest, plan.PendingDigest}, "|") {
+		s.render(w, http.StatusConflict, "toast", toast{Error: true, Message: "Build changed during review. Reopen the promotion to review the current build."})
+		return
+	}
+	if gate.FreezeGate && !gate.NothingToRelease() && plan.PendingDigest == "" {
+		s.render(w, http.StatusConflict, "toast", toast{Error: true, Message: "Primary digest unavailable. Check registry access before releasing."})
+		return
+	}
 
 	// Releasing a gate with nothing waiting would only fetch the build the
 	// primary already runs, then verify a build that never changed: refuse
@@ -797,34 +809,6 @@ func (s *Server) handleAutomation(w http.ResponseWriter, r *http.Request) {
 		ap.Sections = append(ap.Sections, sec)
 	}
 	s.render(w, http.StatusOK, "automation-page", ap)
-}
-
-// --- Audit & Activity View ---
-
-type auditPage struct {
-	navPage
-	Entries []audit.Entry
-	All     bool
-	Durable bool
-}
-
-func (s *Server) handleAudit(w http.ResponseWriter, r *http.Request) {
-	nav := s.buildNav(r, "audit")
-	all := r.URL.Query().Get("all") == "1"
-	filterCluster := nav.Cluster
-	if all {
-		filterCluster = ""
-	}
-	var entries []audit.Entry
-	if s.opts.Audit != nil {
-		entries = s.opts.Audit.List(filterCluster, 200)
-	}
-	s.render(w, http.StatusOK, "audit-page", auditPage{
-		navPage: nav,
-		Entries: entries,
-		All:     all,
-		Durable: s.opts.Audit.Durable(),
-	})
 }
 
 // --- Workload / Pod Drilldown, Pod Logs & Rollout Restart ---
