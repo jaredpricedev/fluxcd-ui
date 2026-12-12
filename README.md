@@ -2,6 +2,10 @@
 
 A fast, air-gap-friendly, multi-cluster **Flux CD Control Plane** written in Go + htmx + Tailwind CSS v4.
 
+[Watch the narrated demo](docs/fluxcd-ui-walkthrough.mp4) · [Dark mode](docs/screenshots/overview-dark.png)
+
+![Fleet overview with the cluster map and a grouped billing failure in staging](docs/screenshots/overview-light.png)
+
 ## Highlights
 
 - **Multi-Cluster Fleet Hub:** Manage `dev`, `staging`, and `prod` clusters from one UI via YAML config (`--clusters-config`), multi-context kubeconfig (`--kubeconfig-contexts`), or Kubernetes Secret auto-discovery (`--cluster-secret-namespace`).
@@ -19,7 +23,8 @@ A fast, air-gap-friendly, multi-cluster **Flux CD Control Plane** written in Go 
   - **Flux Controller Health Strip** + filterable controller logs
   - Auto-discovered **Image Automation** (`ImageRepository`, `ImagePolicy`, `ImageUpdateAutomation`), **Notifications** (`Provider`, `Alert`, `Receiver`), and **Flux Operator** (`FluxInstance`, `ResourceSet`, `ResourceSetInputProvider`) on `/automation`
 - **Delivery Insights & Prometheus metrics:** DORA metrics per tier (deployment frequency, lead time for changes, change failure rate, time to restore) with Elite/High/Medium/Low levels on `/insights`, and a separate `/metrics` listener (`--metrics-addr`, default `:9090`; chart: `metrics.serviceMonitor.enabled`) exposing fleet state, frozen clusters, promotion requests, deployments, DORA gauges and UI request metrics.
-- **Operator UX:** Triage-first **Needs Attention** panel, `Cmd+K` fuzzy command palette, deep-linkable `?inspect=` drawer with wide-mode toggle, Watchlist favorites, Bulk Reconcile/Suspend/Resume, and live **Operator Audit Trail** (`/audit`).
+- **Fleet overview** shows how management clusters deploy to workloads. Use **List** for individual apps and versions, or filter **Needs attention** to diagnose a failed source and see the objects it blocks.
+- **Operator tools** include fleet search (`Ctrl+K` or `Cmd+K`), a shareable `?inspect=` drawer, watchlists, bulk reconciliation, suspend and resume, and the operator audit trail (`/audit`). Press `?` to see keyboard shortcuts.
 
 ## Instant Local Preview (No Cluster Needed)
 
