@@ -114,6 +114,7 @@ func (s *Service) AnnotateMatrix(ctx context.Context, m *promote.Matrix) {
 						c.GatePendingDigest = eval.pendingDigest
 						c.GatePendingCommit = eval.pendingCommit
 						c.GateUpToDate = eval.usedHead && !eval.pending
+						c.GateRegistryUnavailable = !eval.usedHead && toInfo.Tag != ""
 						if eval.pending {
 							ver := cmp.Or(toInfo.Version, toInfo.Tag)
 							dig := eval.pendingDigest

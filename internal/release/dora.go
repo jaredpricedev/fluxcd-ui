@@ -126,6 +126,9 @@ func ComputeDORA(deps []Deployment, tier string, window time.Duration, now time.
 		bi := min(max(n-1-int(now.Sub(dep.Time)/d.BucketSize), 0), n-1)
 		b := &d.Series[bi]
 
+		if dep.Result == ResultSuperseded {
+			continue
+		}
 		if dep.Trigger == TriggerRollback {
 			d.Rollbacks++
 			b.Rollbacks++

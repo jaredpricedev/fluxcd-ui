@@ -140,44 +140,21 @@ func (e *Executor) Execute(ctx context.Context, plan *promote.Plan, mode, user s
 			Deadline:       now.Add(fetchTimeout),
 			By:             user,
 		}
-		unpinned := ""
-		if plan.PendingDigest != "" {
-			// The release pins the build the registry held when it was
-			// judged (the one the backup proved), in the patch that resumes
-			// the source: a tag overwritten during the fetch window cannot
-			// slip another build through. Re-holding removes the pin. It
-			// takes the place of a rollback's pin.
-			hold.ReleasePin = true
-			if toInfo.PinnedDigest != "" {
-				unpinned = "; replaced the rollback pin to " + flux.ShortRevision(toInfo.PinnedDigest)
-			}
-			if err := toCl.Store.SetGateHoldPinned(ctx, plan.Namespace, plan.Name, hold, false, plan.PendingDigest); err != nil {
-				return "", fmt.Errorf("releasing freeze-gate on %s in %s: %w", ref, plan.ToCluster, err)
-			}
-		} else {
-			// No build is known by digest, so the release follows the tag:
-			// a rollback's pin goes first (while the source is still
-			// suspended).
-			if toInfo.PinnedDigest != "" {
-				if err := toCl.Store.PinOCIDigest(ctx, plan.Namespace, plan.Name, ""); err != nil {
-					return "", fmt.Errorf("removing the rollback pin of %s in %s: %w", ref, plan.ToCluster, err)
-				}
-				unpinned = "; removed the rollback pin to " + flux.ShortRevision(toInfo.PinnedDigest)
-			}
-			if err := toCl.Store.SetGateHold(ctx, plan.Namespace, plan.Name, hold, false); err != nil {
-				return "", fmt.Errorf("releasing freeze-gate on %s in %s: %w", ref, plan.ToCluster, err)
-			}
+		if plan.PendingDigest == "" {
+			return "", errors.New("cannot release without a verified target digest. Check registry access and refresh the release")
 		}
-		_ = toCl.Store.RequestReconcile(ctx, []store.ObjectRef{ref})
-		switch {
-		case plan.PendingDigest != "":
-			detail = fmt.Sprintf("Released freeze-gate on %s in %s (fetching %s, pinned by digest; will re-hold automatically)", ref, plan.ToCluster, flux.ShortRevision(plan.PendingDigest))
-		case plan.FromDigest != "":
-			detail = fmt.Sprintf("Released freeze-gate on %s in %s (fetching build proven in %s; will re-hold automatically)", ref, plan.ToCluster, plan.FromCluster)
-		default:
-			detail = fmt.Sprintf("Released freeze-gate on %s in %s (manual break-glass release — upstream %s unavailable; will re-hold automatically)", ref, plan.ToCluster, plan.FromCluster)
+		if toInfo.Digest != plan.ToDigest || toInfo.URL != plan.OCIURL || toInfo.Tag != plan.FromVersion || (toInfo.GateHold != nil && toInfo.GateHold.State == store.GateStateReleasing) {
+			return "", errors.New("the target changed or is already releasing. Refresh the release")
 		}
-		detail += unpinned
+		hold.ReleasePin = true
+		if err := toCl.Store.SetGateHoldPinned(ctx, toInfo, hold, false, plan.PendingDigest); err != nil {
+			return "", fmt.Errorf("releasing freeze-gate on %s in %s: %w", ref, plan.ToCluster, err)
+		}
+		detail = fmt.Sprintf("Released freeze-gate on %s in %s (fetching %s, pinned by digest; will re-hold automatically) · spec.suspend=false, spec.ref.digest=%[3]s", ref, plan.ToCluster, plan.PendingDigest)
+		if err := toCl.Store.RequestReconcile(ctx, []store.ObjectRef{ref}); err != nil {
+			detail += "; reconcile request failed, waiting for source polling"
+		}
+
 	default:
 		return "", fmt.Errorf("unknown promotion mode %q", mode)
 	}

@@ -56,12 +56,13 @@ type Cell struct {
 	Request      string // an open promotion request into this cell ("1.2.0 awaiting approval 0/1")
 
 	// Freeze-gate state (for mode: freeze-gate OCIRepository stages).
-	GateHeld          bool   // OCIRepository is managed by a freeze-gate hold
-	GateState         string // "held" or "releasing"
-	GatePendingDigest string // newer digest waiting in registry (from OCI HEAD)
-	GatePendingCommit string // org.opencontainers.image.revision of pending digest, when available
-	GateUpToDate      bool   // the registry says the primary already runs what its tag holds: nothing to release
-	GateWarning       string // e.g. controller owns spec.suspend in managedFields
+	GateHeld                bool   // OCIRepository is managed by a freeze-gate hold
+	GateState               string // "held" or "releasing"
+	GatePendingDigest       string // newer digest waiting in registry (from OCI HEAD)
+	GatePendingCommit       string // org.opencontainers.image.revision of pending digest, when available
+	GateRegistryUnavailable bool   // no primary digest could be resolved
+	GateUpToDate            bool   // the registry says the primary already runs what its tag holds: nothing to release
+	GateWarning             string // e.g. controller owns spec.suspend in managedFields
 }
 
 // MatrixRow is one promotable OCIRepository or HelmRelease tracked across clusters.

@@ -86,6 +86,11 @@ func (r ReleaseStatus) Summary() string {
 // version and digest.
 func SplitVersion(rev string) (version, digest string) {
 	rev = strings.TrimSpace(rev)
+	// During a pinned fetch the previous artifact can have a bare digest.
+	// It is still the running build, even when the new pin differs.
+	if strings.HasPrefix(rev, "sha256:") && !strings.Contains(rev, "@") {
+		return "", rev
+	}
 	if head, tail, ok := strings.Cut(rev, "@"); ok {
 		return head, tail
 	}
@@ -185,6 +190,12 @@ func (s *Store) consumerStatus(ctx context.Context, oci *sourcev1.OCIRepository,
 			rs.Problems = append(rs.Problems, label+": "+cmp.Or(d.Status.Message, "failed"))
 		case !applied || d.Status.State != flux.StateReady:
 			rs.Pending = append(rs.Pending, label)
+		default:
+			// A source may have been cached for minutes while a downstream
+			// HelmRelease was failing. Start the soak at the last recovery.
+			if c := apimeta.FindStatusCondition(d.Conditions, meta.ReadyCondition); c != nil && c.Status == "True" && c.LastTransitionTime.Time.After(rs.ReadySince) {
+				rs.ReadySince = c.LastTransitionTime.Time
+			}
 		}
 		// The pods of an object with a kubeConfig run on another cluster,
 		// which this store cannot see.
@@ -199,7 +210,11 @@ func (s *Store) consumerStatus(ctx context.Context, oci *sourcev1.OCIRepository,
 	hrOK = hrOK && s.State(hk.ID).Synced
 	var hrs map[string]*helmv2.HelmRelease
 	if hrOK {
-		hrs, _ = s.helmReleases(ctx)
+		var err error
+		hrs, err = s.helmReleases(ctx)
+		if err != nil {
+			rs.Pending = append(rs.Pending, "HelmRelease list unavailable")
+		}
 		for _, key := range slices.Sorted(maps.Keys(hrs)) {
 			hr := hrs[key]
 			r := hr.Spec.ChartRef
@@ -210,7 +225,10 @@ func (s *Store) consumerStatus(ctx context.Context, oci *sourcev1.OCIRepository,
 		}
 	}
 	if kk, ok := flux.KindByID("kustomizations"); ok && s.State(kk.ID).Synced {
-		kss, _ := s.kustomizations(ctx)
+		kss, err := s.kustomizations(ctx)
+		if err != nil {
+			rs.Pending = append(rs.Pending, "Kustomization list unavailable")
+		}
 		for _, ks := range kss {
 			r := ks.Spec.SourceRef
 			if r.Kind != sourcev1.OCIRepositoryKind || r.Name != oci.Name || cmp.Or(r.Namespace, ks.Namespace) != oci.Namespace {

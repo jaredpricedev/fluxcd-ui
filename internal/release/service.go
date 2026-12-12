@@ -370,6 +370,9 @@ func (s *Service) Gate(ctx context.Context, plan *promote.Plan) Gate {
 
 // Request records a promotion request for a stage that needs approval.
 func (s *Service) Request(ctx context.Context, plan *promote.Plan, mode string, g Gate, requester authz.Identity, requestedBy string) (Request, bool, error) {
+	if mode == ModeFreezeGate && plan.PendingDigest == "" && !g.NothingToRelease() {
+		return Request{}, false, errors.New(registryRequired)
+	}
 	if cmp.Or(mode, ModeClusterPatch) == ModeClusterPatch {
 		// Refuse now rather than when the request is approved.
 		if err := s.Exec.CheckDirectPatch(ctx, plan); err != nil {
@@ -622,6 +625,10 @@ func (s *Service) judge(ctx context.Context, req Request) judgement {
 		// Digest-pinned approval safety: if primary's overwritten tag changed in
 		// the registry since this request was created, supersede the request
 		// instead of releasing an unapproved build.
+		if req.TargetDigest == "" && plan.PendingDigest != "" {
+			j.planErr = errors.New("request has no target digest. Cancel and review the current build")
+			return j
+		}
 		if req.TargetDigest != "" {
 			if plan.ToDigest == req.TargetDigest {
 				j.done = true
@@ -712,16 +719,13 @@ func (s *Service) record(ctx context.Context, plan *promote.Plan, mode, trigger,
 	d := Deployment{
 		KindID: plan.KindID, Kind: plan.Kind, Namespace: plan.Namespace, Name: plan.Name,
 		Cluster: plan.ToCluster, Tier: plan.ToTier,
-		Version: plan.FromVersion, Digest: plan.FromDigest, PreviousVersion: plan.ToVersion,
+		Version: plan.FromVersion, Digest: plan.FromDigest, PreviousVersion: plan.ToVersion, PreviousDigest: plan.ToDigest,
 		Label: labelOf(plan.FromVersion, plan.FromLabel), PreviousLabel: labelOf(plan.ToVersion, plan.ToLabel),
 		Mode: cmp.Or(mode, ModeClusterPatch), Trigger: trigger, By: by,
 	}
 	if d.Mode == ModeFreezeGate {
-		// A freeze-gate release fetches whatever the primary's own tag
-		// holds: that build is the deployment, not the backup's (which the
-		// plan names when no build was known to be waiting). Its digest is
-		// the one waiting in the registry, else the one fetched, which
-		// finishGateRelease fills in.
+		// The primary artifact and its proving build can have different
+		// digests. Keep the primary pin and the digest it replaced.
 		d.Digest = plan.PendingDigest
 		if d.Digest == "" {
 			d.Version, d.Label = cmp.Or(plan.ToVersion, d.Version), ""

@@ -129,7 +129,7 @@ func TestAutoPromoteVerifyAndRollback(t *testing.T) {
 		t.Fatalf("payments-api rollout = %s: %s", r.Phase, r.Message)
 	}
 	r := rolloutOf(t, svc, chk[0].ID)
-	if r.Phase != release.PhaseRolledBack || !strings.Contains(r.Message, "CrashLoopBackOff") {
+	if r.Phase != release.PhaseFailed || !strings.Contains(r.Message, "CrashLoopBackOff") {
 		t.Fatalf("checkout-ui rollout = %s: %s", r.Phase, r.Message)
 	}
 	if got := ociTag(t, mgr, "staging", "checkout-ui"); got != "2.0.3" {
@@ -139,7 +139,7 @@ func TestAutoPromoteVerifyAndRollback(t *testing.T) {
 		t.Fatalf("2.1.0 must be blocked: %+v %v", b, ok)
 	}
 	chk = deploymentsOf(t, svc, "checkout-ui", "staging")
-	if len(chk) != 2 || chk[0].Trigger != release.TriggerRollback || chk[1].Result != release.ResultRolledBack {
+	if len(chk) != 2 || chk[0].Trigger != release.TriggerRollback || chk[1].Result != release.ResultFailed {
 		t.Fatalf("checkout-ui deployments = %+v", chk)
 	}
 
@@ -154,7 +154,7 @@ func TestAutoPromoteVerifyAndRollback(t *testing.T) {
 		t.Fatalf("stage status = %q", st.Message)
 	}
 	chk = deploymentsOf(t, svc, "checkout-ui", "staging")
-	if chk[0].Result != release.ResultSucceeded || chk[1].RestoredAt.IsZero() {
+	if chk[0].Result != release.ResultSucceeded || chk[1].RestoredAt.IsZero() || chk[1].Result != release.ResultRolledBack {
 		t.Fatalf("after the rollback passed: %+v", chk)
 	}
 

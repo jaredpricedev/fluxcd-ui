@@ -328,9 +328,9 @@ func TestFreezeGateApprovalSupersededWhenTagOverwritten(t *testing.T) {
 	}
 }
 
-// Backup-driven fallback (no OCI registry creds), fetch timeout re-hold, and
+// Registry outage (no OCI registry creds), fetch timeout re-hold, and
 // break-glass planning when backup is offline.
-func TestFreezeGateBackupFallbackAndFetchTimeout(t *testing.T) {
+func TestFreezeGateFailsClosedAndRecoversFromFetchTimeout(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
 
@@ -345,7 +345,7 @@ func TestFreezeGateBackupFallbackAndFetchTimeout(t *testing.T) {
 		},
 	)
 	policy := &release.Policy{Pipelines: []release.Pipeline{{
-		Name: "fallback",
+		Name: "registry-offline",
 		Stages: []release.Stage{
 			{Cluster: "backup", Verify: release.Verify{Disabled: true}},
 			{
@@ -358,7 +358,7 @@ func TestFreezeGateBackupFallbackAndFetchTimeout(t *testing.T) {
 		},
 	}}}
 	_ = policy.Normalize()
-	// Note: OCI client is nil -> backup-driven fallback mode!
+	// No OCI client is available to resolve the primary tag.
 	svc := release.NewService(policy, mgr, &release.Executor{Clusters: mgr}, state.NewMemory(), nil, slog.New(slog.DiscardHandler))
 	svc.SetClock(func() time.Time { return now })
 
@@ -369,10 +369,10 @@ func TestFreezeGateBackupFallbackAndFetchTimeout(t *testing.T) {
 		t.Fatalf("expected held on initial baseline, got %+v", pInfo)
 	}
 	if st, _ := svc.StageStatus("ocirepositories/flux-system/app", "primary"); !strings.Contains(st.Message, "registry not checked") {
-		t.Fatalf("expected fallback hint in stage note, got %q", st.Message)
+		t.Fatalf("expected registry warning in stage note, got %q", st.Message)
 	}
 
-	// Backup receives a new digest and soaks 10m -> fallback releases primary!
+	// Even a qualified backup does not identify the primary digest.
 	bOCI := &sourcev1.OCIRepository{}
 	_ = backup.client.Get(ctx, client.ObjectKey{Namespace: "flux-system", Name: "app"}, bOCI)
 	bOCI.Status.Artifact = &fluxmeta.Artifact{Revision: "1.0.0@sha256:backup-v2", LastUpdateTime: metav1.NewTime(now)}
@@ -385,13 +385,9 @@ func TestFreezeGateBackupFallbackAndFetchTimeout(t *testing.T) {
 	now = now.Add(10 * time.Minute)
 	svc.Reconcile(ctx)
 	pInfo, _ = primary.store.OCIRepo(ctx, "flux-system", "app")
-	if pInfo.Suspended || pInfo.GateHold.State != store.GateStateReleasing {
-		t.Fatalf("backup-driven fallback did not release primary: suspended=%v hold=%+v", pInfo.Suspended, pInfo.GateHold)
+	if !pInfo.Suspended || pInfo.GateHold.State != store.GateStateHeld {
+		t.Fatal("released an unresolved tag")
 	}
-	if st, _ := svc.StageStatus("ocirepositories/flux-system/app", "primary"); !strings.Contains(st.Message, "proven by") {
-		t.Fatalf("expected fallback release note naming backup proof, got %q", st.Message)
-	}
-
 	// Simulate forged releasing annotation missing sourceCluster/sourceObject and past deadline:
 	// timeout re-hold must re-populate sourceCluster and sourceObject.
 	_ = primary.store.SetGateHold(ctx, "flux-system", "app", &store.GateHoldState{
@@ -405,11 +401,11 @@ func TestFreezeGateBackupFallbackAndFetchTimeout(t *testing.T) {
 	}
 
 	// Unreachable backup (watch error) must NOT count as healthy soak, must surface
-	// unreachable status in fallback mode, and must restart soak after recovery.
+	// unreachable status even with the registry offline, and must restart soak after recovery.
 	backup.store.SetWatchError(errors.New("Get \"https://10.0.0.2:6443/version\": dial tcp 10.0.0.2:6443: connect: connection refused"))
 	svc.Reconcile(ctx)
 	if st, _ := svc.StageStatus("ocirepositories/flux-system/app", "primary"); !strings.Contains(st.Message, "upstream cluster backup unreachable") {
-		t.Fatalf("fallback stage note during outage = %q, want upstream unreachable", st.Message)
+		t.Fatalf("stage note during outage = %q, want upstream unreachable", st.Message)
 	}
 	plan, err := svc.Plan(ctx, "ocirepositories", "flux-system", "app", "backup", "primary")
 	if err != nil || !plan.Offers(release.ModeFreezeGate) {
@@ -420,7 +416,7 @@ func TestFreezeGateBackupFallbackAndFetchTimeout(t *testing.T) {
 		t.Fatalf("unreachable backup Gate: SourceErr=%v SoakMet=%v (want concise non-URL error)", g.SourceErr, g.SoakMet())
 	}
 	detail, err := svc.Exec.Execute(ctx, plan, release.ModeFreezeGate, "admin", false)
-	if err != nil || !strings.Contains(detail, "manual break-glass release — upstream backup unavailable") {
+	if err == nil || !strings.Contains(err.Error(), "target digest") {
 		t.Fatalf("break-glass Execute detail = %q, err=%v", detail, err)
 	}
 
@@ -692,6 +688,10 @@ func TestPolicyWarnsWhenBuildSkewReachesSoak(t *testing.T) {
 // release replaces the pin with its own, which its re-hold removes, so the
 // source follows the tag again.
 func TestFreezeGateRollbackPinsPreviousBuild(t *testing.T) {
+	t.Run("available", func(t *testing.T) { testRollbackPin(t, true) })
+	t.Run("garbage collected", func(t *testing.T) { testRollbackPin(t, false) })
+}
+func testRollbackPin(t *testing.T, retained bool) {
 	ctx := context.Background()
 	now := time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
 
@@ -832,8 +832,36 @@ func TestFreezeGateRollbackPinsPreviousBuild(t *testing.T) {
 	for _, r := range ros {
 		phases = append(phases, r.Phase+" "+r.Digest)
 	}
-	if !slices.Contains(phases, release.PhaseRolledBack+" sha256:primary-v2") {
-		t.Fatalf("rollouts = %q, want v2 rolled back", phases)
+	if !slices.Contains(phases, release.PhaseFailed+" sha256:primary-v2") {
+		t.Fatalf("rollouts = %q, want failed v2 until rollback verified", phases)
+	}
+
+	// While the new pin is outstanding, Flux may still report v2 as a
+	// bare digest. It has not been superseded by a newer release.
+	setArtifact(primary.client, "app-primary", "sha256:primary-v2", "commit-2")
+	now = now.Add(15 * time.Second)
+	svc.Reconcile(ctx)
+	ros, _ = svc.Rollouts.List(ctx)
+	if len(ros) != 2 || !ros[0].Active() {
+		t.Fatalf("rollback stopped while waiting for v1: %+v", ros)
+	}
+	if !retained {
+		now = now.Add(3 * time.Minute)
+		svc.Reconcile(ctx)
+		ros, _ = svc.Rollouts.List(ctx)
+		if !primaryOCI().Spec.Suspend || ros[0].Phase != release.PhaseFailed || !strings.Contains(ros[0].Message, "registry retention") || ros[1].Phase != release.PhaseFailed {
+			t.Fatalf("rollback failure not reported: %+v", ros)
+		}
+		ds, _ := svc.History.List(ctx)
+		for _, d := range ds {
+			if !d.RestoredAt.IsZero() || d.Result != release.ResultFailed {
+				t.Errorf("false recovery: %+v", d)
+			}
+		}
+		if _, ok := svc.Rollouts.BlockedVersion(ctx, ros[0].Object(), ros[0].Version, ros[0].Digest); ok {
+			t.Fatal("unavailable previous artifact blocked as a bad build")
+		}
+		return
 	}
 
 	// source-controller fetches v1: the gate holds again, the pin stays,

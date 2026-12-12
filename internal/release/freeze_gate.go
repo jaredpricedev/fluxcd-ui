@@ -120,7 +120,7 @@ spec:
   suspend: false # temporarily resumed for one fetch, then re-held
 `, ns, name, to, cmp.Or(toInfo.URL, "oci://..."), toInfo.Tag, name, ns, store.GateHoldAnnotation, toInfo.URL)
 	if pendingDigest != "" {
-		yamlNote += fmt.Sprintf("# Expected primary digest from registry HEAD: %s\n", pendingDigest)
+		yamlNote += fmt.Sprintf("  ref:\n    tag: %q\n    digest: %q # removed when the source is held again\n", toInfo.Tag, pendingDigest)
 	}
 
 	return &promote.Plan{
@@ -273,7 +273,7 @@ func (s *Service) updateGateRecord(ctx context.Context, key string, fn func(*gat
 //     soon as source-controller pulls the new digest, or on timeout).
 //  2. Auto-enrolls OCIRepositories in mode: freeze-gate stages into the "held"
 //     state (spec.suspend: true + gate-hold annotation).
-//  3. Detects pending builds via OCI HEAD (with backup-driven fallback), checks
+//  3. Detects pending builds via OCI HEAD (requires registry access), checks
 //     backup soak/health + commit/skew correlation, and releases or requests
 //     approval.
 func (s *Service) reconcileFreezeGates(ctx context.Context, activeStages, activeObjects, activeCandidates map[string]bool) {
@@ -387,7 +387,7 @@ func (s *Service) reconcileFreezeGates(ctx context.Context, activeStages, active
 				}
 				msg := s.reconcileOneFreezeGate(ctx, toCl, toInfo, ref, srcCluster, srcStage, srcName, auto, rollouts, requests, records[sk], activeCandidates)
 				if toInfo.PinnedDigest != "" && toInfo.Suspended {
-					msg += fmt.Sprintf(" · rolled back: pinned to %s until the next release", flux.ShortRevision(toInfo.PinnedDigest))
+					msg += fmt.Sprintf(" · recovery pinned to %s until the next release", flux.ShortRevision(toInfo.PinnedDigest))
 				}
 				s.setStatus(objKey, st.Cluster, StageStatus{Pipeline: ref.Pipeline.Name, Auto: auto, Message: msg})
 			}
@@ -433,21 +433,44 @@ func (s *Service) finishGateRelease(ctx context.Context, toCl *cluster.Cluster, 
 		var err error
 		if hold.ReleasePin {
 			// The release pinned the build it fetched: follow the tag again.
-			err = toCl.Store.SetGateHoldPinned(ctx, toInfo.Namespace, toInfo.Name, next, true, "")
+			err = toCl.Store.SetGateHoldPinned(ctx, toInfo, next, true, "")
 		} else {
-			err = toCl.Store.SetGateHold(ctx, toInfo.Namespace, toInfo.Name, next, true)
+			err = toCl.Store.SetGateHoldPinned(ctx, toInfo, next, true, toInfo.PinnedDigest)
 		}
 		if err != nil {
 			s.Log.Warn("re-holding OCIRepository after release", "cluster", toCl.Config.Name, "object", objKey, "err", err)
 			return err
 		}
+		pin := toInfo.PinnedDigest
+		if hold.ReleasePin {
+			pin = ""
+		}
+		reason += fmt.Sprintf(" · spec.suspend=true, spec.ref.digest=%s", cmp.Or(pin, "unset"))
 		s.audit(next.By, nil, toCl.Config.Name, "gate-hold", targetRef, reason, audit.StatusOK, nil)
 		return nil
 	}
 
 	if toInfo.Digest != "" && toInfo.Digest != hold.PreviousDigest {
 		reason := fmt.Sprintf("Fetched %s and re-held OCIRepository", flux.ShortRevision(toInfo.Digest))
-		_ = rehold(reason)
+		if err := rehold(reason); err != nil {
+			return "retrying source hold: " + err.Error()
+		}
+		if hold.TargetDigest != "" && toInfo.Digest != hold.TargetDigest {
+			driftMsg := fmt.Sprintf("Expected %s when releasing %s in %s, but source-controller pulled %s.",
+				flux.ShortRevision(hold.TargetDigest), toInfo.Name, toCl.Config.Name, flux.ShortRevision(toInfo.Digest))
+			s.audit(cmp.Or(hold.By, pipelineBy(pipeline)), nil, toCl.Config.Name, "gate-drift", targetRef, driftMsg, audit.StatusError, errors.New("digest changed during fetch"))
+			s.emit(Event{
+				Type: EventPromotionFailed, Severity: "warning",
+				Title:   fmt.Sprintf("Unexpected digest on %s in %s", toInfo.Name, toCl.Config.Name),
+				Text:    driftMsg,
+				Cluster: toCl.Config.Name, Tier: toCl.Config.Tier, Kind: sourcev1.OCIRepositoryKind, Namespace: toInfo.Namespace, Name: toInfo.Name, By: hold.By,
+			})
+
+			if ro, ok := s.activeGateRollout(ctx, objKey, toCl.Config.Name); ok {
+				s.finish(ctx, ro, PhaseFailed, ResultFailed, driftMsg)
+			}
+			return driftMsg
+		}
 		s.updateGateRecord(ctx, sk, func(r *gateRecord) {
 			if hold.BackupDigest != "" {
 				r.LastReleasedBackupDigest = hold.BackupDigest
@@ -461,17 +484,7 @@ func (s *Service) finishGateRelease(ctx context.Context, toCl *cluster.Cluster, 
 			s.updateRollout(ctx, ro.ID, func(x *Rollout) { x.Digest, x.Label = toInfo.Digest, label })
 			_ = s.History.Update(ctx, ro.ID, func(d *Deployment) { d.Digest, d.Label = toInfo.Digest, labelOf(d.Version, label) })
 		}
-		if hold.TargetDigest != "" && toInfo.Digest != hold.TargetDigest {
-			driftMsg := fmt.Sprintf("Expected %s when releasing %s in %s, but source-controller pulled %s (tag was overwritten during the fetch window).",
-				flux.ShortRevision(hold.TargetDigest), toInfo.Name, toCl.Config.Name, flux.ShortRevision(toInfo.Digest))
-			s.audit(cmp.Or(hold.By, pipelineBy(pipeline)), nil, toCl.Config.Name, "gate-drift", targetRef, driftMsg, audit.StatusError, errors.New("digest changed during fetch"))
-			s.emit(Event{
-				Type: EventPromotionFailed, Severity: "warning",
-				Title:   fmt.Sprintf("Overwritten-tag drift on %s in %s", toInfo.Name, toCl.Config.Name),
-				Text:    driftMsg,
-				Cluster: toCl.Config.Name, Tier: toCl.Config.Tier, Kind: sourcev1.OCIRepositoryKind, Namespace: toInfo.Namespace, Name: toInfo.Name, By: hold.By,
-			})
-		}
+
 		return "fetched " + flux.ShortRevision(toInfo.Digest) + " and re-held"
 	}
 
@@ -480,13 +493,22 @@ func (s *Service) finishGateRelease(ctx context.Context, toCl *cluster.Cluster, 
 		deadline = hold.StartedAt.Add(cmp.Or(stage.FreezeGate.FetchTimeout.Duration, 2*time.Minute))
 	}
 	if !deadline.IsZero() && now.After(deadline) {
-		_ = rehold("Fetch timed out without a new digest; re-held OCIRepository")
+		if err := rehold("Fetch timed out without a new digest; re-held OCIRepository"); err != nil {
+			return "retrying source hold: " + err.Error()
+		}
 		s.backoff(sk+"@fetch-timeout", "fetch timed out")
 		// The primary still runs the build it ran: there is nothing to
-		// verify, and nothing failed that should be blocked. A rollback's
-		// verification goes on: it has a build to restore.
-		if ro, ok := s.activeGateRollout(ctx, objKey, toCl.Config.Name); ok && ro.RollbackOf == "" {
-			s.finish(ctx, ro, PhaseSuperseded, ResultSucceeded,
+		// verify. A missing rollback artifact is a recovery failure, not
+		// evidence that the previously healthy version is bad.
+		if ro, ok := s.activeGateRollout(ctx, objKey, toCl.Config.Name); ok {
+			if ro.RollbackOf != "" {
+				msg := fmt.Sprintf("Rollback fetch timed out for %s. Check registry retention and source access. Gate held on %s.", ro.Digest, toInfo.Digest)
+				s.finish(ctx, ro, PhaseFailed, ResultFailed, msg)
+				s.audit("fluxcd-ui", nil, ro.Cluster, "verify", ro.Target(), msg, audit.StatusError, nil)
+				s.emit(Event{Type: EventVerificationFailed, Severity: "error", Title: "Rollback fetch failed for " + ro.Name, Text: msg, Cluster: ro.Cluster, Tier: ro.Tier, Kind: ro.Kind, Namespace: ro.Namespace, Name: ro.Name, Version: ro.Version, By: ro.By})
+				return msg
+			}
+			s.finish(ctx, ro, PhaseSuperseded, ResultSuperseded,
 				fmt.Sprintf("fetch timed out: %s pulled no new build, so there was nothing to verify", toCl.Config.Name))
 		}
 		return "fetch timed out; re-held"
@@ -533,8 +555,7 @@ type gateEval struct {
 }
 
 // evalGatePending decides whether primary's held OCIRepository has a pending
-// build to release, using OCI HEAD when available and falling back to
-// backup-driven detection when registry credentials are not configured.
+// build to release. Registry read access is required to pin it.
 // The controller records what it observes (record); the release dialog
 // asks without writing anything.
 func (s *Service) evalGatePending(ctx context.Context, toCl *cluster.Cluster, toInfo store.OCIRepoInfo, srcInfo *store.OCIRepoInfo, stage Stage, rec gateRecord, record bool) gateEval {
@@ -545,7 +566,7 @@ func (s *Service) evalGatePending(ctx context.Context, toCl *cluster.Cluster, to
 		return gateEval{} // not gated: no tag to watch
 	}
 
-	// Path A: OCI HEAD digest check (preferred when registry credentials exist).
+	// Only the primary registry can identify the artifact to pin.
 	if head, err := s.headPrimary(ctx, toInfo.URL, toInfo.Tag, toInfo.Digest, false); err == nil && head.Digest != "" {
 		if head.Digest == toInfo.Digest {
 			// Primary matches registry; keep backup baseline in sync.
@@ -604,30 +625,11 @@ func (s *Service) evalGatePending(ctx context.Context, toCl *cluster.Cluster, to
 			proof: fmt.Sprintf("the backup pulled its build %s ago; this one was %s %s ago", FormatDuration(now.Sub(pulled)), how, FormatDuration(now.Sub(built)))}
 	}
 
-	// Path B: Backup-driven fallback (no OCI registry credentials or HEAD unavailable).
-	if srcInfo == nil || srcInfo.Digest == "" {
-		return gateEval{pending: false}
-	}
-	if rec.LastReleasedBackupDigest == "" {
-		// On initial adoption, only mark pending if backup is clearly newer than primary.
-		if !srcInfo.LastUpdateTime.IsZero() && !toInfo.LastUpdateTime.IsZero() && srcInfo.LastUpdateTime.After(toInfo.LastUpdateTime.Add(skew)) {
-			return gateEval{pending: true, proof: backupDrivenProof}
-		}
-		if record {
-			s.updateGateRecord(ctx, sk, func(r *gateRecord) {
-				r.LastReleasedBackupDigest = srcInfo.Digest
-				r.LastReleasedPrimaryDigest = toInfo.Digest
-			})
-		}
-		return gateEval{pending: false}
-	}
-	if srcInfo.Digest == rec.LastReleasedBackupDigest {
-		return gateEval{pending: false}
-	}
-	return gateEval{pending: true, proof: backupDrivenProof}
+	// The backup digest cannot identify the environment-specific target.
+	return gateEval{}
 }
 
-const backupDrivenProof = "the backup pulled a new build since the last release (the registry was not checked)"
+const registryRequired = "held · registry not checked. Restore registry read access to pin the primary digest"
 
 // freezeGateGate judges a freeze-gate release as the controller does before
 // releasing on its own: the backup's own variant source (its tag, not the
@@ -683,6 +685,8 @@ func (s *Service) freezeGateGate(ctx context.Context, plan *promote.Plan, g Gate
 	rec := s.loadGateRecords(ctx)[stageKey("ocirepositories/"+plan.Namespace+"/"+plan.Name, plan.ToCluster)]
 	eval := s.evalGatePending(ctx, toCl, toInfo, srcInfo, stage, rec, false)
 	switch {
+	case eval.pending && (eval.pendingDigest != plan.PendingDigest || toInfo.Digest != plan.ToDigest || srcInfo.Digest != plan.FromDigest):
+		g.Unproven = "build changed during review. Refresh the plan"
 	case eval.waitReason != "":
 		g.Unproven = eval.waitReason
 	case eval.pending:
@@ -690,7 +694,7 @@ func (s *Service) freezeGateGate(ctx context.Context, plan *promote.Plan, g Gate
 	case eval.usedHead:
 		g.UpToDate = true
 	default:
-		g.Unproven = fmt.Sprintf("%s has pulled no new build since the last release, and the registry could not be checked", plan.FromCluster)
+		g.Unproven = registryRequired
 	}
 	return g
 }
@@ -733,7 +737,7 @@ func (s *Service) reconcileOneFreezeGate(
 			if srcUnreachable {
 				return fmt.Sprintf("held · upstream cluster %s unreachable", srcCluster)
 			}
-			return "held · up to date (registry not checked)"
+			return registryRequired
 		}
 		return "held · up to date"
 	}
@@ -800,6 +804,10 @@ func (s *Service) reconcileOneFreezeGate(
 		return s.backoff(candKey, "cannot plan release: "+err.Error())
 	}
 
+	// The fresh registry lookup may have crossed another push since proof.
+	if plan.PendingDigest != eval.pendingDigest || plan.FromDigest != srcInfo.Digest || plan.ToDigest != toInfo.Digest {
+		return "build changed while checking proof. Waiting for the next check"
+	}
 	if stage.Approval.Required {
 		for _, r := range requests {
 			if r.KindID == "ocirepositories" && r.Namespace == toInfo.Namespace && r.Name == toInfo.Name && r.To == toCl.Config.Name &&

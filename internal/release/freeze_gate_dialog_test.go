@@ -309,23 +309,19 @@ func TestFreezeGateApprovedRequestWithNothingToRelease(t *testing.T) {
 	}
 }
 
-// A release verifies the primary's own build, under the primary's own tag,
-// whatever the backup runs. When it fetches nothing (here, nothing was
-// waiting) its verification ends with the fetch, without failing or
-// blocking a build that never changed.
+// A registry manifest disappears before the source fetch. No artifact changes.
 func TestFreezeGateReleaseVerifiesThePrimarysBuild(t *testing.T) {
 	ctx := t.Context()
 	k := newKmbldrGate(t, false)
+	k.push(ctx, t, "c2", true)
+	*k.now = k.now.Add(31 * time.Minute)
 	plan, _ := k.gate(ctx, t)
-	if plan.PendingDigest != "" || plan.FromVersion != "2.0.0-dev2" {
-		t.Fatalf("plan: pending %q from %q", plan.PendingDigest, plan.FromVersion)
-	}
 	if _, err := k.svc.Exec.Execute(ctx, plan, release.ModeFreezeGate, "ada", false); err != nil {
 		t.Fatal(err)
 	}
 	d := k.svc.Promoted(ctx, plan, release.ModeFreezeGate, release.TriggerManual, "ada")
 	rs, _ := k.svc.Rollouts.List(ctx)
-	if d.Version != "2.0.0-dev1" || d.Digest != "" || len(rs) != 1 || rs[0].Version != "2.0.0-dev1" || rs[0].Digest != "" || rs[0].Shown() != "2.0.0-dev1" {
+	if d.Version != "2.0.0-dev1" || d.Digest != "sha256:dev1-c2" || len(rs) != 1 || rs[0].Version != "2.0.0-dev1" || rs[0].Digest != d.Digest {
 		t.Fatalf("deployment %s %q, rollouts %+v: want the primary's 2.0.0-dev1", d.Version, d.Digest, rs)
 	}
 
@@ -496,5 +492,27 @@ func TestApprovalOutlook(t *testing.T) {
 	}
 	if got, _ := k.svc.Requests.Get(ctx, req.ID); got.Status != release.RequestPending || got.Waiting != "" {
 		t.Fatalf("judging changed the request: %+v", got)
+	}
+}
+
+func TestNoGateReleaseWithoutRegistryDigest(t *testing.T) {
+	ctx := t.Context()
+	k := newKmbldrGate(t, true)
+	k.push(ctx, t, "c2", true)
+	*k.now = k.now.Add(31 * time.Minute)
+	k.svc.Exec.OCI = nil
+	plan, g := k.gate(ctx, t)
+	if plan.PendingDigest != "" || g.Ready() {
+		t.Fatal("unresolved target shown as ready")
+	}
+	if _, _, err := k.svc.Request(ctx, plan, release.ModeFreezeGate, g, authz.Identity{User: "dev"}, ""); err == nil {
+		t.Fatal("unbound request was accepted")
+	}
+	if _, err := k.svc.Exec.Execute(ctx, plan, release.ModeFreezeGate, "admin", true); err == nil {
+		t.Fatal("an override released an unpinned build")
+	}
+	info, err := k.primary.store.OCIRepo(ctx, "flux-system", "payments-2.0.0-dev1")
+	if err != nil || !info.Suspended {
+		t.Fatalf("expected a held source: %+v %v", info, err)
 	}
 }

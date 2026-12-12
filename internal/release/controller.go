@@ -372,6 +372,7 @@ func (s *Service) verify(ctx context.Context, r Rollout) {
 		arrived = rs.Digest == r.Digest
 		movedOn = !arrived && rs.Digest != r.PreviousDigest
 	} else if r.Mode == ModeFreezeGate {
+		arrived = false
 		switch {
 		case r.Digest != "" && rs.Digest != "":
 			arrived = rs.Digest == r.Digest
@@ -382,18 +383,18 @@ func (s *Service) verify(ctx context.Context, r Rollout) {
 	}
 	if !arrived {
 		running := cmp.Or(rs.Version, "nothing")
-		if r.Mode == ModeOCIRetag && rs.Digest != "" {
+		if (r.Mode == ModeOCIRetag || r.Mode == ModeFreezeGate) && rs.Digest != "" {
 			running = artifactLabel(running, rs.Digest)
 		}
 		switch {
 		case movedOn,
-			!r.ArrivedAt.IsZero() && rs.Version != r.PreviousVersion,
-			r.ArrivedAt.IsZero() && rs.Version != r.PreviousVersion && promote.CompareVersions(rs.Version, r.Version) > 0:
+			r.Mode != ModeFreezeGate && !r.ArrivedAt.IsZero() && rs.Version != r.PreviousVersion,
+			r.Mode != ModeFreezeGate && r.ArrivedAt.IsZero() && rs.Version != r.PreviousVersion && promote.CompareVersions(rs.Version, r.Version) > 0:
 			// Someone moved the cluster on to another version.
-			s.finish(ctx, r, PhaseSuperseded, ResultSucceeded, r.Cluster+" moved on to "+running+" before verification ended")
+			s.finish(ctx, r, PhaseSuperseded, ResultSuperseded, r.Cluster+" moved on to "+running+" before verification ended")
 		case now.After(r.Deadline()):
 			if r.Mode == ModeGitPR && r.ArrivedAt.IsZero() {
-				s.finish(ctx, r, PhaseSuperseded, ResultSucceeded, "the promotion pull request was not merged within "+FormatDuration(gitPRMergeWindow))
+				s.finish(ctx, r, PhaseSuperseded, ResultSuperseded, "the promotion pull request was not merged within "+FormatDuration(gitPRMergeWindow))
 				return
 			}
 			s.fail(ctx, r, fmt.Sprintf("%s did not apply %s within %s (it runs %s)", r.Cluster, r.Shown(), FormatDuration(r.Timeout), running))
@@ -481,6 +482,16 @@ func (s *Service) finish(ctx context.Context, r Rollout, phase, result, msg stri
 	what := "Verified"
 	if r.RollbackOf != "" {
 		what = "Verified rollback:"
+		// A successful patch only starts recovery. Report the parent as
+		// rolled back once its replacement passed the full health check.
+		s.updateRollout(ctx, r.RollbackOf, func(x *Rollout) {
+			x.Phase = PhaseRolledBack
+			x.Message += ". Verified rollback to " + r.Shown()
+		})
+		_ = s.History.Update(ctx, r.RollbackOf, func(d *Deployment) {
+			d.Result, d.RestoredAt = ResultRolledBack, now
+			d.Message += ". Verified rollback to " + r.Shown()
+		})
 	}
 	s.audit("fluxcd-ui", nil, r.Cluster, "verify", r.Target(), fmt.Sprintf("%s %s", what, msg), audit.StatusOK, nil)
 	s.emit(Event{
@@ -510,8 +521,7 @@ func (s *Service) fail(ctx context.Context, r Rollout, why string) {
 		if detail, err := s.rollback(ctx, r); err != nil {
 			msg += "; rollback to " + r.PreviousShown() + " failed: " + err.Error()
 		} else {
-			phase, result = PhaseRolledBack, ResultRolledBack
-			msg += "; rolled back to " + r.PreviousShown() + ": " + detail
+			msg += "; requested rollback to " + r.PreviousShown() + ": " + detail
 		}
 	}
 	s.updateRollout(ctx, r.ID, func(x *Rollout) { x.Phase, x.Message, x.Finished = phase, msg, now })
@@ -546,7 +556,7 @@ func (s *Service) rollback(ctx context.Context, r Rollout) (string, error) {
 	s.audit("fluxcd-ui", nil, r.Cluster, "rollback", r.Target(), r.Shown()+" -> "+r.PreviousShown()+": "+detail, audit.StatusOK, nil)
 	s.emit(Event{
 		Type: EventRollback, Severity: "warning",
-		Title: fmt.Sprintf("Rolled %s back to %s in %s", r.Name, r.PreviousShown(), r.Cluster), Text: detail,
+		Title: fmt.Sprintf("Requested rollback of %s to %s in %s", r.Name, r.PreviousShown(), r.Cluster), Text: detail,
 		Cluster: r.Cluster, Tier: r.Tier, Kind: r.Kind, Namespace: r.Namespace, Name: r.Name, Version: r.PreviousVersion, By: by,
 	})
 	d := s.record(ctx, plan, mode, TriggerRollback, by)
@@ -578,9 +588,6 @@ func (s *Service) rollbackGate(ctx context.Context, r Rollout, by string) (*prom
 	if ref, ok := s.StageOf(ctx, r.KindID, r.Kind, r.Namespace, r.Name, r.Cluster); ok {
 		fetch = cmp.Or(ref.Stage().FreezeGate.FetchTimeout.Duration, fetch)
 	}
-	if err := cl.Store.PinOCIDigest(ctx, r.Namespace, r.Name, r.PreviousDigest); err != nil {
-		return nil, "", fmt.Errorf("pinning %s: %w", flux.ShortRevision(r.PreviousDigest), err)
-	}
 	now := s.now().UTC()
 	hold := &store.GateHoldState{
 		State:          store.GateStateReleasing,
@@ -594,7 +601,7 @@ func (s *Service) rollbackGate(ctx context.Context, r Rollout, by string) (*prom
 		hold.Pipeline, hold.SourceCluster, hold.SourceObject = h.Pipeline, h.SourceCluster, h.SourceObject
 	}
 	// A rollback restores service, so it is made even in a freeze.
-	if err := cl.Store.SetGateHold(ctx, r.Namespace, r.Name, hold, false); err != nil {
+	if err := cl.Store.SetGateHoldPinned(ctx, info, hold, false, r.PreviousDigest); err != nil {
 		return nil, "", fmt.Errorf("opening the gate: %w", err)
 	}
 	ref := store.ObjectRef{Kind: r.Kind, Namespace: r.Namespace, Name: r.Name}

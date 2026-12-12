@@ -14,6 +14,7 @@ import (
 // Deployment results.
 const (
 	ResultPending    = "pending"     // made, being verified
+	ResultSuperseded = "superseded"  // verification ended without a confirmed deployment
 	ResultSucceeded  = "succeeded"   // verified healthy (or not verified)
 	ResultFailed     = "failed"      // failed verification, not rolled back
 	ResultRolledBack = "rolled-back" // failed verification and rolled back
@@ -35,6 +36,7 @@ type Deployment struct {
 	Version         string `json:"version"`
 	Digest          string `json:"digest,omitempty"`
 	PreviousVersion string `json:"previousVersion,omitempty"`
+	PreviousDigest  string `json:"previousDigest,omitempty"`
 	// Label and PreviousLabel are what people read for the versions when
 	// they differ from them (see promote.DisplayVersion).
 	Label         string `json:"label,omitempty"`

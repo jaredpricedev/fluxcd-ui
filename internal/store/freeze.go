@@ -132,20 +132,21 @@ type GateHoldState struct {
 
 // OCIRepoInfo is a snapshot of an OCIRepository used by freeze-gate pipelines.
 type OCIRepoInfo struct {
-	Namespace      string
-	Name           string
-	URL            string
-	Tag            string
-	Suspended      bool
-	Version        string
-	Digest         string
-	LastUpdateTime time.Time
-	RevisionMeta   string // org.opencontainers.image.revision when present
-	CreatedMeta    string // org.opencontainers.image.created when present
-	GateHold       *GateHoldState
-	Annotations    map[string]string
-	Labels         map[string]string
-	SuspendOwner   string // non-empty if a controller's managedFields owns spec.suspend
+	ResourceVersion string
+	Namespace       string
+	Name            string
+	URL             string
+	Tag             string
+	Suspended       bool
+	Version         string
+	Digest          string
+	LastUpdateTime  time.Time
+	RevisionMeta    string // org.opencontainers.image.revision when present
+	CreatedMeta     string // org.opencontainers.image.created when present
+	GateHold        *GateHoldState
+	Annotations     map[string]string
+	Labels          map[string]string
+	SuspendOwner    string // non-empty if a controller's managedFields owns spec.suspend
 	// PinnedDigest is spec.ref.digest: a freeze-gate rollback pins the
 	// build that ran before a failed one, as its tag names the failed one,
 	// and a release pins the build it fetches until it holds again.
@@ -170,22 +171,22 @@ func ParseGateHold(annotations map[string]string) *GateHoldState {
 // spec.suspend in a single merge patch. Passing st == nil removes the
 // annotation.
 func (s *Store) SetGateHold(ctx context.Context, namespace, name string, st *GateHoldState, suspend bool) error {
-	return s.setGateHold(ctx, namespace, name, st, map[string]any{"suspend": suspend})
+	return s.setGateHold(ctx, namespace, name, "", st, map[string]any{"suspend": suspend})
 }
 
 // SetGateHoldPinned is SetGateHold that also sets spec.ref.digest (see
 // PinOCIDigest; "" removes the pin) in the same patch: a release fetches
 // the pinned build from the moment the source resumes, and a re-hold
 // follows the tag again from the moment it suspends.
-func (s *Store) SetGateHoldPinned(ctx context.Context, namespace, name string, st *GateHoldState, suspend bool, digest string) error {
+func (s *Store) SetGateHoldPinned(ctx context.Context, info OCIRepoInfo, st *GateHoldState, suspend bool, digest string) error {
 	var d any
 	if digest != "" {
 		d = digest
 	}
-	return s.setGateHold(ctx, namespace, name, st, map[string]any{"suspend": suspend, "ref": map[string]any{"digest": d}})
+	return s.setGateHold(ctx, info.Namespace, info.Name, info.ResourceVersion, st, map[string]any{"suspend": suspend, "ref": map[string]any{"digest": d}})
 }
 
-func (s *Store) setGateHold(ctx context.Context, namespace, name string, st *GateHoldState, spec map[string]any) error {
+func (s *Store) setGateHold(ctx context.Context, namespace, name, version string, st *GateHoldState, spec map[string]any) error {
 	var ann any
 	if st != nil {
 		raw, err := json.Marshal(st)
@@ -194,8 +195,13 @@ func (s *Store) setGateHold(ctx context.Context, namespace, name string, st *Gat
 		}
 		ann = string(raw)
 	}
+	metadata := map[string]any{"annotations": map[string]any{GateHoldAnnotation: ann}}
+	// A stale leader or a second approver must not replace a newer gate transition.
+	if version != "" {
+		metadata["resourceVersion"] = version
+	}
 	patch, err := json.Marshal(map[string]any{
-		"metadata": map[string]any{"annotations": map[string]any{GateHoldAnnotation: ann}},
+		"metadata": metadata,
 		"spec":     spec,
 	})
 	if err != nil {
@@ -231,14 +237,15 @@ func (s *Store) ListOCIRepos(ctx context.Context) ([]OCIRepoInfo, error) {
 
 func ociRepoInfo(oci *sourcev1.OCIRepository) OCIRepoInfo {
 	info := OCIRepoInfo{
-		Namespace:    oci.Namespace,
-		Name:         oci.Name,
-		URL:          oci.Spec.URL,
-		Suspended:    oci.Spec.Suspend,
-		GateHold:     ParseGateHold(oci.Annotations),
-		Annotations:  oci.Annotations,
-		Labels:       oci.Labels,
-		SuspendOwner: suspendFieldOwner(oci.ManagedFields),
+		ResourceVersion: oci.ResourceVersion,
+		Namespace:       oci.Namespace,
+		Name:            oci.Name,
+		URL:             oci.Spec.URL,
+		Suspended:       oci.Spec.Suspend,
+		GateHold:        ParseGateHold(oci.Annotations),
+		Annotations:     oci.Annotations,
+		Labels:          oci.Labels,
+		SuspendOwner:    suspendFieldOwner(oci.ManagedFields),
 	}
 	if oci.Spec.Reference != nil {
 		info.Tag = oci.Spec.Reference.Tag

@@ -170,3 +170,13 @@ func TestMemoReadsOncePerPass(t *testing.T) {
 		t.Fatal("a new pass reads again")
 	}
 }
+
+func TestHealthySinceIncludesRemoteRecovery(t *testing.T) {
+	hr := remoteHR("payments", metav1.ConditionTrue, "", 2, 2)
+	at := time.Now().UTC().Truncate(time.Second).Add(-time.Minute)
+	hr.Status.Conditions[0].LastTransitionTime = metav1.NewTime(at)
+	rs := variantStatus(t, variantFleet(t, variantRev, hr, remoteHR("payments-config", metav1.ConditionTrue, "", 1, 1)))
+	if !rs.Healthy() || !rs.HealthySince().Equal(at) {
+		t.Fatalf("soak began at %v, expected last HelmRelease recovery %v", rs.HealthySince(), at)
+	}
+}
