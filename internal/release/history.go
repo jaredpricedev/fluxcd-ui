@@ -23,15 +23,17 @@ const (
 // Deployment is one promotion made into a cluster: the record behind the
 // deployment history and the DORA metrics.
 type Deployment struct {
-	ID        string    `json:"id"`
-	Time      time.Time `json:"time"` // when the promotion was made
-	KindID    string    `json:"kindID"`
-	Kind      string    `json:"kind"`
-	Namespace string    `json:"namespace"`
-	Name      string    `json:"name"`
-	Cluster   string    `json:"cluster"`
-	Tier      string    `json:"tier"`
-	Pipeline  string    `json:"pipeline,omitempty"`
+	RequestID  string    `json:"requestID,omitempty"`
+	RollbackOf string    `json:"rollbackOf,omitempty"`
+	ID         string    `json:"id"`
+	Time       time.Time `json:"time"` // when the promotion was made
+	KindID     string    `json:"kindID"`
+	Kind       string    `json:"kind"`
+	Namespace  string    `json:"namespace"`
+	Name       string    `json:"name"`
+	Cluster    string    `json:"cluster"`
+	Tier       string    `json:"tier"`
+	Pipeline   string    `json:"pipeline,omitempty"`
 
 	Version         string `json:"version"`
 	Digest          string `json:"digest,omitempty"`

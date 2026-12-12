@@ -288,7 +288,7 @@ func TestObjectDrawer(t *testing.T) {
 	if res.StatusCode != http.StatusOK {
 		t.Fatalf("status = %d", res.StatusCode)
 	}
-	assertContains(t, body, "HelmRelease", "install retries exhausted", "OCIRepository/podinfo", `hx-trigger="sse:helmreleases, sse:events"`)
+	assertContains(t, body, "HelmRelease", "install retries exhausted", "OCIRepository/podinfo", `hx-trigger="sse:helmreleases, sse:events, visible:refresh"`)
 
 	res, body = get(t, srv, "/objects/helmreleases/apps/missing")
 	if res.StatusCode != http.StatusNotFound {
@@ -449,7 +449,7 @@ func TestDrawerEvents(t *testing.T) {
 
 	_, body := get(t, srv, "/objects/helmreleases/apps/podinfo")
 	assertContains(t, body,
-		`hx-trigger="sse:helmreleases, sse:events"`,
+		`hx-trigger="sse:helmreleases, sse:events, visible:refresh"`,
 		"InstallFailed", "Helm install failed: timed out", "bg-red-50", // warnings stand out
 		"NewArtifact", "OCIRepository apps/podinfo", // the source's events, labeled
 	)

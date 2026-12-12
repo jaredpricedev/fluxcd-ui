@@ -349,8 +349,12 @@
   // Don't depend on receiving a watch event for our own writes. Fetch
   // affected rows again after the informer has had time to catch up.
   const refreshResources = (kinds) => {
-    if (!document.getElementById('filters')) return;
+    const drawer = document.getElementById('drawer-body');
     for (const ms of [350, 2000]) setTimeout(() => {
+      if (drawer?.isConnected && kinds.some(kind => drawer.getAttribute('hx-get')?.startsWith('/objects/' + kind + '/'))) {
+        htmx.trigger(drawer, 'visible:refresh');
+      }
+      if (!document.getElementById('filters')) return;
       for (const id of ['summary', ...kinds.map(kind => 'rows-' + kind)]) {
         const panel = document.getElementById(id);
         if (panel) htmx.trigger(panel, 'visible:refresh');

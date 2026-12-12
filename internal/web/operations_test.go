@@ -43,6 +43,13 @@ func TestActionReviewHasNoWritesAndRejectsDrift(t *testing.T) {
 	if res.StatusCode != 200 || !strings.Contains(body, "cluster-dev1-central/gitlab") || !g.Manager.FreezeOf("dev1").Active {
 		t.Fatalf("bad unfreeze plan: %s", body)
 	}
+	res, body = doAsOIDC(srv, "POST", "/clusters/dev1/unfreeze", "", fleetAdmin)
+	if res.StatusCode != 200 {
+		t.Fatal(body)
+	}
+	_, body = doAsOIDC(srv, "GET", "/audit?all=1&q=cluster-dev1-central&part=results", "", fleetAdmin)
+	assertContains(t, body, "Unfroze dev1", "cluster-dev1-central")
+	assertNotContains(t, body, "<html")
 }
 
 func TestReviewBulkGateAndSource(t *testing.T) {
@@ -134,7 +141,12 @@ func TestWorkdayNavigation(t *testing.T) {
 		assertContains(t, body, "Running in 2 of 2 clusters", "gitlab-1.0.0-dev2", "gitlab-1.0.0-dev1", "Commit match unknown", "/flux-system/gitlab-1.0.0-dev2")
 		assertNotContains(t, body, "nothing to compare")
 	}
-	assertContains(t, getPage("/compare"), "gitlab-1.0.0-dev1")
+	assertContains(t, getPage("/compare"), "gitlab-1.0.0-dev1", "cluster-dev2-central")
+	for _, path := range []string{"helmreleases&ns=cluster-dev2-central&name=gitlab", "helmreleases&ns=cluster-dev1-east&name=payments", "kustomizations&ns=flux-system&name=gitlab-dev2-central"} {
+		body := getPage("/compare?kind=" + path)
+		assertContains(t, body, "Running in 2 of 2 clusters", "Workload comparison")
+		assertNotContains(t, body, "nothing to compare", "Commit match unknown")
+	}
 	fragment := getPage("/apps/gitlab?fragment=1")
 	assertContains(t, fragment, "Checked", "Path to production")
 	assertNotContains(t, fragment, "<html")
@@ -176,5 +188,13 @@ func TestApprovalEvidenceAndCommitHistory(t *testing.T) {
 	_, body = doAsOIDC(srv, "GET", q, "", fleetAdmin)
 	assertContains(t, body, "1 results", req.TargetCommit, req.TargetDigest, "Link to this release")
 	_, body = doAsOIDC(srv, "GET", q+"&format=csv", "", fleetAdmin)
-	assertContains(t, body, "Commit", req.TargetCommit, req.TargetDigest)
+	assertContains(t, body, "Commit", req.TargetCommit, req.TargetDigest, req.ID)
+	deps, err := srv.opts.Release.History.List(ctx)
+	if err != nil || len(deps) != 1 || deps[0].RequestID != req.ID {
+		t.Fatalf("deployment link: %v %+v", err, deps)
+	}
+	for _, id := range []string{deps[0].ID, req.ID, req.TargetCommit} {
+		_, body = doAsOIDC(srv, "GET", "/audit?format=csv&all=1&q="+id, "", fleetAdmin)
+		assertContains(t, body, "checked", req.ID, deps[0].ID, req.TargetCommit, "approve", "promote")
+	}
 }

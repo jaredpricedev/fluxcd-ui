@@ -103,8 +103,8 @@ func TestReleaseStatusFollowsHelmReleasesTheKustomizationApplied(t *testing.T) {
 		rs := variantStatus(t, variantFleet(t, variantRev,
 			remoteHR("payments", metav1.ConditionTrue, "", 2, 2),
 			remoteHR("payments-config", metav1.ConditionTrue, "", 1, 1)))
-		if !rs.Healthy() {
-			t.Fatalf("want healthy, got %s", rs.Summary())
+		if !rs.Healthy() || rs.Applied != 1 || rs.Consumers != 1 {
+			t.Fatalf("expected a confirmed apply, got %+v", rs)
 		}
 	})
 
@@ -140,7 +140,7 @@ func TestReleaseStatusFollowsHelmReleasesTheKustomizationApplied(t *testing.T) {
 		rs := variantStatus(t, variantFleet(t, "1.9.0-dev1@sha256:1111",
 			remoteHR("payments", metav1.ConditionFalse, "old build broken", 2, 2),
 			remoteHR("payments-config", metav1.ConditionTrue, "", 1, 1)))
-		if rs.Failed() || !slices.Equal(rs.Pending, []string{"Kustomization flux-system/payments-dev1-east"}) {
+		if rs.Applied != 0 || rs.Consumers != 1 || !strings.Contains(rs.InventoryError, "old build broken") || rs.Failed() || !slices.Equal(rs.Pending, []string{"Kustomization flux-system/payments-dev1-east"}) {
 			t.Fatalf("problems = %q, pending = %q", rs.Problems, rs.Pending)
 		}
 	})

@@ -26,12 +26,12 @@ const compareContext = 3
 
 // compareEnv is one cluster's copy of the compared object.
 type compareEnv struct {
-	Object, Commit string
-	Info           cluster.Info
-	Present        bool
-	Err            string // why the object could not be read
-	State          flux.State
-	Message        string // status message, when not ready
+	Object, Commit, Namespace string
+	Info                      cluster.Info
+	Present                   bool
+	Err                       string // why the object could not be read
+	State                     flux.State
+	Message                   string // status message, when not ready
 	// Version and Digest split the revision: "1.4.2@sha256:…" for an
 	// OCIRepository, the deployed chart version for a HelmRelease.
 	Revision   string
@@ -112,8 +112,58 @@ func (p comparePage) CommitProof() string {
 	return "Different commits"
 }
 
+// workloadPeer maps only declared, environment-qualified targets. Never
+// infer a region by stripping arbitrary text from a namespace or app name.
+type workloadPeer struct {
+	site, region, app, namespace, name, secret string
+}
+
+func workloadOf(info cluster.Info, kind, ns, name string) (workloadPeer, bool) {
+	var peer workloadPeer
+	for _, w := range info.Workloads {
+		site, ok := strings.CutPrefix(w.Name, info.Name+"-")
+		if !ok || site == "" {
+			continue
+		}
+		p := workloadPeer{site: site, region: w.Region, namespace: ns, name: name, secret: w.SecretRef}
+		switch kind {
+		case "helmreleases":
+			if ns != "cluster-"+w.Name {
+				continue
+			}
+			p.app = name
+		case "kustomizations":
+			app, ok := strings.CutSuffix(name, "-"+w.Name)
+			if !ok || app == "" {
+				continue
+			}
+			p.app = ns + "/" + app
+		default:
+			return workloadPeer{}, false
+		}
+		if peer.site != "" {
+			return workloadPeer{}, false
+		}
+		peer = p
+	}
+	return peer, peer.site != ""
+}
+
+func (p workloadPeer) matches(kind string, row flux.Row) bool {
+	if kind == "kustomizations" {
+		return true
+	}
+	return row.RemoteTarget != "" && (p.secret == row.Namespace+"/"+row.RemoteTarget || p.secret == row.RemoteTarget)
+}
+
+// A Helm values read must authorize and fetch the very same resolved object.
+func (e compareEnv) helmRef() store.ObjectRef {
+	return store.ObjectRef{Kind: helmv2.HelmReleaseKind, Namespace: e.Namespace, Name: e.Object}
+}
+
 type comparePage struct {
-	Paired bool
+	Paired        bool
+	WorkloadScope string
 	navPage
 	Kind      flux.Kind
 	Namespace string
@@ -179,9 +229,43 @@ func (s *Server) handleCompare(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	for _, info := range mgr.Clusters() {
+	infos := mgr.Clusters()
+	// First find the requested object. Only fill a missing exact match
+	// from the same configured site, app and region.
+	var origin workloadPeer
+	for _, info := range infos {
+		if peer, ok := workloadOf(info, k.ID, ns, name); ok {
+			e := s.compareEnvOf(r, mgr, info, k, ns, name)
+			if !e.Present || !peer.matches(k.ID, e.detail.Row) {
+				continue
+			}
+			if origin.site != "" {
+				origin = workloadPeer{}
+				break
+			}
+			origin = peer
+		}
+	}
+	for _, info := range infos {
 		object := cmp.Or(objects[info.Name], name)
 		e := s.compareEnvOf(r, mgr, info, k, ns, object)
+		if origin.site != "" && !e.Present && e.Err == "" {
+			altNS, altName := ns, name
+			target := info.Name + "-" + origin.site
+			if p.IsHelm {
+				altNS = "cluster-" + target
+			} else {
+				altName = strings.TrimPrefix(origin.app, ns+"/") + "-" + target
+			}
+			peer, ok := workloadOf(info, k.ID, altNS, altName)
+			if ok && peer.region == origin.region && peer.app == origin.app && peer.site == origin.site {
+				alt := s.compareEnvOf(r, mgr, info, k, altNS, altName)
+				if alt.Present && peer.matches(k.ID, alt.detail.Row) {
+					e = alt
+					p.WorkloadScope = origin.site
+				}
+			}
+		}
 		if p.Paired && e.Present {
 			if cl, ok := mgr.Get(info.Name); ok {
 				if src, err := cl.Store.OCIRepo(r.Context(), ns, object); err == nil && src.Digest == e.Digest {
@@ -220,9 +304,8 @@ func (s *Server) handleCompare(w http.ResponseWriter, r *http.Request) {
 		if p.Values.Enabled = s.opts.ReleaseContent && p.IsHelm; p.Values.Enabled {
 			p.Values.A, p.Values.B = p.A.Info.Name, p.B.Info.Name
 			p.Values.Allowed = true
-			ref := store.ObjectRef{Kind: helmv2.HelmReleaseKind, Namespace: ns, Name: name}
 			for _, e := range []*compareEnv{p.A, p.B} {
-				if !s.allowedCtx(authz.WithClusterTier(r.Context(), e.Info.Tier), r, authz.VerbInspect, ref) {
+				if !s.allowedCtx(authz.WithClusterTier(r.Context(), e.Info.Tier), r, authz.VerbInspect, e.helmRef()) {
 					p.Values.Allowed, p.Values.DeniedIn = false, e.Info.Name
 					break
 				}
@@ -234,7 +317,7 @@ func (s *Server) handleCompare(w http.ResponseWriter, r *http.Request) {
 
 // compareEnvOf reads the object in one cluster.
 func (s *Server) compareEnvOf(r *http.Request, mgr *cluster.Manager, info cluster.Info, k flux.Kind, ns, name string) compareEnv {
-	e := compareEnv{Info: info, Object: name}
+	e := compareEnv{Info: info, Object: name, Namespace: ns}
 	cl, ok := mgr.Get(info.Name)
 	switch {
 	case !ok || cl.Store == nil:
@@ -427,12 +510,12 @@ func (s *Server) compareSpecs(r *http.Request, p *comparePage) {
 			p.SpecErr = e.Info.Name + " is not connected"
 			return
 		}
-		y, err := cl.Store.ObjectYAML(r.Context(), p.Kind, p.Namespace, e.Object)
+		y, err := cl.Store.ObjectYAML(r.Context(), p.Kind, e.Namespace, e.Object)
 		if err == nil {
 			y, err = cleanSpecYAML(y)
 		}
 		if err != nil {
-			s.log.Warn("comparing: encoding object", "cluster", e.Info.Name, "kind", p.Kind.ID, "namespace", p.Namespace, "name", e.Object, "err", err)
+			s.log.Warn("comparing: encoding object", "cluster", e.Info.Name, "kind", p.Kind.ID, "namespace", e.Namespace, "name", e.Object, "err", err)
 			p.SpecErr = "Could not read the " + p.Kind.GVK.Kind + " in " + e.Info.Name + "."
 			return
 		}
@@ -498,9 +581,9 @@ func (s *Server) compareImages(r *http.Request, p *comparePage) {
 		if !ok || cl.Store == nil {
 			continue
 		}
-		imgs, err := cl.Store.WorkloadImages(r.Context(), p.Kind, p.Namespace, e.Object)
+		imgs, err := cl.Store.WorkloadImages(r.Context(), p.Kind, e.Namespace, e.Object)
 		if err != nil {
-			s.log.Warn("comparing: reading workload images", "cluster", e.Info.Name, "kind", p.Kind.ID, "namespace", p.Namespace, "name", e.Object, "err", err)
+			s.log.Warn("comparing: reading workload images", "cluster", e.Info.Name, "kind", p.Kind.ID, "namespace", e.Namespace, "name", e.Object, "err", err)
 			p.ImagesErr = "Could not read the workloads in " + e.Info.Name + "."
 			continue
 		}
@@ -556,8 +639,8 @@ func (s *Server) handleCompareValues(w http.ResponseWriter, r *http.Request, p c
 		s.render(w, http.StatusUnauthorized, "compare-values", v)
 		return
 	}
-	ref := store.ObjectRef{Kind: helmv2.HelmReleaseKind, Namespace: p.Namespace, Name: p.Name}
 	for _, e := range []*compareEnv{p.A, p.B} {
+		ref := e.helmRef()
 		ctx := authz.WithClusterTier(r.Context(), e.Info.Tier)
 		if err := s.authorize(ctx, id, authz.VerbInspect, ref); err != nil {
 			s.log.Warn("reading Helm values refused", "cluster", e.Info.Name, "namespace", ref.Namespace, "name", ref.Name, "user", id.User, "err", err)
@@ -576,6 +659,7 @@ func (s *Server) handleCompareValues(w http.ResponseWriter, r *http.Request, p c
 			s.render(w, http.StatusOK, "compare-values", v)
 			return
 		}
+		ref := e.helmRef()
 		ctx := authz.WithClusterTier(r.Context(), e.Info.Tier)
 		c, err := cl.Store.HelmReleaseContent(ctx, ref.Namespace, ref.Name)
 		if err != nil {
@@ -636,6 +720,9 @@ func (s *Server) handleComparePicker(w http.ResponseWriter, r *http.Request) {
 			}
 			for _, row := range rows {
 				key := id + "/" + row.Namespace + "/" + row.Name
+				if peer, ok := workloadOf(src.Info, id, row.Namespace, row.Name); ok && peer.matches(id, row) {
+					key = "site/" + id + "/" + peer.site + "/" + peer.region + "/" + peer.app
+				}
 				c := byKey[key]
 				if c == nil {
 					c = &comparable{KindID: id, Kind: k.GVK.Kind, Namespace: row.Namespace, Name: row.Name}

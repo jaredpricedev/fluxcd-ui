@@ -193,6 +193,10 @@ func (rs *Requests) Get(ctx context.Context, id string) (Request, error) {
 // target is superseded by a request for another artifact (another version,
 // or the same tag pushed again), and returned instead of a duplicate.
 func (rs *Requests) Create(ctx context.Context, r Request) (Request, bool, error) {
+	return rs.create(ctx, r, nil)
+}
+
+func (rs *Requests) create(ctx context.Context, r Request, onSuperseded func(Request)) (Request, bool, error) {
 	open, err := rs.List(ctx)
 	if err != nil {
 		return r, false, err
@@ -208,11 +212,13 @@ func (rs *Requests) Create(ctx context.Context, r Request) (Request, bool, error
 		if o.Version == r.Version {
 			what += " (the tag now points at another digest)"
 		}
-		_, _ = rs.update(ctx, o.ID, func(x *Request) error {
-			x.Status = RequestSuperseded
-			x.Result = "superseded by a request for " + what
-			return nil
-		})
+		old, err := rs.Supersede(ctx, o.ID, "superseded by a request for "+what)
+		if err != nil {
+			return r, false, err
+		}
+		if onSuperseded != nil {
+			onSuperseded(old)
+		}
 	}
 	r.ID = newID()
 	r.Created = rs.now().UTC()

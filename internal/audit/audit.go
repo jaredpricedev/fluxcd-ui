@@ -32,8 +32,16 @@ const (
 	StatusError  Status = "error"
 )
 
+// ReleaseRef links a decision to its rollout without parsing free text.
+type ReleaseRef struct {
+	RequestID string `json:"requestID,omitempty"`
+	ReleaseID string `json:"releaseID,omitempty"`
+	Commit    string `json:"commit,omitempty"`
+}
+
 // Entry is a single recorded operator action.
 type Entry struct {
+	ReleaseRef
 	UID     string    `json:"uid"`
 	Time    time.Time `json:"time"`
 	User    string    `json:"user"`

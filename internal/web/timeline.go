@@ -292,6 +292,7 @@ func (s *Server) buildTimeline(r *http.Request, pp *promotionsPage) *timeline {
 			a := &tlApp{lane: l, Win: w.Name, Q: tl.Query(l.ID)}
 			if l.InFlight && rel != nil {
 				a.Why = s.whyFor(r, l, d, now)
+				a.Status, a.Tone = a.Why.Status, a.Why.Tone
 			}
 			s.drawApp(ctx, tl, a, d)
 			if g.Pipeline == nil {
@@ -511,14 +512,21 @@ func (s *Server) tlRuns(ctx context.Context, tl *timeline, l *lane, i int, d *tl
 		sp := tlSpan{from: x.at, to: to, Tone: "past", Label: tlLabel(x.version, x.digest, x.label)}
 		sp.Sub = tl.between(x.at, to)
 		sp.Title = fmt.Sprintf("%s ran %s from %s", c.Cluster, sp.Label, timestamp(x.at))
+		if l.Row.KindID == "ocirepositories" {
+			sp.Title = fmt.Sprintf("%s fetched %s at %s", c.Cluster, sp.Label, timestamp(x.at))
+		}
 		if k == len(runs)-1 {
 			sp.Sub = "since " + tl.clock(x.at)
-			sp.Title = fmt.Sprintf("%s runs %s since %s", c.Cluster, sp.Label, timestamp(x.at))
+			if l.Row.KindID != "ocirepositories" {
+				sp.Title = fmt.Sprintf("%s runs %s since %s", c.Cluster, sp.Label, timestamp(x.at))
+			}
 			switch {
 			case c.State == flux.StateFailed:
 				sp.Tone, sp.Icon, sp.Label = "fail", "x", "Failing on "+sp.Label
 			case c.GateHeld:
 				sp.Tone, sp.Icon, sp.Label = "held", "lock", "Held on "+sp.Label
+			case l.Row.KindID == "ocirepositories":
+				sp.Tone, sp.Icon, sp.Label = "muted", "change", "Fetched "+sp.Label
 			default:
 				sp.Tone, sp.Icon, sp.Label = "ok", "check", "Runs "+sp.Label
 			}
@@ -567,8 +575,8 @@ func tlDeploySpan(tl *timeline, dep release.Deployment, rollouts map[string]rele
 	switch ro.Phase {
 	case release.PhaseVerifying:
 		end := ro.Deadline()
-		if !ro.ArrivedAt.IsZero() {
-			end = ro.ArrivedAt.Add(ro.HealthyFor)
+		if !ro.HealthySince.IsZero() {
+			end = ro.HealthySince.Add(ro.HealthyFor)
 		}
 		sp.to = maxTime(end, tl.Now.Add(time.Second))
 		if total := sp.to.Sub(sp.from); total > 0 {

@@ -3,7 +3,7 @@
   <div class="flex flex-wrap items-center gap-2">
    <a class="btn {{if not .History}}btn-primary{{end}}" href="/audit?cluster={{.Cluster}}&all={{if .All}}1{{end}}&q={{.Query}}&start={{.Start}}&end={{.End}}">Operator actions</a>
    <a class="btn {{if .History}}btn-primary{{end}}" href="/audit?tab=releases&cluster={{.Cluster}}&all={{if .All}}1{{end}}&q={{.Query}}&start={{.Start}}&end={{.End}}">Release history</a>
-   <span class="ml-auto text-xs text-slate-500">{{.Count}} results</span>
+   <button class="btn ml-auto" id="refresh-report" type="button">Refresh</button>
    <a class="btn" href="{{.Export}}" download>Export CSV ↓</a>
   </div>
   <form method="get" action="/audit" class="flex flex-wrap items-end gap-3 text-xs">
@@ -22,6 +22,43 @@
   </form>
 </div>
 {{end}}
+{{define "report-results"}}
+    <p class="mb-2 text-xs text-slate-500">{{.Count}} results · Checked {{.Checked.Format "15:04:05"}} UTC</p>
+    {{if .History}}{{template "report-releases" .}}{{else}}
+    <section class="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-xs dark:border-slate-800 dark:bg-slate-900">
+      <div class="overflow-x-auto">
+        <table class="w-full text-left text-sm">
+          <thead class="border-b border-slate-200 bg-slate-50 text-xs font-medium tracking-wide text-slate-500 uppercase dark:border-slate-800 dark:bg-slate-900/60">
+            <tr>
+              <th class="px-4 py-2.5">Time</th>
+              <th class="px-4 py-2.5">User</th>
+              <th class="px-4 py-2.5">Cluster</th>
+              <th class="px-4 py-2.5">Action</th>
+              <th class="px-4 py-2.5">Target</th>
+              <th class="px-4 py-2.5">Detail</th>
+              <th class="px-4 py-2.5">Status</th>
+            </tr>
+          </thead>
+          <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
+            {{- range .Entries}}
+            <tr class="align-top">
+              <td class="px-4 py-2.5 whitespace-nowrap font-mono text-xs text-slate-500" title="{{timestamp .Time}}">{{ago .Time}} ago</td>
+              <td class="px-4 py-2.5 font-medium break-words">{{.User}}</td>
+              <td class="px-4 py-2.5 font-mono text-xs">{{.Cluster}}</td>
+              <td class="px-4 py-2.5 font-mono text-xs">{{.Action}}</td>
+              <td class="px-4 py-2.5 font-mono text-xs break-all">{{.Target}}</td>
+              <td class="px-4 py-2.5 text-xs break-words text-slate-600 dark:text-slate-300">{{or .Detail .Error}}{{with .RequestID}}<p class="mt-1 font-mono">Request {{.}}</p>{{end}}{{with .ReleaseID}}<a class="text-indigo-600 underline dark:text-indigo-300" href="/audit?tab=releases&all=1&q={{.}}">Release {{.}}</a>{{end}}{{with .Commit}}<p class="break-all font-mono" title="{{.}}">Commit {{shortRev .}}</p>{{end}}</td>
+              <td class="px-4 py-2.5"><span class="rounded-full px-2 py-0.5 text-xs font-medium ring-1 ring-inset {{auditStatusClass (printf "%s" .Status)}}">{{.Status}}</span></td>
+            </tr>
+            {{- else}}
+            <tr><td colspan="7" class="px-4 py-8 text-center text-sm text-slate-500">{{if or .Query .Start .End .Outcome}}No matching actions.{{else}}No operator actions recorded yet.{{end}}</td></tr>
+            {{- end}}
+          </tbody>
+        </table>
+      </div>
+    </section>
+    {{end}}
+{{end}}
 {{define "report-releases"}}
 <section class="card overflow-hidden">
  {{if .Err}}<p role="alert" class="p-4 text-red-600">{{.Err}}</p>{{else}}
@@ -32,7 +69,7 @@
  {{range .Deployments}}
  <tr class="align-top text-xs">
  <td class="p-4 whitespace-nowrap"><a class="text-indigo-600 hover:underline dark:text-indigo-300" title="Link to this release" href="/audit?tab=releases&all=1&q={{.ID}}">{{.Time.UTC.Format "2006-01-02 15:04:05"}}</a></td>
- <td class="py-4 pr-3"><strong>{{.Cluster}}</strong><p>{{.Namespace}}/{{.Name}}</p></td>
+ <td class="py-4 pr-3"><strong>{{.Cluster}}</strong><p class="break-all">{{.Namespace}}/{{.Name}}</p><a class="text-indigo-600 underline dark:text-indigo-300" href="/audit?all=1&q={{.ID}}">Actions for {{.ID}}</a>{{with .RequestID}}<p class="font-mono">Request {{.}}</p>{{end}}{{with .RollbackOf}}<a class="underline" href="/audit?all=1&tab=releases&q={{.}}">Rollback of {{.}}</a>{{end}}</td>
  <td class="max-w-sm py-4 pr-3"><span class="font-mono">{{or .PreviousShown "—"}} → {{.Shown}}</span>{{with .Commit}}<p class="mt-1 break-all font-mono">Commit · {{.}}</p>{{end}}{{with .PreviousDigest}}<p class="mt-1 break-all text-slate-500">Before · {{.}}</p>{{end}}{{with .Digest}}<p class="mt-1 break-all text-slate-500">Target · {{.}}</p>{{end}}</td>
  <td class="py-4 pr-3">{{.By}}<p class="text-slate-500">{{.Pipeline}} · {{.Trigger}}</p></td>
  <td class="max-w-sm py-4 pr-4"><strong class="{{if .Failed}}text-orange-600{{else if eq .Result "succeeded"}}text-emerald-600{{end}}">{{or .Result "pending"}}</strong><p class="break-words">{{.Message}}</p>{{if not .RestoredAt.IsZero}}Restored {{datetime .RestoredAt}}{{end}}</td>

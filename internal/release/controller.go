@@ -311,7 +311,7 @@ func (s *Service) startRollout(ctx context.Context, d Deployment, plan *promote.
 		return
 	}
 	r := Rollout{
-		ID: d.ID, Started: d.Time,
+		ID: d.ID, Started: d.Time, RequestID: d.RequestID, Commit: d.Commit,
 		KindID: d.KindID, Kind: d.Kind, Namespace: d.Namespace, Name: d.Name,
 		Cluster: d.Cluster, Tier: d.Tier, Pipeline: d.Pipeline,
 		Version: d.Version, Digest: d.Digest, PreviousVersion: plan.ToVersion, PreviousDigest: plan.ToDigest,
@@ -351,7 +351,7 @@ func (s *Service) verify(ctx context.Context, r Rollout) {
 	now := s.now().UTC()
 	cl, ok := s.Clusters.Get(r.Cluster)
 	if !ok || cl.Store == nil {
-		s.updateRollout(ctx, r.ID, func(x *Rollout) { x.Message = "cluster " + r.Cluster + " unavailable" })
+		s.updateRollout(ctx, r.ID, func(x *Rollout) { x.HealthySince = time.Time{}; x.Message = "cluster " + r.Cluster + " unavailable" })
 		return
 	}
 	rs, err := cl.Store.ReleaseStatus(ctx, r.KindID, r.Namespace, r.Name)
@@ -359,7 +359,7 @@ func (s *Service) verify(ctx context.Context, r Rollout) {
 		if now.After(r.Deadline()) {
 			s.fail(ctx, r, "cannot read its status: "+err.Error())
 		} else {
-			s.updateRollout(ctx, r.ID, func(x *Rollout) { x.Message = "cannot read status: " + err.Error() })
+			s.updateRollout(ctx, r.ID, func(x *Rollout) { x.HealthySince = time.Time{}; x.Message = "cannot read status: " + err.Error() })
 		}
 		return
 	}
@@ -403,22 +403,37 @@ func (s *Service) verify(ctx context.Context, r Rollout) {
 			if r.Mode == ModeGitPR {
 				why = "waiting for the promotion pull request to be merged and applied"
 			}
-			s.updateRollout(ctx, r.ID, func(x *Rollout) { x.Message = why })
+			s.updateRollout(ctx, r.ID, func(x *Rollout) { x.HealthySince = time.Time{}; x.Applied = 0; x.Message = why })
 		}
 		return
 	}
 
+	before := r
 	if r.ArrivedAt.IsZero() {
 		r.ArrivedAt = now
-		s.updateRollout(ctx, r.ID, func(x *Rollout) { x.ArrivedAt = now })
+	}
+	r.Applied, r.Consumers = rs.Applied, rs.Consumers
+	if rs.InventoryError != "" && r.InventoryError == "" {
+		r.InventoryError = rs.InventoryError
+	}
+	r.HealthySince = time.Time{}
+	if rs.Healthy() {
+		r.HealthySince = rs.HealthySince().UTC()
+		if r.HealthySince.Before(r.Started) {
+			r.HealthySince = r.Started
+		}
+	}
+	// Persist only changed observations. Preserve the first inventory
+	// error through retries, including when a timeout is the final result.
+	if before != r {
+		s.updateRollout(ctx, r.ID, func(x *Rollout) {
+			x.ArrivedAt, x.Applied, x.Consumers = r.ArrivedAt, r.Applied, r.Consumers
+			x.HealthySince, x.InventoryError = r.HealthySince, r.InventoryError
+		})
 	}
 	switch {
 	case rs.Healthy():
-		since := rs.HealthySince()
-		if since.Before(r.Started) {
-			since = r.Started
-		}
-		healthy := now.Sub(since)
+		healthy := now.Sub(r.HealthySince)
 		if healthy >= r.HealthyFor {
 			s.finish(ctx, r, PhaseSucceeded, ResultSucceeded, fmt.Sprintf("%s healthy in %s for %s", r.Shown(), r.Cluster, FormatDuration(healthy)))
 			return
@@ -458,6 +473,10 @@ func (s *Service) updateRollout(ctx context.Context, id string, fn func(*Rollout
 	}
 }
 
+func (r Rollout) auditRef() audit.ReleaseRef {
+	return audit.ReleaseRef{RequestID: r.RequestID, ReleaseID: r.ID, Commit: r.Commit}
+}
+
 // finish ends a rollout that did not fail.
 func (s *Service) finish(ctx context.Context, r Rollout, phase, result, msg string) {
 	now := s.now().UTC()
@@ -493,7 +512,7 @@ func (s *Service) finish(ctx context.Context, r Rollout, phase, result, msg stri
 			d.Message += ". Verified rollback to " + r.Shown()
 		})
 	}
-	s.audit("fluxcd-ui", nil, r.Cluster, "verify", r.Target(), fmt.Sprintf("%s %s", what, msg), audit.StatusOK, nil)
+	s.audit("fluxcd-ui", nil, r.Cluster, "verify", r.Target(), fmt.Sprintf("%s %s", what, msg), audit.StatusOK, nil, r.auditRef())
 	s.emit(Event{
 		Type: EventVerificationPassed, Severity: "info",
 		Title: fmt.Sprintf("%s %s verified in %s", r.Name, r.Shown(), r.Cluster), Text: msg,
@@ -505,11 +524,14 @@ func (s *Service) finish(ctx context.Context, r Rollout, phase, result, msg stri
 // from automatic promotion and, where the stage says so, rolled back.
 func (s *Service) fail(ctx context.Context, r Rollout, why string) {
 	now := s.now().UTC()
+	if r.InventoryError != "" && !strings.Contains(why, r.InventoryError) {
+		why += ". Observed during rollout: " + r.InventoryError
+	}
 	if err := s.Rollouts.Block(ctx, r.Object(), Block{Version: r.Version, Digest: r.Digest, Label: r.Label, Cluster: r.Cluster, Reason: why}); err != nil {
 		s.Log.Warn("blocking version", "object", r.Object(), "version", r.Version, "err", err)
 	}
 	msg := fmt.Sprintf("%s failed verification in %s: %s", r.Shown(), r.Cluster, why)
-	s.audit("fluxcd-ui", nil, r.Cluster, "verify", r.Target(), msg, audit.StatusError, nil)
+	s.audit("fluxcd-ui", nil, r.Cluster, "verify", r.Target(), msg, audit.StatusError, nil, r.auditRef())
 	s.emit(Event{
 		Type: EventVerificationFailed, Severity: "error",
 		Title: fmt.Sprintf("%s %s failed verification in %s", r.Name, r.Shown(), r.Cluster), Text: why,
@@ -550,16 +572,17 @@ func (s *Service) rollback(ctx context.Context, r Rollout) (string, error) {
 		detail, err = s.Exec.Execute(ctx, plan, mode, by, true)
 	}
 	if err != nil {
-		s.audit("fluxcd-ui", nil, r.Cluster, "rollback", r.Target(), r.Shown()+" -> "+r.PreviousShown(), audit.StatusError, err)
+		s.audit("fluxcd-ui", nil, r.Cluster, "rollback", r.Target(), r.Shown()+" -> "+r.PreviousShown(), audit.StatusError, err, r.auditRef())
 		return "", err
 	}
-	s.audit("fluxcd-ui", nil, r.Cluster, "rollback", r.Target(), r.Shown()+" -> "+r.PreviousShown()+": "+detail, audit.StatusOK, nil)
+	d := s.record(ctx, plan, mode, TriggerRollback, by, r.RequestID, r.ID)
+	s.audit("fluxcd-ui", nil, r.Cluster, "rollback", r.Target(), r.Shown()+" -> "+r.PreviousShown()+": "+detail, audit.StatusOK, nil, d.AuditRef())
 	s.emit(Event{
 		Type: EventRollback, Severity: "warning",
 		Title: fmt.Sprintf("Requested rollback of %s to %s in %s", r.Name, r.PreviousShown(), r.Cluster), Text: detail,
 		Cluster: r.Cluster, Tier: r.Tier, Kind: r.Kind, Namespace: r.Namespace, Name: r.Name, Version: r.PreviousVersion, By: by,
 	})
-	d := s.record(ctx, plan, mode, TriggerRollback, by)
+
 	s.startRollout(ctx, d, plan, r.ID)
 	return detail, nil
 }
@@ -798,15 +821,16 @@ func (s *Service) autoPromoteOne(ctx context.Context, c candidate, rollouts []Ro
 		s.audit(by, nil, c.target.Cluster, "auto-promote", c.row.Kind+" "+c.row.Namespace+"/"+c.row.Name, fmt.Sprintf("%s -> %s from %s", cmp.Or(plan.ToLabel, "none"), shown, c.src.Cluster), audit.StatusError, err)
 		return s.backoff(key, "promotion failed: "+err.Error())
 	}
+	d := s.Promoted(ctx, plan, mode, TriggerAuto, by)
 	s.audit(by, nil, c.target.Cluster, "auto-promote", c.row.Kind+" "+c.row.Namespace+"/"+c.row.Name,
-		fmt.Sprintf("%s -> %s: passed %s (healthy %s): %s", cmp.Or(plan.ToLabel, "none"), shown, c.src.Cluster, FormatDuration(healthy), detail), audit.StatusOK, nil)
+		fmt.Sprintf("%s -> %s: passed %s (healthy %s): %s", cmp.Or(plan.ToLabel, "none"), shown, c.src.Cluster, FormatDuration(healthy), detail), audit.StatusOK, nil, d.AuditRef())
 	s.emit(Event{
 		Type: EventAutoPromotion, Severity: "info",
 		Title:   fmt.Sprintf("Promoted %s %s to %s", c.row.Name, shown, c.target.Cluster),
 		Text:    fmt.Sprintf("%s passed %s (healthy for %s). %s", shown, c.src.Cluster, FormatDuration(healthy), detail),
 		Cluster: c.target.Cluster, Tier: c.target.Tier, Kind: c.row.Kind, Namespace: c.row.Namespace, Name: c.row.Name, Version: shown, By: by,
 	})
-	s.Promoted(ctx, plan, mode, TriggerAuto, by)
+
 	return fmt.Sprintf("promoted %s from %s", shown, c.src.Cluster)
 }
 

@@ -75,13 +75,16 @@ func (s *Service) SetClock(now func() time.Time) {
 	}
 }
 
-func (s *Service) audit(user string, groups []string, cluster, action, target, detail string, status audit.Status, err error) {
+func (s *Service) audit(user string, groups []string, cluster, action, target, detail string, status audit.Status, err error, refs ...audit.ReleaseRef) {
 	if s.Audit == nil {
 		return
 	}
 	e := audit.Entry{User: cmp.Or(user, "anonymous"), Groups: groups, Cluster: cluster, Action: action, Target: target, Detail: detail, Status: status}
 	if err != nil {
 		e.Error = err.Error()
+	}
+	if len(refs) > 0 {
+		e.ReleaseRef = refs[0]
 	}
 	s.Audit.Record(e)
 }
@@ -404,16 +407,26 @@ func (s *Service) Request(ctx context.Context, plan *promote.Plan, mode string, 
 		AllowSelf:       st.Approval.AllowSelfApproval,
 		ExpiresAt:       s.now().Add(st.Approval.ExpiresAfter.Duration).UTC(),
 	}
-	req, created, err := s.Requests.Create(ctx, r)
+	req, created, err := s.Requests.create(ctx, r, func(old Request) {
+		s.audit("fluxcd-ui", nil, old.To, "supersede-request", old.Target(), old.Result, audit.StatusOK, nil, old.auditRef())
+	})
 	if err != nil {
 		return req, false, err
 	}
 	if created {
 		s.audit(req.RequestedBy, requester.Groups, req.To, "request-promotion", req.Target(),
 			fmt.Sprintf("Requested %s -> %s from %s (%s); needs %d approval(s)%s", cmp.Or(req.PreviousShown(), "none"), req.Shown(), req.From, req.Mode, req.MinApprovals, groupsNote(req.Groups)),
-			audit.StatusOK, nil)
+			audit.StatusOK, nil, req.auditRef())
 	}
 	return req, created, nil
+}
+
+func (r Request) auditRef() audit.ReleaseRef {
+	return audit.ReleaseRef{RequestID: r.ID, Commit: r.TargetCommit}
+}
+
+func (d Deployment) AuditRef() audit.ReleaseRef {
+	return audit.ReleaseRef{RequestID: d.RequestID, ReleaseID: d.ID, Commit: d.Commit}
 }
 
 func groupsNote(groups []string) string {
@@ -431,8 +444,11 @@ func (s *Service) Approve(ctx context.Context, reqID string, id authz.Identity, 
 	if err != nil {
 		return req, "", err
 	}
-	s.audit(id.User, id.Groups, req.To, "approve", req.Target(),
-		fmt.Sprintf("Approved request %s (%s from %s, %d/%d)", req.ID, req.Shown(), req.From, len(req.Approvals), req.MinApprovals), audit.StatusOK, nil)
+	detail := fmt.Sprintf("Approved request %s (%s from %s, %d/%d)", req.ID, req.Shown(), req.From, len(req.Approvals), req.MinApprovals)
+	if comment != "" {
+		detail += " · " + comment
+	}
+	s.audit(id.User, id.Groups, req.To, "approve", req.Target(), detail, audit.StatusOK, nil, req.auditRef())
 	if req.Status != RequestApproved {
 		return req, fmt.Sprintf("Approved (%d of %d approvals).", len(req.Approvals), req.MinApprovals), nil
 	}
@@ -444,7 +460,7 @@ func (s *Service) Approve(ctx context.Context, reqID string, id authz.Identity, 
 func (s *Service) Reject(ctx context.Context, reqID string, id authz.Identity, comment string) (Request, error) {
 	req, err := s.Requests.Reject(ctx, reqID, id, comment)
 	if err == nil {
-		s.audit(id.User, id.Groups, req.To, "reject", req.Target(), fmt.Sprintf("Rejected request %s (%s from %s): %s", req.ID, req.Shown(), req.From, cmp.Or(comment, "no reason given")), audit.StatusOK, nil)
+		s.audit(id.User, id.Groups, req.To, "reject", req.Target(), fmt.Sprintf("Rejected request %s (%s from %s): %s", req.ID, req.Shown(), req.From, cmp.Or(comment, "no reason given")), audit.StatusOK, nil, req.auditRef())
 	}
 	return req, err
 }
@@ -453,7 +469,7 @@ func (s *Service) Reject(ctx context.Context, reqID string, id authz.Identity, c
 func (s *Service) Cancel(ctx context.Context, reqID string, id authz.Identity) (Request, error) {
 	req, err := s.Requests.Cancel(ctx, reqID, id)
 	if err == nil {
-		s.audit(id.User, id.Groups, req.To, "cancel-request", req.Target(), fmt.Sprintf("Cancelled request %s (%s)", req.ID, req.Shown()), audit.StatusOK, nil)
+		s.audit(id.User, id.Groups, req.To, "cancel-request", req.Target(), fmt.Sprintf("Cancelled request %s (%s)", req.ID, req.Shown()), audit.StatusOK, nil, req.auditRef())
 	}
 	return req, err
 }
@@ -508,7 +524,7 @@ func (s *Service) tryExecute(ctx context.Context, req Request, bg *breakGlass) (
 	case j.moved != "":
 		why := j.moved
 		req, err = s.Requests.Supersede(ctx, req.ID, why)
-		s.audit("fluxcd-ui", nil, req.To, "promote", req.Target(), "Approved request "+req.ID+" superseded: "+why, audit.StatusDenied, errors.New(why))
+		s.audit("fluxcd-ui", nil, req.To, "promote", req.Target(), "Approved request "+req.ID+" superseded: "+why, audit.StatusDenied, errors.New(why), req.auditRef())
 		s.emit(Event{
 			Type: EventPromotionFailed, Severity: "warning",
 			Title: fmt.Sprintf("Approved release of %s to %s superseded", req.Name, req.To), Text: why,
@@ -558,7 +574,7 @@ func (s *Service) tryExecute(ctx context.Context, req Request, bg *breakGlass) (
 	detail, execErr := s.Exec.Execute(ctx, plan, req.Mode, by, false)
 	if execErr != nil {
 		req, err = s.Requests.finishClaimed(ctx, req.ID, claimID, execErr.Error(), true)
-		s.audit(by, nil, req.To, "promote", req.Target(), "Approved request "+req.ID, audit.StatusError, execErr)
+		s.audit(by, nil, req.To, "promote", req.Target(), "Approved request "+req.ID, audit.StatusError, execErr, req.auditRef())
 		s.emit(Event{
 			Type: EventPromotionFailed, Severity: "error",
 			Title: fmt.Sprintf("Approved promotion of %s %s to %s failed", req.Name, req.Shown(), req.To), Text: execErr.Error(),
@@ -572,13 +588,15 @@ func (s *Service) tryExecute(ctx context.Context, req Request, bg *breakGlass) (
 		severity = "warning" // a release its gates did not allow yet: worth a look
 	}
 	req, err = s.Requests.finishClaimed(ctx, req.ID, claimID, detail, false)
-	s.audit(by, nil, req.To, "promote", req.Target(), "Approved request "+req.ID+": "+detail, audit.StatusOK, nil)
+	d := s.record(ctx, plan, req.Mode, TriggerApproval, by, req.ID, "")
+	s.startRollout(ctx, d, plan, "")
+	s.audit(by, nil, req.To, "promote", req.Target(), "Approved request "+req.ID+": "+detail, audit.StatusOK, nil, d.AuditRef())
 	s.emit(Event{
 		Type: EventPromotion, Severity: severity,
 		Title: fmt.Sprintf("Promoted %s %s to %s", req.Name, req.Shown(), req.To), Text: "Approved request " + req.ID + ": " + detail,
 		Cluster: req.To, Tier: req.ToTier, Kind: req.Kind, Namespace: req.Namespace, Name: req.Name, Version: req.Version, By: by,
 	})
-	s.Promoted(ctx, plan, req.Mode, TriggerApproval, by)
+
 	if req.Mode == ModeFreezeGate {
 		if toCl, ok := s.Clusters.Get(req.To); ok && toCl.Store != nil {
 			if updated, gerr := toCl.Store.OCIRepo(ctx, req.Namespace, req.Name); gerr == nil && updated.GateHold != nil && updated.GateHold.State == store.GateStateReleasing && updated.Digest != updated.GateHold.PreviousDigest {
@@ -710,14 +728,14 @@ const (
 // Promoted records a promotion that was made in the deployment history,
 // starts verifying it, and returns the deployment.
 func (s *Service) Promoted(ctx context.Context, plan *promote.Plan, mode, trigger, by string) Deployment {
-	d := s.record(ctx, plan, mode, trigger, by)
+	d := s.record(ctx, plan, mode, trigger, by, "", "")
 	s.startRollout(ctx, d, plan, "")
 	return d
 }
 
 // record adds a deployment to the history.
-func (s *Service) record(ctx context.Context, plan *promote.Plan, mode, trigger, by string) Deployment {
-	d := Deployment{
+func (s *Service) record(ctx context.Context, plan *promote.Plan, mode, trigger, by, requestID, rollbackOf string) Deployment {
+	d := Deployment{RequestID: requestID, RollbackOf: rollbackOf,
 		KindID: plan.KindID, Kind: plan.Kind, Namespace: plan.Namespace, Name: plan.Name,
 		Cluster: plan.ToCluster, Tier: plan.ToTier,
 		Version: plan.FromVersion, Digest: plan.FromDigest, PreviousVersion: plan.ToVersion, PreviousDigest: plan.ToDigest,
@@ -735,6 +753,18 @@ func (s *Service) record(ctx context.Context, plan *promote.Plan, mode, trigger,
 	}
 	if ref, ok := s.StageOf(ctx, plan.KindID, plan.Kind, plan.Namespace, plan.Name, plan.ToCluster); ok {
 		d.Pipeline = ref.Pipeline.Name
+	}
+	if rollbackOf != "" && d.Digest != "" {
+		// A reused tag can point to the failed build. Only recover provenance
+		// from the exact digest previously observed for this object.
+		d.Commit = ""
+		previous, _ := s.History.List(ctx)
+		for _, old := range previous {
+			if old.Cluster == d.Cluster && old.Object() == d.Object() && old.Digest == d.Digest && old.Commit != "" {
+				d.Commit = old.Commit
+				break
+			}
+		}
 	}
 	d.LeadStart = s.History.FirstSeen(ctx, d.Object(), artifactKey(d.Version, d.Digest))
 	if d.LeadStart.IsZero() && d.Digest != "" {
@@ -754,7 +784,7 @@ func (s *Service) Tick(ctx context.Context) {
 		s.Log.Warn("expiring promotion requests", "err", err)
 	}
 	for _, r := range expired {
-		s.audit("fluxcd-ui", nil, r.To, "expire-request", r.Target(), "Request "+r.ID+" for "+r.Version+" expired", audit.StatusOK, nil)
+		s.audit("fluxcd-ui", nil, r.To, "expire-request", r.Target(), "Request "+r.ID+" for "+r.Version+" expired", audit.StatusOK, nil, r.auditRef())
 	}
 	all, err := s.Requests.List(ctx)
 	if err != nil {

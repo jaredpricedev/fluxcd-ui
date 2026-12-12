@@ -67,6 +67,12 @@ func (s *Server) whyFor(r *http.Request, l *lane, d *tlData, now time.Time) *why
 		}
 	}
 	if idx < 0 {
+		if len(w.History) > 0 {
+			dep := w.History[0]
+			if ro, ok := d.rollouts[dep.ID]; ok && ro.Phase == release.PhaseSucceeded && dep.Result == release.ResultSucceeded {
+				w.Steps = []whyStep{{State: "done", Title: "Last verified in " + dep.Cluster, Detail: tlLabel(dep.Version, dep.Digest, dep.Label) + " · " + atUTC(ro.Finished, now)}}
+			}
+		}
 		return w
 	}
 	st := l.Stages[idx]
@@ -146,23 +152,45 @@ func (s *Server) whyVerifying(w *whyView, d *tlData, objKey string, now time.Tim
 		return
 	}
 	lbl := tlLabel(ro.Version, ro.Digest, ro.Label)
-	w.Summary = cmp.Or(ro.Message, "Verifying "+lbl+" in "+w.To)
-	w.Steps = append(w.Steps, whyStep{State: "done", Title: "Released " + lbl + " to " + w.To,
+	w.Summary = cmp.Or(strings.TrimPrefix(ro.Message, "rolling out: "), "Verifying "+lbl+" in "+w.To)
+	w.Steps = append(w.Steps, whyStep{State: "done", Title: "Started release of " + lbl + " to " + w.To,
 		Detail: fmt.Sprintf("%s ago (%s%s)", release.FormatDuration(now.Sub(ro.Started).Round(time.Second)), ro.Trigger, byOf(ro.By))})
+	observed := "Helm revision attempted"
+	if ro.KindID == "ocirepositories" {
+		observed = "Source fetched in " + w.To
+	}
 	if ro.ArrivedAt.IsZero() {
-		w.Steps = append(w.Steps, whyStep{State: "now", Title: w.To + " applies it", Detail: "fails if not healthy by " + atUTC(ro.Deadline(), now)})
-		w.Steps = append(w.Steps, whyStep{State: "todo", Title: "Healthy for " + release.FormatDuration(ro.HealthyFor)})
+		w.Steps = append(w.Steps, whyStep{State: "now", Title: "Waiting for target revision", Detail: "Deadline " + atUTC(ro.Deadline(), now)})
 		return
 	}
-	w.Steps = append(w.Steps, whyStep{State: "done", Title: w.To + " applied it", Detail: atUTC(ro.ArrivedAt, now)})
-	end := ro.ArrivedAt.Add(ro.HealthyFor)
-	detail := "passes at " + atUTC(end, now) + " if it stays healthy"
-	if !ro.FailingSince.IsZero() {
-		detail = "failing since " + atUTC(ro.FailingSince, now) + "; fails after " + release.FormatDuration(ro.FailureGrace)
+	w.Steps = append(w.Steps, whyStep{State: "done", Title: observed, Detail: "Observed " + atUTC(ro.ArrivedAt, now)})
+	if ro.KindID == "ocirepositories" {
+		step := whyStep{State: "now", Title: "Waiting for Flux to apply the configuration", Detail: fmt.Sprintf("%d of %d active consumers confirmed", ro.Applied, ro.Consumers)}
+		if ro.Consumers == 0 {
+			step.State, step.Title, step.Detail = "todo", "No active consumers observed", "Only the source can be checked."
+		} else if ro.Applied == ro.Consumers {
+			step.State, step.Title = "done", "Configuration applied"
+		}
+		w.Steps = append(w.Steps, step)
 	}
-	w.Steps = append(w.Steps, whyStep{State: "now", Title: "Healthy for " + release.FormatDuration(ro.HealthyFor), Detail: detail})
+	health := whyStep{State: "now", Title: "Waiting for Flux health", Detail: "Deadline " + atUTC(ro.Deadline(), now)}
+	verify := whyStep{State: "todo", Title: "Verify continuous health for " + release.FormatDuration(ro.HealthyFor)}
+	switch {
+	case !ro.HealthySince.IsZero():
+		health.State, health.Title, health.Detail = "done", "Flux reports healthy", "Since "+atUTC(ro.HealthySince, now)
+		verify.State, verify.Detail = "now", "Waiting for controller confirmation"
+		if end := ro.HealthySince.Add(ro.HealthyFor); end.After(now) {
+			verify.Detail = "Earliest verification " + atUTC(end, now) + " if health holds"
+		}
+	case !ro.FailingSince.IsZero():
+		health.State, health.Title = "blocked", "Failing since "+atUTC(ro.FailingSince, now)
+	}
+	if ro.InventoryError != "" && ro.HealthySince.IsZero() {
+		health.Detail += " · Observed during rollout: " + ro.InventoryError
+	}
+	w.Steps = append(w.Steps, health, verify)
 	if ro.Rollback {
-		w.Steps = append(w.Steps, whyStep{State: "todo", Title: "Rolled back to " + tlLabel(ro.PreviousVersion, ro.PreviousDigest, ro.PreviousLabel) + " if it fails"})
+		w.Steps = append(w.Steps, whyStep{State: "todo", Title: "If verification fails, roll back to " + tlLabel(ro.PreviousVersion, ro.PreviousDigest, ro.PreviousLabel)})
 	}
 }
 
@@ -185,6 +213,24 @@ func (s *Server) whyWaiting(r *http.Request, w *whyView, l *lane, idx int, d *tl
 		return
 	}
 	g := rel.Gate(ctx, plan)
+	if g.NeedsApproval() && w.Request == nil {
+		for i := range d.requests {
+			rq := &d.requests[i]
+			if rq.To != w.To || rq.From != w.From || rq.KindID+"/"+rq.Namespace+"/"+rq.Name != l.Row.ObjectKey(c) {
+				continue
+			}
+			if rq.Status == release.RequestRejected && rq.Decided != nil &&
+				rq.TargetDigest == plan.PendingDigest && rq.Version == plan.FromVersion && rq.Digest == plan.FromDigest {
+				w.Request = rq
+				w.Kind, w.Status, w.Tone = "blocked", "Rejected for "+w.To, "fail"
+				w.Summary = "Rejected by " + rq.Decided.User + " · " + cmp.Or(rq.Decided.Comment, "No reason given")
+				w.NoETA = "No release scheduled. A new request needs approval."
+				w.Steps = []whyStep{{State: "blocked", Title: "Approval rejected", Detail: atUTC(rq.Decided.Time, now)}}
+				return
+			}
+			break // newest decision for this object takes precedence
+		}
+	}
 	if g.NothingToRelease() {
 		w.Kind, w.Summary = "done", "Nothing to release: "+w.To+" already runs the build its tag holds."
 		return

@@ -22,6 +22,8 @@ const (
 // Rollout is the verification of one deployment: the version promoted into
 // a cluster must be applied and stay healthy, or it is rolled back.
 type Rollout struct {
+	RequestID string    `json:"requestID,omitempty"`
+	Commit    string    `json:"commit,omitempty"`
 	ID        string    `json:"id"` // the deployment's ID
 	Started   time.Time `json:"started"`
 	KindID    string    `json:"kindID"`
@@ -52,11 +54,17 @@ type Rollout struct {
 	// RollbackOf is the deployment a rollback rollout restores from.
 	RollbackOf string `json:"rollbackOf,omitempty"`
 
-	Phase        string    `json:"phase"`
-	Message      string    `json:"message,omitempty"`
-	ArrivedAt    time.Time `json:"arrivedAt,omitzero"`    // when the cluster first ran the version
-	FailingSince time.Time `json:"failingSince,omitzero"` // start of the current failure
-	Finished     time.Time `json:"finished,omitzero"`
+	// Last observed evidence. Arrival alone only establishes a source fetch
+	// (or a Helm attempt), not a successful downstream apply.
+	Applied        int       `json:"applied,omitempty"`
+	Consumers      int       `json:"consumers,omitempty"`
+	HealthySince   time.Time `json:"healthySince,omitzero"`
+	InventoryError string    `json:"inventoryError,omitempty"`
+	Phase          string    `json:"phase"`
+	Message        string    `json:"message,omitempty"`
+	ArrivedAt      time.Time `json:"arrivedAt,omitzero"`    // when Flux first observed the target revision
+	FailingSince   time.Time `json:"failingSince,omitzero"` // start of the current failure
+	Finished       time.Time `json:"finished,omitzero"`
 }
 
 // Object is the "kindID/namespace/name" key of the rolled-out object.

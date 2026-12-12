@@ -157,7 +157,7 @@ func (s *Server) clusterSuffix(clusterName string) string {
 	return "?cluster=" + clusterName
 }
 
-func (s *Server) recordAudit(r *http.Request, clusterName, action, target, detail string, status audit.Status, err error) {
+func (s *Server) recordAudit(r *http.Request, clusterName, action, target, detail string, status audit.Status, err error, refs ...audit.ReleaseRef) {
 	if s.opts.Audit == nil {
 		return
 	}
@@ -166,7 +166,11 @@ func (s *Server) recordAudit(r *http.Request, clusterName, action, target, detai
 	if err != nil {
 		errStr = err.Error()
 	}
-	s.opts.Audit.Record(audit.Entry{
+	var link audit.ReleaseRef
+	if len(refs) > 0 {
+		link = refs[0]
+	}
+	s.opts.Audit.Record(audit.Entry{ReleaseRef: link,
 		User:    cmp.Or(id.User, "anonymous"),
 		Groups:  id.Groups,
 		Cluster: cmp.Or(clusterName, "default"),
@@ -568,8 +572,8 @@ func (s *Server) handlePromoteExecute(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	detail = gateNote + detail
-	rel.Promoted(r.Context(), plan, mode, release.TriggerManual, cmp.Or(id.User, "anonymous"))
-	s.recordAudit(r, toCluster, "promote", ref.String(), detail, audit.StatusOK, nil)
+	deployment := rel.Promoted(r.Context(), plan, mode, release.TriggerManual, cmp.Or(id.User, "anonymous"))
+	s.recordAudit(r, toCluster, "promote", ref.String(), detail, audit.StatusOK, nil, deployment.AuditRef())
 	s.notifyPromotion(r, plan, mode, detail, nil)
 	w.Header().Set("HX-Refresh", "true")
 	s.render(w, http.StatusOK, "toast", toast{Message: detail})
@@ -586,9 +590,15 @@ func (s *Server) requestViews(r *http.Request, rel *release.Service) []requestVi
 	id := s.identity(r)
 	var out []requestView
 	closed := 0
+	// An unrelated burst of releases must not hide the latest rejection
+	// for a different target from the timeline.
+	seen := map[string]bool{}
 	for _, req := range all {
+		key := req.KindID + "/" + req.Namespace + "/" + req.Name + "/" + req.To
+		latest := !seen[key]
+		seen[key] = true
 		if !req.Status.Open() {
-			if closed++; closed > 8 {
+			if closed++; closed > 8 && !(latest && req.Status == release.RequestRejected) {
 				continue
 			}
 		}
@@ -772,7 +782,8 @@ func (s *Server) handleClusterUnfreeze(w http.ResponseWriter, r *http.Request) {
 		s.render(w, http.StatusForbidden, "toast", toast{Error: true, Message: err.Error()})
 		return
 	}
-	window := s.opts.Clusters.FreezeOf(name).Window
+	freeze := s.opts.Clusters.FreezeOf(name)
+	window := freeze.Window
 	n, err := s.opts.Clusters.Unfreeze(r.Context(), name)
 	if err == nil && window != "" && s.opts.Release != nil {
 		// Lifted by hand: the window does not freeze it again this time.
@@ -783,7 +794,11 @@ func (s *Server) handleClusterUnfreeze(w http.ResponseWriter, r *http.Request) {
 		s.render(w, http.StatusInternalServerError, "toast", toast{Error: true, Message: "Unfreeze failed: " + err.Error()})
 		return
 	}
-	detail := fmt.Sprintf("Unfroze %s (%d resources resumed).", name, n)
+	scope := name
+	if len(freeze.Namespaces) > 0 {
+		scope += " · namespaces " + strings.Join(freeze.Namespaces, ", ")
+	}
+	detail := fmt.Sprintf("Unfroze %s (%d resources resumed).", scope, n)
 	s.recordAudit(r, name, "unfreeze", "cluster/"+name, detail, audit.StatusOK, nil)
 	s.notifyUnfreeze(r, name, n)
 	w.Header().Set("HX-Refresh", "true")

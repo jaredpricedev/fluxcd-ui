@@ -39,6 +39,10 @@ type ReleaseStatus struct {
 	// Pending reports consumers (of an OCIRepository) still rolling out the
 	// version.
 	Pending []string
+	// Evidence for the operator. Inventory errors during a pending apply
+	// are context only, never a reason to fail the new revision early.
+	Consumers, Applied int
+	InventoryError     string
 	// Problems lists what makes the version unhealthy: failing consumers
 	// and pods that cannot pull their image, crash, ...
 	Problems []string
@@ -180,6 +184,12 @@ func (s *Store) consumerStatus(ctx context.Context, oci *sourcev1.OCIRepository,
 		}
 		seen[label] = true
 		d := k.Describe(obj)
+		if via == "" && d.Status.State != flux.StateSuspended {
+			rs.Consumers++
+			if applied && (kind == "Kustomization" || d.Status.State == flux.StateReady) {
+				rs.Applied++
+			}
+		}
 		if via != "" {
 			label += " (applied by " + via + ")"
 		}
@@ -238,7 +248,7 @@ func (s *Store) consumerStatus(ctx context.Context, oci *sourcev1.OCIRepository,
 			check("Kustomization", ks.Namespace, ks.Name, ks, kk, applied, "")
 			// Until the Kustomization has applied this revision, its
 			// HelmReleases still run the previous one: it is pending already.
-			if !applied || !hrOK || ks.Status.Inventory == nil {
+			if !hrOK || ks.Status.Inventory == nil {
 				continue
 			}
 			via := "Kustomization " + ks.Namespace + "/" + ks.Name
@@ -248,6 +258,15 @@ func (s *Store) consumerStatus(ctx context.Context, oci *sourcev1.OCIRepository,
 					continue
 				}
 				hr := hrs[ie.Namespace+"/"+ie.Name]
+				if !applied {
+					if hr != nil && rs.InventoryError == "" {
+						status := hk.Describe(hr).Status
+						if status.State == flux.StateFailed {
+							rs.InventoryError = "HelmRelease " + ie.Namespace + "/" + ie.Name + ": " + cmp.Or(status.Message, "failed")
+						}
+					}
+					continue
+				}
 				if hr == nil {
 					rs.Pending = append(rs.Pending, "HelmRelease "+ie.Namespace+"/"+ie.Name+" (applied by "+via+", not found yet)")
 					continue

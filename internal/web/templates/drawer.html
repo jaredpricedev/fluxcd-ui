@@ -6,7 +6,7 @@
   <div class="absolute inset-0 bg-slate-900/30 backdrop-blur-[1px] dark:bg-slate-950/65" data-close-drawer></div>
   <aside id="drawer-aside" class="relative flex h-full w-full max-w-2xl flex-col overflow-y-auto border-l border-slate-200 bg-white shadow-2xl transition-all dark:border-slate-800 dark:bg-slate-900">
     {{- template "drawer-header" .}}
-    <div id="drawer-body" hx-get="/objects/{{.Kind.ID}}/{{.Namespace}}/{{.Name}}?part=body{{if .Cluster}}&cluster={{.Cluster}}{{end}}" hx-trigger="sse:{{.Kind.ID}}, sse:events" hx-target="this" hx-swap="innerHTML">
+    <div id="drawer-body" hx-get="/objects/{{.Kind.ID}}/{{.Namespace}}/{{.Name}}?part=body{{if .Cluster}}&cluster={{.Cluster}}{{end}}" hx-trigger="sse:{{.Kind.ID}}, sse:events, visible:refresh" hx-sync="this:replace" hx-target="this" hx-swap="innerHTML">
       {{- template "drawer-body" .}}
     </div>
     {{- if and .Browse (not .Missing)}}
@@ -128,7 +128,7 @@
       <a href="/topology?focus={{.Kind.ID}}/{{.Namespace}}/{{.Name}}{{if .Cluster}}&cluster={{.Cluster}}{{end}}" class="text-[11px] font-medium text-indigo-600 hover:underline dark:text-indigo-400" title="View this {{.Kind.GVK.Kind}}'s lineage in Topology">Topology →</a>
       {{- end}}
       {{- if and .ClusterQS (not .Missing)}}
-      <a href="/compare?kind={{.Kind.ID}}&ns={{.Namespace}}&name={{.Name}}&a={{.Cluster}}" class="text-[11px] font-medium text-indigo-600 hover:underline dark:text-indigo-400" title="Compare this {{.Kind.GVK.Kind}} across clusters">Compare environments →</a>
+      <a href="/compare?kind={{.Kind.ID}}&ns={{.Namespace}}&name={{.Name}}&a={{.Cluster}}" class="text-[11px] font-medium text-indigo-600 hover:underline dark:text-indigo-400" title="Compare this {{.Kind.GVK.Kind}} across clusters">Compare {{.Kind.GVK.Kind}} →</a>
       {{- end}}
     </div>
     <a class="text-xs text-indigo-600 hover:underline dark:text-indigo-300" href="/resources?cluster={{.Cluster}}&inspect={{.Kind.ID}}/{{.Namespace}}/{{.Name}}">Resource link ↗</a>

@@ -490,8 +490,12 @@ func (l *lane) summarize() {
 	l.Tone, l.Status = "ok", "All stages in sync"
 	if len(l.Stages) > 0 {
 		last := l.Stages[len(l.Stages)-1].Cell
-		if last.Present && last.Label != "" {
-			l.Status = last.Label + " everywhere"
+		if last.Present && last.Commit != "" && !slices.ContainsFunc(l.Stages, func(st laneStage) bool {
+			return !st.Cell.Present || !flux.SameCommit(last.Commit, st.Cell.Commit)
+		}) {
+			l.Status = "In sync · commit " + flux.ShortRevision(last.Commit)
+		} else if last.Present && last.Label != "" {
+			l.Status = last.Label + " in " + last.Cluster
 		}
 	}
 	for _, st := range l.Stages {

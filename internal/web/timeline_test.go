@@ -39,7 +39,7 @@ func TestTimelineDeploySpans(t *testing.T) {
 		tone  string
 		to    time.Time
 	}{
-		{"verifying", release.Rollout{Phase: release.PhaseVerifying, ArrivedAt: tl.Now.Add(-2 * time.Minute), HealthyFor: 4 * time.Minute},
+		{"verifying", release.Rollout{Phase: release.PhaseVerifying, ArrivedAt: tl.Now.Add(-3 * time.Minute), HealthySince: tl.Now.Add(-2 * time.Minute), HealthyFor: 4 * time.Minute},
 			"Verifying 2.0.0-dev1 · 0123456", "active", tl.Now.Add(2 * time.Minute)},
 		{"succeeded", release.Rollout{Phase: release.PhaseSucceeded, Finished: tl.Now.Add(-time.Minute)},
 			"Verified 2.0.0-dev1 · 0123456", "ok", tl.Now.Add(-time.Minute)},
@@ -204,7 +204,7 @@ func TestReleaseTimeline(t *testing.T) {
 		t.Fatal("a release being verified is still drawn as waiting")
 	}
 	_, body = doAsOIDC(srv, http.MethodGet, "/fragments/releases/inspect?window=3h&lane="+payments, "", fleetAdmin)
-	assertContains(t, body, "Released 2.0.0-dev1 · ", "to dev1")
+	assertContains(t, body, "Started release of 2.0.0-dev1 · ", "to dev1")
 }
 
 // A build first seen just after fluxcd-ui began watching may be older than
@@ -226,4 +226,30 @@ func TestReleaseInspectorFirstSeenCaveat(t *testing.T) {
 	payments := laneOf(t, body, "payments")
 	_, body = doAsOIDC(srv, http.MethodGet, "/fragments/releases/inspect?window=3h&lane="+payments, "", fleetAdmin)
 	assertContains(t, body, "fluxcd-ui began watching at", "may already run it", "No release time yet: dev2 has to prove the build first.")
+}
+
+func TestFetchIsNotApplyOrVerification(t *testing.T) {
+	ro := release.Rollout{ID: "one", KindID: "ocirepositories", Namespace: "flux-system", Name: "web", Cluster: "dev1", Phase: release.PhaseVerifying, Started: tlT0.Add(-time.Minute), ArrivedAt: tlT0.Add(-30 * time.Second), HealthyFor: 10 * time.Second, Consumers: 1, InventoryError: "chart source missing"}
+	view := func() *whyView {
+		d := &tlData{rollouts: map[string]release.Rollout{ro.ID: ro}}
+		w := &whyView{To: ro.Cluster}
+		(&Server{}).whyVerifying(w, d, ro.Object(), tlT0)
+		return w
+	}
+	w := view()
+	if len(w.Steps) != 5 || w.Steps[1].Title != "Source fetched in dev1" || w.Steps[2].State == "done" || !strings.Contains(w.Steps[3].Detail, "chart source missing") || w.Steps[4].State != "todo" {
+		t.Fatalf("premature application or verification: %+v", w.Steps)
+	}
+	ro.Applied = 1
+	ro.HealthySince = tlT0.Add(-time.Second)
+	w = view()
+	if w.Steps[2].State != "done" || w.Steps[3].State != "done" || !strings.Contains(w.Steps[4].Detail, atUTC(tlT0.Add(9*time.Second), tlT0)) {
+		t.Fatal(w.Steps)
+	}
+	ro.HealthySince = time.Time{}
+	ro.FailingSince = tlT0
+	w = view()
+	if w.Steps[3].State != "blocked" || w.Steps[4].Detail != "" {
+		t.Fatal(w.Steps)
+	}
 }

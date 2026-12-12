@@ -24,7 +24,7 @@
   <p class="px-6 py-12 text-center text-sm text-slate-500">No OCIRepositories or HelmReleases found across configured clusters.</p>
   {{- else}}
   <div class="relative overflow-x-auto">
-    <div class="relative min-w-[52rem]">
+    <div class="relative min-w-[42rem]">
       {{- /* Positions are SVG attributes: the page's CSP allows no inline styles. */}}
       <div class="pointer-events-none absolute inset-y-0 right-0 left-40" aria-hidden="true">
         <svg class="h-full w-full">
@@ -54,7 +54,7 @@
     </div>
   </div>
   <div class="flex flex-wrap items-center gap-x-4 gap-y-1 border-t border-slate-100 px-4 py-2 text-[10.5px] text-slate-500 dark:border-slate-800">
-    <span class="inline-flex items-center gap-1"><span class="size-2.5 rounded-sm ring-1 ring-inset {{tlTone "ok"}}"></span>runs / verified</span>
+    <span class="inline-flex items-center gap-1"><span class="size-2.5 rounded-sm ring-1 ring-inset {{tlTone "ok"}}"></span>running / verified</span>
     <span class="inline-flex items-center gap-1"><span class="size-2.5 rounded-sm ring-1 ring-inset {{tlTone "active"}}"></span>soaking / verifying</span>
     <span class="inline-flex items-center gap-1"><span class="size-2.5 rounded-sm ring-1 ring-inset {{tlTone "wait"}}"></span>waiting on someone</span>
     <span class="inline-flex items-center gap-1"><span class="size-2.5 rounded-sm ring-1 ring-inset {{tlTone "held"}}"></span>held at the gate</span>
@@ -162,7 +162,7 @@
       <ul class="mt-1.5 divide-y divide-slate-100 text-xs dark:divide-slate-800">
         {{- range .}}
         <li class="flex items-center justify-between gap-2 py-1.5">
-          <span class="min-w-0"><span class="font-medium">{{.Cluster}}</span> <span class="font-mono text-[11px]">{{tlLabelOf .Version .Digest .Label}}</span> <span class="text-slate-400">{{.Trigger}}{{with .By}} · {{.}}{{end}}</span></span>
+          <span class="min-w-0"><span class="font-medium">{{.Cluster}}</span> <span class="font-mono text-[11px]">{{tlLabelOf .Version .Digest .Label}}</span>{{with .Commit}} <span title="{{.}}">· {{shortRev .}}</span>{{end}} <span class="text-slate-400">{{.Trigger}}{{with .By}} · {{.}}{{end}}</span></span>
           <span class="shrink-0 text-slate-400" title="{{timestamp .Time}}">{{ago .Time}} ago{{with .Result}} · <span class="{{if or (eq . "failed") (eq . "rolled-back")}}text-red-600 dark:text-red-400{{else if eq . "succeeded"}}text-emerald-600 dark:text-emerald-400{{end}}">{{.}}</span>{{end}}</span>
         </li>
         {{- end}}
@@ -219,7 +219,7 @@
       <div class="relative border-b border-slate-100 last:border-b-0 data-[selected]:bg-indigo-50/60 data-[selected]:shadow-[inset_3px_0_0_var(--color-indigo-500)] dark:border-slate-800/80 dark:data-[selected]:bg-indigo-500/10" data-tl-app="{{.ID}}">
         <div class="relative flex flex-wrap items-center gap-x-3 gap-y-1 px-3 pt-2.5 pb-1">
           <button type="button" hx-get="/fragments/releases/inspect?lane={{.ID}}&window={{.Win}}" hx-target="#release-inspector" hx-swap="outerHTML" hx-push-url="/promotions?{{.Q}}"
-                  class="flex items-center gap-1.5 text-sm font-semibold hover:text-indigo-600 dark:hover:text-indigo-400 [&_svg]:size-3.5" title="Why is it waiting?">{{template "icon" "layers"}}{{.App}}</button>
+                  class="sticky left-2 z-20 flex items-center gap-1.5 rounded bg-white px-1 text-sm font-semibold hover:text-indigo-600 dark:bg-slate-900 dark:hover:text-indigo-400 [&_svg]:size-3.5" title="Why is it waiting?">{{template "icon" "layers"}}{{.App}}</button>
           <span class="text-[11px] font-medium {{laneTone .Tone}}">● {{.Status}}</span>
           {{- with .Pipeline}}<span class="chip chip-slate px-1.5 text-[10px]">pipeline {{.}}</span>{{end}}
           <span class="min-w-0 truncate font-mono text-[10.5px] text-slate-400" title="{{.Row.OCIURL}}">{{.Name}}{{with .Paired}} · {{join . ", "}}{{end}}</span>

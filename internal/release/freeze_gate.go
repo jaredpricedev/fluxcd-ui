@@ -837,15 +837,16 @@ func (s *Service) reconcileOneFreezeGate(
 		s.audit(by, nil, toCl.Config.Name, "auto-promote", sourcev1.OCIRepositoryKind+" "+toInfo.Namespace+"/"+toInfo.Name, shown, audit.StatusError, err)
 		return s.backoff(candKey, "release failed: "+err.Error())
 	}
+	d := s.Promoted(ctx, plan, ModeFreezeGate, TriggerAuto, by)
 	s.audit(by, nil, toCl.Config.Name, "auto-promote", sourcev1.OCIRepositoryKind+" "+toInfo.Namespace+"/"+toInfo.Name,
-		fmt.Sprintf("passed %s (healthy %s): %s", srcCluster, FormatDuration(healthy), detail), audit.StatusOK, nil)
+		fmt.Sprintf("passed %s (healthy %s): %s", srcCluster, FormatDuration(healthy), detail), audit.StatusOK, nil, d.AuditRef())
 	s.emit(Event{
 		Type: EventAutoPromotion, Severity: "info",
 		Title:   fmt.Sprintf("Released %s in %s", toInfo.Name, toCl.Config.Name),
 		Text:    fmt.Sprintf("%s passed %s (healthy for %s). %s", shown, srcCluster, FormatDuration(healthy), detail),
 		Cluster: toCl.Config.Name, Tier: toCl.Config.Tier, Kind: sourcev1.OCIRepositoryKind, Namespace: toInfo.Namespace, Name: toInfo.Name, Version: shown, By: by,
 	})
-	s.Promoted(ctx, plan, ModeFreezeGate, TriggerAuto, by)
+
 	// If the cluster updated synchronously (e.g. demo hook / tests), re-hold immediately.
 	if updated, err := toCl.Store.OCIRepo(ctx, toInfo.Namespace, toInfo.Name); err == nil && updated.GateHold != nil && updated.GateHold.State == store.GateStateReleasing && updated.Digest != toInfo.Digest {
 		return s.finishGateRelease(ctx, toCl, updated, stage, ref.Pipeline.Name, srcCluster, toInfo.Namespace+"/"+srcName)

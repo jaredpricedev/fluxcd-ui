@@ -542,8 +542,7 @@ func (g *GateDemo) fetchOnRelease(ctx context.Context, cli client.Client, ref st
 	}
 	ns, name, tag, pin := oci.Namespace, oci.Name, oci.Spec.Reference.Tag, oci.Spec.Reference.Digest
 	repo := strings.TrimPrefix(oci.Spec.URL, "oci://"+gateReg+"/")
-	go func() {
-		time.Sleep(g.FetchDelay)
+	fetch := func() {
 		digest, ok := g.reg.get(repo, tag)
 		if pin != "" {
 			// source-controller pulls a pinned digest whatever the tag holds.
@@ -558,7 +557,14 @@ func (g *GateDemo) fetchOnRelease(ctx context.Context, cli client.Client, ref st
 			return
 		}
 		g.pull(bg, cli, cur, digest)
-	}()
+	}
+	// A zero-delay demo is deterministic. Let the fake controller finish
+	// before re-holding the source so its write cannot race the hold.
+	if g.FetchDelay <= 0 {
+		fetch()
+	} else {
+		time.AfterFunc(g.FetchDelay, fetch)
+	}
 }
 
 // pull makes a management cluster fetch digest for a variant and apply it
