@@ -35,6 +35,7 @@ type Deployment struct {
 
 	Version         string `json:"version"`
 	Digest          string `json:"digest,omitempty"`
+	Commit          string `json:"commit,omitempty"` // observed OCI revision of the deployed digest
 	PreviousVersion string `json:"previousVersion,omitempty"`
 	PreviousDigest  string `json:"previousDigest,omitempty"`
 	// Label and PreviousLabel are what people read for the versions when

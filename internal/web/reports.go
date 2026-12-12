@@ -64,7 +64,7 @@ func (s *Server) handleAudit(w http.ResponseWriter, r *http.Request) {
 				if scope != "" && d.Cluster != scope {
 					continue
 				}
-				if match(d.Time, d.Result, d.ID, d.Cluster, d.Tier, d.By, d.Object(), d.Pipeline, d.Mode, d.Trigger, d.PreviousVersion, d.PreviousDigest, d.Version, d.Label, d.Digest, d.Message) {
+				if match(d.Time, d.Result, d.ID, d.Cluster, d.Tier, d.By, d.Object(), d.Pipeline, d.Mode, d.Trigger, d.PreviousVersion, d.PreviousDigest, d.Version, d.Label, d.Digest, d.Commit, d.Message) {
 					a.Deployments = append(a.Deployments, d)
 				}
 			}
@@ -115,9 +115,9 @@ func (a auditPage) writeCSV(w http.ResponseWriter) {
 	}
 	if a.History {
 		w.Header().Set("Content-Disposition", "attachment; filename=flux-releases.csv")
-		row("Time UTC", "User", "Cluster", "Pipeline", "Object", "Mode", "Trigger", "Previous", "Previous digest", "Version", "Digest", "Result", "Result UTC", "Restored UTC", "Message", "ID")
+		row("Time UTC", "User", "Cluster", "Pipeline", "Object", "Mode", "Trigger", "Previous", "Previous digest", "Version", "Digest", "Result", "Result UTC", "Restored UTC", "Message", "ID", "Commit")
 		for _, d := range a.Deployments {
-			row(stamp(d.Time), d.By, d.Cluster, d.Pipeline, d.Object(), d.Mode, d.Trigger, d.PreviousShown(), d.PreviousDigest, d.Version, d.Digest, d.Result, stamp(d.ResultAt), stamp(d.RestoredAt), d.Message, d.ID)
+			row(stamp(d.Time), d.By, d.Cluster, d.Pipeline, d.Object(), d.Mode, d.Trigger, d.PreviousShown(), d.PreviousDigest, d.Version, d.Digest, d.Result, stamp(d.ResultAt), stamp(d.RestoredAt), d.Message, d.ID, d.Commit)
 		}
 		return
 	}

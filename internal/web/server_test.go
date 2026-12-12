@@ -209,7 +209,7 @@ func TestIndex(t *testing.T) {
 	}
 	assertContains(t, body,
 		`sse-connect="/events"`,
-		`hx-trigger="sse:helmreleases"`,
+		`hx-trigger="sse:helmreleases, visible:refresh"`,
 		`<span class="font-medium">flux-system</span>`,
 		`title="main@sha1:cb89c25f8d709a17d3800304fad747848f3a42cc">main@cb89c25<`,
 		"install retries exhausted", // failed rows surface their message

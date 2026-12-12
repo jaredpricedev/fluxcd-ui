@@ -17,6 +17,7 @@ import (
 	"github.com/jaredpricedev/fluxcd-ui/internal/authz"
 	"github.com/jaredpricedev/fluxcd-ui/internal/cluster"
 	"github.com/jaredpricedev/fluxcd-ui/internal/flux"
+	"github.com/jaredpricedev/fluxcd-ui/internal/promote"
 	"github.com/jaredpricedev/fluxcd-ui/internal/store"
 )
 
@@ -25,11 +26,12 @@ const compareContext = 3
 
 // compareEnv is one cluster's copy of the compared object.
 type compareEnv struct {
-	Info    cluster.Info
-	Present bool
-	Err     string // why the object could not be read
-	State   flux.State
-	Message string // status message, when not ready
+	Object, Commit string
+	Info           cluster.Info
+	Present        bool
+	Err            string // why the object could not be read
+	State          flux.State
+	Message        string // status message, when not ready
 	// Version and Digest split the revision: "1.4.2@sha256:…" for an
 	// OCIRepository, the deployed chart version for a HelmRelease.
 	Revision   string
@@ -84,7 +86,34 @@ type compareValues struct {
 	Err      error
 }
 
+// pairedSources shares pipeline pairing with the release matrix without
+// evaluating the live registry or fetching data from a caller-supplied URL.
+func (s *Server) pairedSources(r *http.Request) []promote.MatrixRow {
+	if s.opts.Release == nil || s.opts.Clusters == nil {
+		return nil
+	}
+	m := promote.BuildMatrix(r.Context(), s.opts.Clusters, false, false)
+	s.opts.Release.PairRows(r.Context(), m)
+	return slices.DeleteFunc(m.Rows, func(row promote.MatrixRow) bool {
+		return !slices.ContainsFunc(row.Cells, func(c promote.Cell) bool { return c.Object != "" })
+	})
+}
+
+func (p comparePage) CommitProof() string {
+	if !p.Paired || p.A == nil || p.B == nil {
+		return ""
+	}
+	if p.A.Commit == "" || p.B.Commit == "" {
+		return "Commit match unknown · revision metadata missing"
+	}
+	if flux.SameCommit(p.A.Commit, p.B.Commit) {
+		return "Same commit · environment digests may differ"
+	}
+	return "Different commits"
+}
+
 type comparePage struct {
+	Paired bool
 	navPage
 	Kind      flux.Kind
 	Namespace string
@@ -131,8 +160,36 @@ func (s *Server) handleCompare(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	objects := map[string]string{}
+	if k.ID == "ocirepositories" {
+		for _, row := range s.pairedSources(r) {
+			if row.Namespace != ns || (row.Name != name && !slices.ContainsFunc(row.Cells, func(c promote.Cell) bool { return c.Object == name })) {
+				continue
+			}
+			if p.Paired { // A backup shared by multiple pipelines is ambiguous.
+				clear(objects)
+				p.Paired = false
+				break
+			}
+			p.Paired = true
+			for _, cell := range row.Cells {
+				if cell.Present {
+					objects[cell.Cluster] = row.ObjectName(cell)
+				}
+			}
+		}
+	}
 	for _, info := range mgr.Clusters() {
-		p.Envs = append(p.Envs, s.compareEnvOf(r, mgr, info, k, ns, name))
+		object := cmp.Or(objects[info.Name], name)
+		e := s.compareEnvOf(r, mgr, info, k, ns, object)
+		if p.Paired && e.Present {
+			if cl, ok := mgr.Get(info.Name); ok {
+				if src, err := cl.Store.OCIRepo(r.Context(), ns, object); err == nil && src.Digest == e.Digest {
+					e.Commit = src.RevisionMeta
+				}
+			}
+		}
+		p.Envs = append(p.Envs, e)
 	}
 	present := make([]int, 0, len(p.Envs))
 	for i := range p.Envs {
@@ -177,7 +234,7 @@ func (s *Server) handleCompare(w http.ResponseWriter, r *http.Request) {
 
 // compareEnvOf reads the object in one cluster.
 func (s *Server) compareEnvOf(r *http.Request, mgr *cluster.Manager, info cluster.Info, k flux.Kind, ns, name string) compareEnv {
-	e := compareEnv{Info: info}
+	e := compareEnv{Info: info, Object: name}
 	cl, ok := mgr.Get(info.Name)
 	switch {
 	case !ok || cl.Store == nil:
@@ -370,12 +427,12 @@ func (s *Server) compareSpecs(r *http.Request, p *comparePage) {
 			p.SpecErr = e.Info.Name + " is not connected"
 			return
 		}
-		y, err := cl.Store.ObjectYAML(r.Context(), p.Kind, p.Namespace, p.Name)
+		y, err := cl.Store.ObjectYAML(r.Context(), p.Kind, p.Namespace, e.Object)
 		if err == nil {
 			y, err = cleanSpecYAML(y)
 		}
 		if err != nil {
-			s.log.Warn("comparing: encoding object", "cluster", e.Info.Name, "kind", p.Kind.ID, "namespace", p.Namespace, "name", p.Name, "err", err)
+			s.log.Warn("comparing: encoding object", "cluster", e.Info.Name, "kind", p.Kind.ID, "namespace", p.Namespace, "name", e.Object, "err", err)
 			p.SpecErr = "Could not read the " + p.Kind.GVK.Kind + " in " + e.Info.Name + "."
 			return
 		}
@@ -441,9 +498,9 @@ func (s *Server) compareImages(r *http.Request, p *comparePage) {
 		if !ok || cl.Store == nil {
 			continue
 		}
-		imgs, err := cl.Store.WorkloadImages(r.Context(), p.Kind, p.Namespace, p.Name)
+		imgs, err := cl.Store.WorkloadImages(r.Context(), p.Kind, p.Namespace, e.Object)
 		if err != nil {
-			s.log.Warn("comparing: reading workload images", "cluster", e.Info.Name, "kind", p.Kind.ID, "namespace", p.Namespace, "name", p.Name, "err", err)
+			s.log.Warn("comparing: reading workload images", "cluster", e.Info.Name, "kind", p.Kind.ID, "namespace", p.Namespace, "name", e.Object, "err", err)
 			p.ImagesErr = "Could not read the workloads in " + e.Info.Name + "."
 			continue
 		}
@@ -590,6 +647,22 @@ func (s *Server) handleComparePicker(w http.ResponseWriter, r *http.Request) {
 				if !slices.Contains(c.Versions, v) {
 					c.Versions = append(c.Versions, v)
 				}
+			}
+		}
+	}
+	for _, row := range s.pairedSources(r) {
+		c := byKey[row.Key]
+		if c == nil {
+			continue
+		}
+		for _, cell := range row.Cells {
+			if !cell.Present || cell.Object == "" || slices.Contains(c.Clusters, cell.Cluster) {
+				continue
+			}
+			c.Clusters = append(c.Clusters, cell.Cluster)
+			v := versionLabel(cell.Revision)
+			if !slices.Contains(c.Versions, v) {
+				c.Versions = append(c.Versions, v)
 			}
 		}
 	}

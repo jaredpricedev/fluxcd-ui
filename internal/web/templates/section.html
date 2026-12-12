@@ -47,7 +47,7 @@
 
 {{define "rows" -}}
 <tbody id="rows-{{.Kind.ID}}" class="divide-y divide-slate-100 dark:divide-slate-800"
-       hx-get="/fragments/rows/{{.Kind.ID}}{{.ClusterQS}}" hx-trigger="sse:{{.Kind.ID}}" hx-include="#filters" hx-swap="outerHTML" hx-disinherit="*">
+       hx-get="/fragments/rows/{{.Kind.ID}}{{.ClusterQS}}" hx-trigger="sse:{{.Kind.ID}}, visible:refresh" data-poll-visible hx-include="#filters" hx-swap="outerHTML" hx-disinherit="*">
   {{- if .Err}}
   <tr><td colspan="{{.Colspan}}" class="px-4 py-3 text-sm text-red-600 dark:text-red-400">Listing failed: {{.Err}}</td></tr>
   {{- else if not .State.Synced}}

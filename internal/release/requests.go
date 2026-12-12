@@ -66,6 +66,7 @@ type Request struct {
 	// TargetDigest pins the target cluster's expected pending registry digest
 	// for freeze-gate stages (where backup and primary have different digests).
 	TargetDigest string `json:"targetDigest,omitempty"`
+	TargetCommit string `json:"targetCommit,omitempty"`
 	// PreviousVersion is what the target ran when the request was made.
 	PreviousVersion string `json:"previousVersion,omitempty"`
 	// Label and PreviousLabel are what people read for the versions when

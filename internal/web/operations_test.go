@@ -117,3 +117,64 @@ func TestRetainedReportsAndSafeExport(t *testing.T) {
 		t.Fatal("invalid date range accepted")
 	}
 }
+
+func TestWorkdayNavigation(t *testing.T) {
+	srv, _ := newGateTestServer(t, gateDemo)
+	getPage := func(path string) string {
+		t.Helper()
+		res, body := doAsOIDC(srv, "GET", path, "", fleetAdmin)
+		if res.StatusCode != 200 {
+			t.Fatalf("%s returned %d", path, res.StatusCode)
+		}
+		return body
+	}
+	assertContains(t, getPage("/apps/gitlab"), "every 10s", `href="/audit?all=1"`, "/apps/gitlab?fragment=1")
+	for _, env := range []string{"dev1", "dev2"} {
+		body := getPage("/compare?kind=ocirepositories&ns=flux-system&name=gitlab-1.0.0-" + env)
+		assertContains(t, body, "Running in 2 of 2 clusters", "gitlab-1.0.0-dev2", "gitlab-1.0.0-dev1", "Commit match unknown", "/flux-system/gitlab-1.0.0-dev2")
+		assertNotContains(t, body, "nothing to compare")
+	}
+	assertContains(t, getPage("/compare"), "gitlab-1.0.0-dev1")
+	fragment := getPage("/apps/gitlab?fragment=1")
+	assertContains(t, fragment, "Checked", "Path to production")
+	assertNotContains(t, fragment, "<html")
+	recovery := getPage("/recovery?fragment=1")
+	assertContains(t, recovery, "Diagnose", "cluster-dev2-east/checkout", "CHECKOUT_PAYMENTS_URL")
+	assertNotContains(t, recovery, "No failing release paths", "<html")
+	home := getPage("/")
+	assertNotContains(t, home, "New build waiting at the dev1 gate for payments")
+}
+
+func TestApprovalEvidenceAndCommitHistory(t *testing.T) {
+	srv, g := newGateTestServer(t, gateDemo)
+	ctx := t.Context()
+	if _, err := g.PushBuild(ctx, "gitlab"); err != nil {
+		t.Fatal(err)
+	}
+	srv.opts.Release.InvalidateHeadCache()
+	form := "kind=ocirepositories&ns=flux-system&name=gitlab-1.0.0-dev1&to=dev1&mode=freeze-gate"
+	if res, body := doAsOIDC(srv, "POST", "/promotions/execute", form, fleetAdmin); res.StatusCode != http.StatusAccepted {
+		t.Fatal(body)
+	}
+	reqs, err := srv.opts.Release.Requests.List(ctx)
+	if err != nil || len(reqs) != 1 || reqs[0].TargetCommit == "" {
+		t.Fatalf("expected one attributed request: %v %v", reqs, err)
+	}
+	req := reqs[0]
+	path := "/promotions/requests/" + req.ID + "/approve"
+	_, body := doAsOIDC(srv, "GET", "/promotions", "", fleetAdmin)
+	assertContains(t, body, `id="request-`+req.ID, `data-digest="`+req.TargetDigest, `data-draft="decision"`)
+	_, body = doAsOIDC(srv, "POST", "/preview"+path, "comment=checked", fleetAdmin)
+	assertContains(t, body, "Manifest found", "dev1-central", "Matching commit", req.TargetCommit, "Decision comment", "checked")
+	if res, body := doAsOIDC(srv, "POST", path, "comment=checked", fleetAdmin); res.StatusCode != 200 {
+		t.Fatal(body)
+	}
+	if res, body := doAsOIDC(srv, "POST", "/promotions/requests/"+req.ID+"/break-glass", "reason=lab", fleetAdmin); res.StatusCode != 200 {
+		t.Fatal(body)
+	}
+	q := "/audit?tab=releases&all=1&q=" + req.TargetCommit
+	_, body = doAsOIDC(srv, "GET", q, "", fleetAdmin)
+	assertContains(t, body, "1 results", req.TargetCommit, req.TargetDigest, "Link to this release")
+	_, body = doAsOIDC(srv, "GET", q+"&format=csv", "", fleetAdmin)
+	assertContains(t, body, "Commit", req.TargetCommit, req.TargetDigest)
+}

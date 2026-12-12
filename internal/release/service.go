@@ -393,6 +393,7 @@ func (s *Service) Request(ctx context.Context, plan *promote.Plan, mode string, 
 		Version:         plan.FromVersion,
 		Digest:          plan.FromDigest,
 		TargetDigest:    plan.PendingDigest,
+		TargetCommit:    plan.PendingCommit,
 		PreviousVersion: plan.ToVersion,
 		Label:           labelOf(plan.FromVersion, plan.FromLabel),
 		PreviousLabel:   labelOf(plan.ToVersion, plan.ToLabel),
@@ -727,6 +728,7 @@ func (s *Service) record(ctx context.Context, plan *promote.Plan, mode, trigger,
 		// The primary artifact and its proving build can have different
 		// digests. Keep the primary pin and the digest it replaced.
 		d.Digest = plan.PendingDigest
+		d.Commit = plan.PendingCommit
 		if d.Digest == "" {
 			d.Version, d.Label = cmp.Or(plan.ToVersion, d.Version), ""
 		}

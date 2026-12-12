@@ -60,10 +60,13 @@ func (s *Server) buildHome(r *http.Request) homeData {
 	f := s.buildFleetWithControllers(ctx)
 	m := s.buildMatrix(r)
 	lanes := s.buildLanes(r, m, f)
-	h := homeData{Fleet: f, Lanes: len(lanes), Actions: s.opts.Actions, Generated: time.Now()}
-	for _, l := range lanes {
-		if l.InFlight {
-			h.InFlight++
+	h := homeData{Fleet: f, Actions: s.opts.Actions, Generated: time.Now()}
+	for _, group := range s.groupLanes(lanes) {
+		for _, l := range group.Lanes {
+			h.Lanes++
+			if l.InFlight {
+				h.InFlight++
+			}
 		}
 	}
 	h.Flow = lanesInFlight(lanes, 6)
@@ -72,7 +75,7 @@ func (s *Server) buildHome(r *http.Request) homeData {
 	if rel := s.opts.Release; rel != nil {
 		reqs = s.requestViews(r, rel)
 		for _, rq := range reqs {
-			if rq.Status.Open() {
+			if rq.Status == release.RequestPending {
 				h.OpenReqs++
 				if rq.CanApprove {
 					h.MyApprovals++
@@ -291,7 +294,8 @@ func (a *fleetApp) matchHealth(h string) bool {
 
 // appPage is one app across the fleet.
 type appPage struct {
-	Trace activity
+	Checked time.Time
+	Trace   activity
 	navPage
 	App        *fleetApp
 	Lane       *lane
@@ -382,6 +386,7 @@ func (s *Server) handleApp(w http.ResponseWriter, r *http.Request) {
 	if len(p.Events) > 20 {
 		p.Events = p.Events[:20]
 	}
+	p.Checked = time.Now().UTC()
 	if r.Pattern == "GET /apps/{app}/activity" {
 		p.Trace = s.activityFor(ctx, &p)
 		view := "activity-page"
@@ -391,7 +396,11 @@ func (s *Server) handleApp(w http.ResponseWriter, r *http.Request) {
 		s.render(w, http.StatusOK, view, p)
 		return
 	}
-	s.render(w, http.StatusOK, "app-page", p)
+	view := "app-page"
+	if r.URL.Query().Get("fragment") == "1" {
+		view = "app-content"
+	}
+	s.render(w, http.StatusOK, view, p)
 }
 
 func kindIDOf(kind string) string {

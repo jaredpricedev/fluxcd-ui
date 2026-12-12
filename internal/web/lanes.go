@@ -204,7 +204,9 @@ func (s *Server) buildLanes(r *http.Request, m *promote.Matrix, f *fleet) []*lan
 			}
 			if i > 0 {
 				ls.Transition = s.transition(r, rel, row, c, ls.Stage, l.Stages)
-				if c.Blocked != "" {
+				if c.GateProblem != "" {
+					l.Alerts = append(l.Alerts, laneAlert{ToCluster: c.Cluster, Heading: ls.Transition.Label, Reason: c.GateProblem})
+				} else if c.Blocked != "" {
 					from := c.PromoteFrom
 					if from == "" && len(l.Stages) > 0 {
 						from = l.Stages[len(l.Stages)-1].Info.Name
@@ -358,6 +360,8 @@ func (s *Server) transition(r *http.Request, rel *release.Service, row promote.M
 	switch {
 	case !c.Present:
 		t.Kind, t.Label = "absent", "Not deployed"
+	case c.GateProblem != "":
+		t.Kind, t.Label, t.Detail = "blocked", "Check gate in "+c.Cluster, c.GateProblem
 	case c.Blocked != "":
 		t.Kind = "blocked"
 		t.Label = cmp.Or(c.PromoteLabel, "Version") + " blocked"

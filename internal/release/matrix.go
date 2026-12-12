@@ -31,7 +31,7 @@ func (s *Service) AnnotateMatrix(ctx context.Context, m *promote.Matrix) {
 		requests, _ = s.Requests.List(ctx)
 	}
 	gateRecords := s.loadGateRecords(ctx)
-	s.pairRows(ctx, m)
+	s.PairRows(ctx, m)
 	pending := 0
 	for ri := range m.Rows {
 		row := &m.Rows[ri]
@@ -95,8 +95,9 @@ func (s *Service) AnnotateMatrix(ctx context.Context, m *promote.Matrix) {
 				if toCl, ok := s.Clusters.Get(c.Cluster); ok && toCl.Store != nil {
 					if toInfo, err := toCl.Store.OCIRepo(ctx, row.Namespace, row.Name); err == nil {
 						c.Commit = toInfo.RevisionMeta
+						c.GateProblem = gateProblem(toInfo)
 						if toInfo.GateHold != nil {
-							c.GateHeld = true
+							c.GateHeld = c.GateProblem == ""
 							c.GateState = toInfo.GateHold.State
 						}
 						if toInfo.SuspendOwner != "" {
@@ -181,11 +182,34 @@ func requestNote(r Request) string {
 	return fmt.Sprintf("%s awaiting approval %d/%d", r.Shown(), len(r.ApprovedBy()), r.MinApprovals)
 }
 
-// pairRows folds a freeze-gate source's row into its target's. With
+// gateProblem checks the observed source independently of the controller's
+// last decision. An intentionally open, pinned fetch is not a missing hold.
+func gateProblem(info store.OCIRepoInfo) string {
+	if cluster.FreezeExempt(info.Annotations) {
+		return ""
+	}
+	if info.Tag == "" {
+		return "No tag configured for this release gate."
+	}
+	hold := info.GateHold
+	switch {
+	case hold == nil:
+		return "The configured release gate has no hold annotation."
+	case hold.State == store.GateStateHeld && !info.Suspended:
+		return "The source is marked held but spec.suspend is false."
+	case hold.State == store.GateStateReleasing && (hold.TargetDigest == "" || info.PinnedDigest != hold.TargetDigest):
+		return "The active fetch is missing its expected digest pin."
+	case hold.State != store.GateStateHeld && hold.State != store.GateStateReleasing:
+		return "The source reports an unknown gate state."
+	}
+	return ""
+}
+
+// PairRows folds a freeze-gate source's row into its target's. With
 // sourceSuffix and targetSuffix the environments name the object apart
 // (x-2.0.0-dev2 feeds x-2.0.0-dev1), which would make two half-empty rows;
 // one row shows the pair, the source's cells marked with their own name.
-func (s *Service) pairRows(ctx context.Context, m *promote.Matrix) {
+func (s *Service) PairRows(ctx context.Context, m *promote.Matrix) {
 	if s.Policy == nil || len(s.Policy.Pipelines) == 0 {
 		return
 	}

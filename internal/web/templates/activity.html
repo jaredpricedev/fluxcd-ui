@@ -8,7 +8,7 @@
     </div>
     <div class="flex gap-2"><a class="btn" href="/audit?all=1&q={{.App.Key}}">Search history</a><a class="btn btn-primary" href="/promotions{{with .Lane}}?lane={{.ID}}{{end}}">Review release →</a></div>
   </div>
-  <div hx-get="/apps/{{.App.Key}}/activity?fragment=1" hx-trigger="every 5s" data-poll-visible hx-swap="innerHTML" hx-sync="this:drop">
+  <div hx-get="/apps/{{.App.Key}}/activity?fragment=1" hx-trigger="every 5s, visible:refresh" data-poll-visible hx-swap="innerHTML" hx-sync="this:drop">
     {{template "activity-content" .}}
   </div>
 </main>
@@ -51,6 +51,7 @@
      <p class="break-all">spec.ref.tag <strong>{{or .Tag "—"}}</strong></p><p>resourceVersion <strong>{{or .ResourceVersion "—"}}</strong></p>
     </div>
     <p class="break-all font-mono text-[11px]">spec.ref.digest · {{or .PinnedDigest "unset"}}</p>
+    {{with .RevisionMeta}}<p class="break-all font-mono text-[11px]">Commit · {{.}}</p>{{end}}
     <p class="break-all font-mono text-[11px]">Fetched revision · {{or .Digest .Version "unknown"}}</p>
     {{end}}{{end}}
    </div>
@@ -60,6 +61,7 @@
     <li class="px-4 py-3 text-xs">
      <button class="flex w-full flex-wrap items-center gap-2 text-left" hx-get="{{.DrawerURL}}" hx-target="#drawer"><span class="size-2 rounded-full {{dotClass .State}}"></span><strong>{{.Cluster}} · {{.Ref}}</strong><span class="ml-auto">{{.State}} ↗</span></button>
      <p class="mt-1 break-all text-slate-500 dark:text-slate-400">{{with .TargetName}}{{.}} · {{end}}{{or .Revision .Version .Reason "No revision reported"}}</p>
+     {{if eq (printf "%s" .State) "Failed"}}<p class="mt-1 break-words text-red-600 dark:text-red-300">{{.Message}}</p>{{end}}
     </li>
    {{end}}
    </ul>

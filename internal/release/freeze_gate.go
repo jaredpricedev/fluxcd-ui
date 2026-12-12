@@ -88,9 +88,9 @@ func (s *Service) planFreezeGate(ctx context.Context, ref StageRef, ns, name, fr
 		}
 	}
 
-	var pendingDigest string
+	var pendingDigest, pendingCommit string
 	if head, err := s.headPrimary(ctx, toInfo.URL, toInfo.Tag, toInfo.Digest, true); err == nil && head.Digest != "" && head.Digest != toInfo.Digest {
-		pendingDigest = head.Digest
+		pendingDigest, pendingCommit = head.Digest, head.Revision
 		// The build to release is the primary's own tag: with per-env tags
 		// (<ver>-<env>) the backup's tag would misname it.
 		fromVer = toInfo.Tag
@@ -144,6 +144,7 @@ spec:
 		AvailableModes:   []string{ModeFreezeGate},
 		SourceObjectName: srcName,
 		PendingDigest:    pendingDigest,
+		PendingCommit:    pendingCommit,
 		FetchTimeout:     cmp.Or(stage.FreezeGate.FetchTimeout.Duration, 2*time.Minute),
 	}, nil
 }

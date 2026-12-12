@@ -1115,6 +1115,9 @@ func (s *Server) attention(r *http.Request, f *fleet, lanes []*lane, requests []
 				Detail: strings.TrimSpace(c.Info.Freeze.Reason + " · by " + c.Info.Freeze.By),
 				Since:  c.Info.Freeze.Since,
 			}
+			if ns := c.Info.Freeze.Namespaces; len(ns) > 0 {
+				card.Title = c.Info.Name + " freeze · " + strings.Join(ns, ", ")
+			}
 			if !c.Info.Freeze.ExpiresAt.IsZero() {
 				card.Detail += " · until " + c.Info.Freeze.ExpiresAt.Local().Format("Mon 15:04")
 			}
@@ -1136,13 +1139,20 @@ func (s *Server) attention(r *http.Request, f *fleet, lanes []*lane, requests []
 			Detail: fmt.Sprintf("Requested by %s · %d/%d approvals", req.RequestedBy, len(req.Approvals), req.MinApprovals),
 			Since:  req.Created,
 		}
+		if !req.CanApprove {
+			card.Severity = "info"
+			card.Title = "Awaiting approval · " + req.Name
+			if req.Status == release.RequestApproved {
+				card.Title = "Approved · waiting to release " + req.Name
+			}
+		}
 		if w := req.Waiting; w != "" {
 			card.Detail += " · " + w
 		}
 		if req.CanApprove {
 			card.Actions = append(card.Actions, cardAction{Label: "Approve", URL: "/promotions/requests/" + req.ID + "/approve", Post: true, Primary: true})
 		}
-		card.Actions = append(card.Actions, cardAction{Label: "Review", URL: "/promotions#promotion-requests"})
+		card.Actions = append(card.Actions, cardAction{Label: "Review", URL: "/promotions?lane=" + url.QueryEscape(req.KindID+"-"+req.Namespace+"-"+req.Name) + "#request-" + req.ID})
 		cards = append(cards, card)
 	}
 
@@ -1157,10 +1167,15 @@ func (s *Server) attention(r *http.Request, f *fleet, lanes []*lane, requests []
 				cards = append(cards, attentionCard{
 					Severity: "warning", Icon: "ban", Cluster: st.Cell.Cluster, Where: st.Cell.Cluster,
 					Title:   l.Name + " " + st.Cell.PromoteLabel + " is blocked from " + st.Cell.Cluster,
-					Detail:  st.Cell.Blocked,
-					Actions: []cardAction{{Label: "Open release", URL: "/promotions#lane-" + l.ID}},
+					Detail:  cmp.Or(st.Cell.Blocked, t.Label) + " · " + t.Detail,
+					Actions: []cardAction{{Label: "Open release", URL: "/promotions?lane=" + url.QueryEscape(l.ID)}},
 				})
 			case "held":
+				// Automatic stages open a request themselves after proof. Until
+				// then the release is visible in the flow, with no decision due.
+				if t.Auto || !s.opts.Actions {
+					continue
+				}
 				cards = append(cards, attentionCard{
 					Severity: "action", Icon: "lock", Cluster: st.Cell.Cluster, Where: st.Cell.Cluster,
 					Title:   "New build waiting at the " + st.Cell.Cluster + " gate for " + l.Name,

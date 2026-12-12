@@ -120,12 +120,13 @@
         <span class="rounded-full px-2 py-0.5 text-[10px] font-medium ring-1 ring-inset {{requestStatusClass .Status}}">{{.Status}}</span>
       </div>
       <p class="mt-1 text-xs text-slate-500">By {{.RequestedBy}} {{ago .Created}} ago · approvals {{len .Approvals}}/{{.MinApprovals}}{{with .ApprovedBy}} ({{join . ", "}}){{end}}</p>
+      {{with .TargetCommit}}<p class="mt-1 break-all font-mono text-xs">Commit · {{.}}</p>{{end}}
       {{- with .Waiting}}<p class="mt-1 text-xs text-sky-700 dark:text-sky-300">⏳ {{.}}</p>{{end}}
       {{- with .WhyNot}}<p class="mt-1 text-xs text-slate-400">{{.}}</p>{{end}}
       {{- if or .CanApprove .CanReject .CanBreakGlass}}
       <div class="mt-2 flex flex-wrap gap-1.5">
-        {{- if .CanApprove}}<button type="button" data-action hx-post="/promotions/requests/{{.ID}}/approve" hx-swap="none" class="rounded-lg bg-emerald-600 px-3 py-1 text-xs font-semibold text-white hover:bg-emerald-500">{{template "icon" "check"}} Approve</button>{{end}}
-        {{- if .CanReject}}<button type="button" data-action hx-post="/promotions/requests/{{.ID}}/reject" hx-swap="none" class="rounded-lg border border-red-300 bg-red-50 px-3 py-1 text-xs font-medium text-red-700 hover:bg-red-100 dark:border-red-500/30 dark:bg-red-500/10 dark:text-red-300">Reject</button>{{end}}
+        {{- if .CanApprove}}<button type="button" data-action hx-include="#comment-{{.ID}}" hx-post="/promotions/requests/{{.ID}}/approve" hx-swap="none" class="rounded-lg bg-emerald-600 px-3 py-1 text-xs font-semibold text-white hover:bg-emerald-500">{{template "icon" "check"}} Approve</button>{{end}}
+        {{- if .CanReject}}<button type="button" data-action hx-include="#comment-{{.ID}}" hx-post="/promotions/requests/{{.ID}}/reject" hx-swap="none" class="rounded-lg border border-red-300 bg-red-50 px-3 py-1 text-xs font-medium text-red-700 hover:bg-red-100 dark:border-red-500/30 dark:bg-red-500/10 dark:text-red-300">Reject</button>{{end}}
         {{- if .CanBreakGlass}}<a href="#promotion-requests" class="rounded-lg border border-rose-300 px-3 py-1 text-xs font-medium text-rose-700 hover:bg-rose-50 dark:border-rose-500/30 dark:text-rose-300">Break-glass…</a>{{end}}
       </div>
       {{- end}}

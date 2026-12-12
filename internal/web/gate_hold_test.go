@@ -120,3 +120,19 @@ func TestResumeAllowedOnOrphanedGateHold(t *testing.T) {
 		t.Fatalf("still suspended: %v", err)
 	}
 }
+
+func TestGateIntegrityWarning(t *testing.T) {
+	srv, g := newGateTestServer(t, gateDemo)
+	cl, _ := g.Manager.Get(demo.GatePrimary)
+	const name = "gitlab-1.0.0-dev1"
+	// Simulate a competing writer resuming a held source.
+	if err := cl.Store.SetGateHold(t.Context(), "flux-system", name, &store.GateHoldState{State: store.GateStateHeld}, false); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"/apps/gitlab", "/recovery", "/"} {
+		_, page := doAsOIDC(srv, http.MethodGet, path, "", fleetAdmin)
+		if !strings.Contains(page, "spec.suspend is false") {
+			t.Fatalf("%s did not report an open source marked held", path)
+		}
+	}
+}

@@ -32,7 +32,7 @@ func releasedTo(t *testing.T, g *demo.GateDemo, name, digest string) bool {
 func TestGateDialogBreakGlass(t *testing.T) {
 	srv, g := newGateTestServer(t, gateDemo)
 	ctx := t.Context()
-	if _, err := g.PushBuild(ctx, "payments"); err != nil {
+	if _, err := g.PushUndatedBuild(ctx, "payments"); err != nil {
 		t.Fatal(err)
 	}
 	srv.opts.Release.InvalidateHeadCache()

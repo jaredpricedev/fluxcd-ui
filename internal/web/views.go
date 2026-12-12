@@ -318,7 +318,7 @@ func (s *Server) buildPromotionsPage(r *http.Request) promotionsPage {
 		pp.Pipelines = rel.Policy.Pipelines
 		pp.Release = s.releaseSection(r, rel)
 		for _, rq := range pp.Requests {
-			if rq.Status.Open() {
+			if rq.Status == release.RequestPending {
 				pp.OpenRequests++
 			}
 		}

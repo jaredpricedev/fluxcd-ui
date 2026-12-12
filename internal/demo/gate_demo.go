@@ -53,9 +53,9 @@ var gateSites = []string{"east", "west", "north", "south", "central"}
 // version>, and <app>-config-1.0.0 for its custom chart). The Kustomizations
 // have no kubeConfig: they apply HelmReleases into cluster-<name>
 // namespaces, and those carry the kubeConfig and take their chart through a
-// cross-namespace chartRef. As on the real registry, no artifact carries a
-// created or revision annotation and the registry sends no Last-Modified,
-// so the gate dates a waiting build by when it first sees it.
+// cross-namespace chartRef. Seed builds have no timestamps or revision
+// annotations. Interactive pushes include an explicit commit on both variants
+// so the demo exercises both time-based and commit-based proof.
 type GateDemo struct {
 	Manager     *cluster.Manager
 	Policy      *release.Policy
@@ -126,14 +126,28 @@ func workloadName(env, site string) string { return env + "-" + site }
 // OCIPromoter.HeadManifest works without opening a loopback socket. Like
 // kmbldr's registry, it gives a digest and nothing to date it by.
 type mockOCIRegistry struct {
-	mu   sync.RWMutex
-	tags map[string]string // repo:tag -> digest
+	mu        sync.RWMutex
+	tags      map[string]string // repo:tag or repo:digest -> digest
+	revisions map[string]string // digest -> commit on interactive pushes
 }
 
-func (m *mockOCIRegistry) set(repo, tag, digest string) {
+func (m *mockOCIRegistry) set(repo, tag, digest, revision string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.tags[repo+":"+tag] = digest
+	m.tags[repo+":"+digest] = digest
+	if revision != "" {
+		m.revisions[digest] = revision
+	}
+}
+
+func (m *mockOCIRegistry) metadata(digest string) map[string]string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if rev := m.revisions[digest]; rev != "" {
+		return map[string]string{"org.opencontainers.image.revision": rev}
+	}
+	return nil
 }
 
 func (m *mockOCIRegistry) get(repo, tag string) (string, bool) {
@@ -161,7 +175,7 @@ func (m *mockOCIRegistry) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	var body []byte
 	if req.Method != http.MethodHead {
-		body = []byte(`{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json"}`)
+		body, _ = json.Marshal(map[string]any{"schemaVersion": 2, "mediaType": "application/vnd.oci.image.manifest.v1+json", "annotations": m.metadata(digest)})
 	}
 	return &http.Response{StatusCode: http.StatusOK, Header: hdr, Body: io.NopCloser(bytes.NewReader(body)), Request: req}, nil
 }
@@ -471,7 +485,7 @@ func buildGateFleet(broker *store.Broker, log *slog.Logger, spec gateFleet) (*Ga
 	g := &GateDemo{
 		Manager: cluster.NewManager(broker, log),
 		Policy:  gatePolicy(spec),
-		reg:     &mockOCIRegistry{tags: map[string]string{}},
+		reg:     &mockOCIRegistry{tags: map[string]string{}, revisions: map[string]string{}},
 		clis:    map[string]client.Client{},
 		apps:    map[string]gateApp{},
 		broker:  broker,
@@ -481,7 +495,12 @@ func buildGateFleet(broker *store.Broker, log *slog.Logger, spec gateFleet) (*Ga
 		g.Apps = append(g.Apps, a.Name)
 		g.apps[a.Name] = a
 		for _, env := range []string{GateBackup, GatePrimary} {
-			g.reg.set(a.repo(), a.tag(env), gateDigest(env, a.Name, a.Commit))
+			g.reg.set(a.repo(), a.tag(env), gateDigest(env, a.Name, a.Commit), "")
+			// Retain the previous primary manifest for rollback checks.
+			if env == GatePrimary {
+				previous := gateDigest(env, a.Name, a.PrimaryCommit)
+				g.reg.set(a.repo(), previous, previous, "")
+			}
 		}
 	}
 	for _, env := range []string{GateBackup, GatePrimary} {
@@ -548,7 +567,7 @@ func (g *GateDemo) fetchOnRelease(ctx context.Context, cli client.Client, ref st
 func (g *GateDemo) pull(ctx context.Context, cli client.Client, oci *sourcev1.OCIRepository, digest string) {
 	now := metav1.Now()
 	rev := oci.Spec.Reference.Tag + "@" + digest
-	oci.Status.Artifact = &meta.Artifact{Revision: rev, Digest: digest, LastUpdateTime: now}
+	oci.Status.Artifact = &meta.Artifact{Revision: rev, Digest: digest, LastUpdateTime: now, Metadata: g.reg.metadata(digest)}
 	oci.Status.Conditions = readyCond("stored artifact for "+rev, 0)
 	_ = cli.Update(ctx, oci)
 
@@ -588,8 +607,22 @@ func (g *GateDemo) pull(ctx context.Context, cli client.Client, oci *sourcev1.OC
 // named), a new build on both environments' tags, and the backup pulling
 // its build at once. The primary stays held until the backup has soaked it.
 func (g *GateDemo) PushBuild(ctx context.Context, target string) (string, error) {
+	return g.pushBuild(ctx, target, true)
+}
+
+// PushUndatedBuild simulates a registry with neither commit nor timestamp
+// metadata, where the gate has to rely on first observation.
+func (g *GateDemo) PushUndatedBuild(ctx context.Context, target string) (string, error) {
+	return g.pushBuild(ctx, target, false)
+}
+
+func (g *GateDemo) pushBuild(ctx context.Context, target string, stamp bool) (string, error) {
 	seq := g.buildSeq.Add(1)
 	commit := fmt.Sprintf("b%06x", seq*0x9e377&0xffffff)
+	revision := ""
+	if stamp {
+		revision = commit
+	}
 	names := g.Apps
 	if target != "" && target != "all" {
 		names = []string{target}
@@ -601,7 +634,7 @@ func (g *GateDemo) PushBuild(ctx context.Context, target string) (string, error)
 			continue
 		}
 		for _, env := range []string{GateBackup, GatePrimary} {
-			g.reg.set(a.repo(), a.tag(env), gateDigest(env, a.Name, commit))
+			g.reg.set(a.repo(), a.tag(env), gateDigest(env, a.Name, commit), revision)
 		}
 		cli := g.clis[GateBackup]
 		oci := &sourcev1.OCIRepository{}
@@ -613,6 +646,9 @@ func (g *GateDemo) PushBuild(ctx context.Context, target string) (string, error)
 	}
 	if pushed == 0 {
 		return "", fmt.Errorf("unknown demo app %q", target)
+	}
+	if len(names) == 1 {
+		return fmt.Sprintf("kmbldr pushed commit %s for %s · %s pulled %s · %s pending %s", commit, target, GateBackup, gateDigest(GateBackup, target, commit)[:19], GatePrimary, gateDigest(GatePrimary, target, commit)[:19]), nil
 	}
 	return fmt.Sprintf("kmbldr pushed commit %s for %d app(s): %s pulled it at once; %s stays held until %s has soaked it.",
 		commit, pushed, GateBackup, GatePrimary, GateBackup), nil

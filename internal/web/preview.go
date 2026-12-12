@@ -7,9 +7,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/jaredpricedev/fluxcd-ui/internal/release"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/jaredpricedev/fluxcd-ui/internal/authz"
 	"github.com/jaredpricedev/fluxcd-ui/internal/flux"
@@ -166,9 +169,13 @@ func (s *Server) previewChange(r *http.Request, path string) (changeReview, erro
 				p.add(target, "Release target · "+v.Mode, v.PreviousShown(), cmp.Or(v.TargetDigest, v.Shown()))
 				if v.Mode == "freeze-gate" {
 					p.add(target, "spec.suspend at release", "true", "false for one pinned fetch, then true")
+					s.reviewGate(r, &p, v.Request)
 				}
 			} else {
 				p.Note = "No cluster changes. This closes the request for " + v.Shown() + "."
+			}
+			if comment := strings.TrimSpace(r.FormValue("comment")); comment != "" {
+				p.add(target, "Decision comment", "—", comment)
 			}
 			return p, nil
 		}
@@ -285,4 +292,69 @@ func reviewAnnotations(ctx context.Context, be Backend, ref store.ObjectRef) (ma
 		return nil, errors.New("cannot read the target annotations")
 	}
 	return reader.Annotations(ctx, k, ref.Namespace, ref.Name)
+}
+
+// reviewGate reports observed dependencies only. The controller still
+// checks the live plan and prerequisites when it executes the decision.
+func (s *Server) reviewGate(r *http.Request, p *changeReview, req release.Request) {
+	ctx := store.WithPassCache(r.Context())
+	mgr := s.opts.Clusters
+	if mgr == nil {
+		return
+	}
+	dst, ok := mgr.Get(req.To)
+	if !ok || dst.Store == nil {
+		return
+	}
+	target, err := dst.Store.OCIRepo(ctx, req.Namespace, req.Name)
+	if err != nil {
+		p.Note += " Target source unavailable."
+		return
+	}
+	proof := "Commit match unknown"
+	if src, ok := mgr.Get(req.From); ok && src.Store != nil {
+		info, err := src.Store.OCIRepo(ctx, req.Namespace, cmp.Or(req.SourceName, req.Name))
+		if err == nil && info.Digest == req.Digest && req.TargetCommit != "" && info.RevisionMeta != "" {
+			proof = "Different commits"
+			if flux.SameCommit(info.RevisionMeta, req.TargetCommit) {
+				proof = "Matching commit · " + req.TargetCommit
+			}
+		}
+	}
+	p.add(req.From+" → "+req.To, "Build evidence", cmp.Or(req.Digest, "Unknown backup digest"), proof)
+	// A manifest check does not prove that every layer is still available.
+	available := "Unknown · check registry access and retention"
+	if target.Digest != "" && s.opts.OCIPromoter.Ready() {
+		check, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		if meta, err := s.opts.OCIPromoter.HeadManifest(check, target.URL, target.Digest); err == nil && meta.Digest == target.Digest {
+			available = "Manifest found · layers not checked"
+		}
+	}
+	p.add(req.To, "Rollback manifest", cmp.Or(target.Digest, "No current digest"), available)
+	f := s.buildFleet(ctx)
+	var targets []string
+	for _, app := range f.Apps {
+		for _, dep := range app.Deployments {
+			if dep.Cluster != req.To {
+				continue
+			}
+			source := dep
+			if dep.via != nil {
+				source = dep.via
+			}
+			if source.SourceKind != "OCIRepository" || source.SourceNS != req.Namespace || source.SourceName != req.Name {
+				continue
+			}
+			if dep.Delivery {
+				continue
+			}
+			name := cmp.Or(dep.TargetName, req.To)
+			if !slices.Contains(targets, name) {
+				targets = append(targets, name)
+			}
+		}
+	}
+	slices.Sort(targets)
+	p.add(req.To, "Observed workload targets", cmp.Or(strings.Join(targets, ", "), "Unknown"), "Reconcile through Flux after fetch")
 }

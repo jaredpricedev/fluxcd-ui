@@ -9,7 +9,7 @@
   <form method="get" action="/audit" class="flex flex-wrap items-end gap-3 text-xs">
    {{if .History}}<input type="hidden" name="tab" value="releases">{{end}}
    <input type="hidden" name="cluster" value="{{.Cluster}}">{{if .All}}<input type="hidden" name="all" value="1">{{end}}
-   <label class="min-w-48 flex-1">Search<input type="search" class="input mt-1 block w-full" name="q" value="{{.Query}}" placeholder="App, digest, user or action"></label>
+   <label class="min-w-48 flex-1">Search<input type="search" class="input mt-1 block w-full" name="q" value="{{.Query}}" placeholder="App, digest, commit or user"></label>
    <label>Outcome<select class="input mt-1 block" name="status"><option value="">Any</option>
     {{if .History}}
     <option {{if eq .Outcome "succeeded"}}selected{{end}}>succeeded</option><option {{if eq .Outcome "failed"}}selected{{end}}>failed</option><option {{if eq .Outcome "rolled-back"}}selected{{end}}>rolled-back</option><option {{if eq .Outcome "superseded"}}selected{{end}}>superseded</option><option {{if eq .Outcome "pending"}}selected{{end}}>pending</option>
@@ -31,9 +31,9 @@
  <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
  {{range .Deployments}}
  <tr class="align-top text-xs">
- <td class="p-4 whitespace-nowrap">{{.Time.UTC.Format "2006-01-02 15:04:05"}}</td>
+ <td class="p-4 whitespace-nowrap"><a class="text-indigo-600 hover:underline dark:text-indigo-300" title="Link to this release" href="/audit?tab=releases&all=1&q={{.ID}}">{{.Time.UTC.Format "2006-01-02 15:04:05"}}</a></td>
  <td class="py-4 pr-3"><strong>{{.Cluster}}</strong><p>{{.Namespace}}/{{.Name}}</p></td>
- <td class="max-w-sm py-4 pr-3"><span class="font-mono">{{or .PreviousShown "—"}} → {{.Shown}}</span>{{with .PreviousDigest}}<p class="mt-1 break-all text-slate-500">Before · {{.}}</p>{{end}}{{with .Digest}}<p class="mt-1 break-all text-slate-500">Target · {{.}}</p>{{end}}</td>
+ <td class="max-w-sm py-4 pr-3"><span class="font-mono">{{or .PreviousShown "—"}} → {{.Shown}}</span>{{with .Commit}}<p class="mt-1 break-all font-mono">Commit · {{.}}</p>{{end}}{{with .PreviousDigest}}<p class="mt-1 break-all text-slate-500">Before · {{.}}</p>{{end}}{{with .Digest}}<p class="mt-1 break-all text-slate-500">Target · {{.}}</p>{{end}}</td>
  <td class="py-4 pr-3">{{.By}}<p class="text-slate-500">{{.Pipeline}} · {{.Trigger}}</p></td>
  <td class="max-w-sm py-4 pr-4"><strong class="{{if .Failed}}text-orange-600{{else if eq .Result "succeeded"}}text-emerald-600{{end}}">{{or .Result "pending"}}</strong><p class="break-words">{{.Message}}</p>{{if not .RestoredAt.IsZero}}Restored {{datetime .RestoredAt}}{{end}}</td>
  </tr>

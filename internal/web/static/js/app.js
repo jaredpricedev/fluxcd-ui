@@ -305,6 +305,9 @@
     const form = elt.closest('form');
     if (form && !form.reportValidity()) return;
     const body = new URLSearchParams(form ? new FormData(form) : undefined);
+    const comment = elt.hasAttribute('hx-include') && elt.closest('#release-inspector')
+      ? document.querySelector(elt.getAttribute('hx-include')) : null;
+    if (comment) body.set('comment', comment.value);
     const key = await previewChange(path, body);
     if (!key || !elt.isConnected) return;
     reviewed.set(elt, key);
@@ -343,6 +346,26 @@
       bar.classList.remove('flex');
     }
   };
+  // Don't depend on receiving a watch event for our own writes. Fetch
+  // affected rows again after the informer has had time to catch up.
+  const refreshResources = (kinds) => {
+    if (!document.getElementById('filters')) return;
+    for (const ms of [350, 2000]) setTimeout(() => {
+      for (const id of ['summary', ...kinds.map(kind => 'rows-' + kind)]) {
+        const panel = document.getElementById(id);
+        if (panel) htmx.trigger(panel, 'visible:refresh');
+      }
+    }, ms);
+  };
+  document.addEventListener('htmx:afterRequest', e => {
+    const { requestConfig, successful } = e.detail;
+    if (!successful || requestConfig?.verb !== 'post') return;
+    const kind = requestConfig.path.match(/^\/objects\/([^/]+)\//)?.[1];
+    if (kind) refreshResources([kind]);
+    if (document.getElementById('main')?.hasAttribute('data-poll-visible')) {
+      htmx.trigger('#main', 'visible:refresh');
+    }
+  });
   const runBulkAction = async (action) => {
     const values = Array.from(document.querySelectorAll('[data-bulk-item]:checked')).map((el) => el.value);
     if (!values.length) return;
@@ -365,6 +388,7 @@
       }
       document.querySelectorAll('[data-bulk-item]:checked').forEach((el) => { el.checked = false; });
       syncBulkBar();
+      refreshResources([...new Set(values.map(v => v.split('/')[0]))]);
     });
   };
 
@@ -1044,6 +1068,57 @@
   };
   syncTimeline();
   document.addEventListener('htmx:oobAfterSwap', syncTimeline);
+  // Snapshot only editable fields for the duration of this swap. A new
+  // request for the same app must never inherit an earlier decision.
+  const editableFields = (root) => {
+    const fields = new Map();
+    for (const form of root.querySelectorAll('form[data-draft]')) {
+      const card = form.closest('[data-request]')?.dataset;
+      for (const input of form.querySelectorAll('input[type=text], select')) {
+        const key = [form.dataset.draft, card?.request, card?.digest, input.name];
+        fields.set(JSON.stringify(key), input);
+      }
+    }
+    return fields;
+  };
+  const snapshots = new WeakMap();
+  document.addEventListener('htmx:beforeSwap', e => {
+    const { target, xhr, shouldSwap } = e.detail;
+    if (!shouldSwap || !target.matches('[data-poll-visible]')) return;
+    // A response may already have been in flight when review opened.
+    if (review?.open) {
+      e.preventDefault();
+      return;
+    }
+    snapshots.set(xhr, { fields: editableFields(target), focus: document.activeElement });
+  });
+  document.addEventListener('htmx:afterSwap', e => {
+    const { target, xhr } = e.detail;
+    const snapshot = snapshots.get(xhr);
+    if (!snapshot) return;
+    snapshots.delete(xhr);
+    const current = editableFields(target);
+    for (const [key, prior] of snapshot.fields) {
+      const input = current.get(key);
+      if (!input) {
+        if (prior.value && prior.closest('[data-request]')) {
+          const notice = document.createElement('p');
+          notice.className = 'card p-4 text-sm';
+          notice.role = 'alert';
+          notice.textContent = 'The request changed. Your draft was not submitted. Review the new request before deciding.';
+          document.getElementById('toasts')?.append(notice);
+          setTimeout(() => notice.remove(), 10000);
+        }
+        continue;
+      }
+      input.value = prior.value;
+      if (snapshot.focus === prior) {
+        input.focus({ preventScroll: true });
+        if (prior.type === 'text') input.setSelectionRange(prior.selectionStart, prior.selectionEnd);
+      }
+    }
+  });
+
   // The timeline's refresh brings the inspector with it: keep it on the
   // app someone picked.
   document.addEventListener('htmx:configRequest', (e) => {
@@ -1129,10 +1204,17 @@
     const lbl = el.querySelector('[data-label]');
     if (lbl) lbl.textContent = label;
   };
+  // An open SSE connection alone is not evidence of a fresh view.
+  document.addEventListener('htmx:afterRequest', e => {
+    const { elt, successful } = e.detail;
+    if (elt.hasAttribute('data-poll-visible') && !disconnected) {
+      setLive(successful ? 'open' : 'closed', successful ? 'Live' : 'Refresh failed');
+    }
+  });
   document.addEventListener('htmx:sseOpen', () => {
     setLive('open', 'Live');
-    if (disconnected && document.getElementById('content')) {
-      htmx.ajax('GET', '/fragments/content' + location.search, '#content');
+    if (disconnected) {
+      document.querySelectorAll('[data-poll-visible]').forEach(panel => htmx.trigger(panel, 'visible:refresh'));
       disconnected = false;
     }
   });

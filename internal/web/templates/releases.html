@@ -114,6 +114,7 @@
       <div class="mt-2 flex flex-wrap gap-1">{{range .}}<span class="chip chip-slate px-1.5 text-[10px]">→ {{.}}</span>{{end}}</div>
       {{- end}}
       {{- with .Cell.RolloutPhase}}<div class="mt-1.5" title="{{$st.Cell.RolloutNote}}">{{template "rollout-phase" .}}</div>{{end}}
+      {{- with .Cell.GateProblem}}<p class="mt-1 text-xs text-red-600 dark:text-red-300">{{.}}</p>{{end}}
       {{- with .Cell.GateWarning}}<p class="mt-1 text-[10px] text-amber-700 dark:text-amber-300">⚠ {{.}}</p>{{end}}
       {{- else}}
       <p class="mt-2 text-xs text-slate-400">Not deployed</p>
@@ -190,7 +191,7 @@
     <div id="freeze" class="min-w-0 scroll-mt-28 space-y-4">
       <div>
         <h2 class="flex items-center gap-2 text-sm font-semibold">{{template "icon" "snow"}}Freezes</h2>
-        <p class="text-xs text-slate-500">Freeze a management cluster to stop every promotion and reconciliation into it.</p>
+        <p class="text-xs text-slate-500">Suspend eligible resources in selected namespaces or across the whole cluster.</p>
       </div>
       {{- template "freeze-windows" .Release.Windows}}
       {{- template "freeze-panel" .}}
@@ -241,7 +242,7 @@
       </div>
       <ul class="divide-y divide-slate-100 dark:divide-slate-800">
         {{- range .}}
-        <li class="flex flex-wrap items-start justify-between gap-3 px-4 py-3 text-sm" data-request="{{.ID}}">
+        <li class="scroll-mt-28 flex flex-wrap items-start justify-between gap-3 px-4 py-3 text-sm target:bg-indigo-50 dark:target:bg-indigo-950" id="request-{{.ID}}" data-request="{{.ID}}" data-digest="{{or .TargetDigest .Digest}}">
           <div class="min-w-0 space-y-1">
             <div class="flex flex-wrap items-center gap-2">
               <span class="rounded-full px-2 py-0.5 text-[11px] font-medium ring-1 ring-inset {{requestStatusClass .Status}}">{{.Status}}</span>
@@ -249,6 +250,7 @@
               <span class="font-mono text-xs">{{or .PreviousShown "none"}} → <span class="font-semibold text-indigo-600 dark:text-indigo-400">{{.Shown}}</span></span>
               <span class="text-xs text-slate-500">{{.From}} → {{.To}} · {{.Mode}}{{with .Pipeline}} · pipeline {{.}}{{end}}</span>
             </div>
+            {{with .TargetCommit}}<p class="break-all text-xs">Target commit · {{.}}</p>{{end}}
             <p class="text-xs text-slate-500">Requested by <span class="font-medium text-slate-700 dark:text-slate-300">{{.RequestedBy}}</span> <span title="{{timestamp .Created}}">{{ago .Created}} ago</span>
               · approvals {{len .Approvals}}/{{.MinApprovals}}{{with .Groups}} from {{join . ", "}}{{end}}
               {{- with .ApprovedBy}} ({{join . ", "}}){{end}}
@@ -266,9 +268,9 @@
             {{- with .WhyNot}}<p class="text-xs text-slate-400">{{.}}</p>{{end}}
           </div>
           {{- if or .CanApprove .CanReject .CanCancel}}
-          <form class="flex flex-wrap items-center gap-1.5" hx-swap="none">
+          <form data-draft="decision" class="flex flex-wrap items-center gap-1.5" hx-swap="none">
             {{- if or .CanApprove .CanReject}}
-            <input name="comment" type="text" placeholder="Comment (optional)" class="w-44 rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs dark:border-slate-700 dark:bg-slate-950">
+            <input id="comment-{{.ID}}" aria-label="Comment for {{.Name}}" name="comment" type="text" placeholder="Comment (optional)" class="w-44 rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs dark:border-slate-700 dark:bg-slate-950">
             {{- end}}
             {{- if .CanApprove}}<button type="submit" data-action hx-post="/promotions/requests/{{.ID}}/approve" class="rounded-lg bg-emerald-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-emerald-500">Approve</button>{{end}}
             {{- if .CanReject}}<button type="submit" data-action hx-post="/promotions/requests/{{.ID}}/reject" class="rounded-lg border border-red-300 bg-red-50 px-2.5 py-1 text-xs font-medium text-red-700 hover:bg-red-100 dark:border-red-500/30 dark:bg-red-500/10 dark:text-red-300">Reject</button>{{end}}
@@ -276,7 +278,7 @@
           </form>
           {{- end}}
           {{- if .CanBreakGlass}}
-          <form class="flex w-full flex-wrap items-center gap-1.5 rounded-lg border border-rose-300 bg-rose-50 p-2 dark:border-rose-500/30 dark:bg-rose-500/10" hx-post="/promotions/requests/{{.ID}}/break-glass" hx-swap="none" data-request-break-glass>
+          <form class="flex w-full flex-wrap items-center gap-1.5 rounded-lg border border-rose-300 bg-rose-50 p-2 dark:border-rose-500/30 dark:bg-rose-500/10" hx-post="/promotions/requests/{{.ID}}/break-glass" hx-swap="none" data-request-break-glass data-draft="override">
             <input name="reason" type="text" required maxlength="300" placeholder="Why it cannot wait (recorded in the audit log)" aria-label="Reason for the break-glass release"
               class="min-w-64 flex-1 rounded-lg border border-rose-300 bg-white px-2 py-1 text-xs text-slate-900 placeholder:text-slate-400 dark:border-rose-500/40 dark:bg-slate-950 dark:text-slate-100">
             <button type="submit" data-action class="rounded-lg bg-rose-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-rose-500">Break-glass: release now</button>
@@ -301,7 +303,7 @@
             <span class="rounded-full px-2 py-0.5 text-[11px] font-medium uppercase ring-1 ring-inset {{tierClass .Tier}}">{{.Tier}}</span>
           </div>
           <span class="text-xs {{if .Freeze.Active}}font-semibold text-amber-600 dark:text-amber-400{{else if .Connected}}text-emerald-600 dark:text-emerald-400{{else}}text-red-500{{end}}">
-            {{if .Freeze.Active}}❄ Frozen{{else if .Connected}}● Connected{{else}}● Disconnected{{end}}
+            {{if .Freeze.Active}}❄ {{if .Freeze.Namespaces}}Scoped freeze{{else}}Frozen{{end}}{{else if .Connected}}● Connected{{else}}● Disconnected{{end}}
           </span>
         </div>
         <div class="mt-2 space-y-0.5 font-mono text-[11px] text-slate-500">
@@ -318,10 +320,10 @@
             Unfreeze {{.Name}}
           </button>
           {{- else}}
-          <form hx-post="/clusters/{{.Name}}/freeze" hx-swap="none" class="flex flex-wrap items-center gap-1.5">
-            <input name="reason" type="text" placeholder="Freeze reason…" class="min-w-0 flex-1 rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs dark:border-slate-700 dark:bg-slate-950">
-            <input name="namespaces" type="text" placeholder="Namespaces (all)" title="Comma-separated namespaces or globs (team-*) to freeze; empty freezes the whole cluster" class="w-32 rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs dark:border-slate-700 dark:bg-slate-950">
-            <select name="duration" class="rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs dark:border-slate-700 dark:bg-slate-950">
+          <form data-draft="freeze-{{.Name}}" hx-post="/clusters/{{.Name}}/freeze" hx-swap="none" class="flex flex-wrap items-center gap-1.5">
+            <input name="reason" type="text" aria-label="Freeze reason" placeholder="Freeze reason…" class="w-full rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs dark:border-slate-700 dark:bg-slate-950">
+            <input name="namespaces" type="text" aria-label="Namespaces (all if empty)" placeholder="Namespaces (all)" title="Comma-separated namespaces or globs (team-*) to freeze; empty freezes the whole cluster" class="min-w-32 flex-1 rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs dark:border-slate-700 dark:bg-slate-950">
+            <select aria-label="Freeze duration" name="duration" class="rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs dark:border-slate-700 dark:bg-slate-950">
               <option value="2h">2h</option>
               <option value="8h">8h</option>
               <option value="24h">24h</option>
@@ -390,6 +392,7 @@
                   </div>
                   {{- with $cell.Digest}}<p class="font-mono text-[11px] text-slate-400">{{shortRev .}}</p>{{end}}
                   {{- with $cell.GatePendingDigest}}<p class="font-mono text-[11px] text-violet-600 dark:text-violet-400" title="Pending digest waiting in registry (OCI HEAD)">next {{shortRev .}}</p>{{end}}
+                  {{- with $cell.GateProblem}}<p class="mt-1 text-xs text-red-600 dark:text-red-300">{{.}}</p>{{end}}
                   {{- with $cell.GateWarning}}<p class="max-w-56 text-[11px] text-amber-700 dark:text-amber-300" data-gate-warning>⚠ {{.}}</p>{{end}}
                   {{- if $cell.Behind}}
                   <button type="button"

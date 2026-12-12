@@ -10,6 +10,7 @@ import (
 
 type recoveryPage struct {
 	promotionsPage
+	Failures    []attentionCard
 	Incidents   []*lane
 	Verifying   int
 	Unavailable int
@@ -40,10 +41,16 @@ func (s *Server) handleRecovery(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	for _, l := range primaryLanes(s.buildLanes(r, p.Matrix, s.buildFleet(r.Context()))) {
+	f := s.buildFleet(r.Context())
+	p.Failures = s.failureCards(r.Context(), f)
+	for _, l := range primaryLanes(s.buildLanes(r, p.Matrix, f)) {
 		if l.Tone == "fail" || len(l.Alerts) > 0 {
 			p.Incidents = append(p.Incidents, l)
 		}
 	}
-	s.render(w, http.StatusOK, "recovery-page", p)
+	view := "recovery-page"
+	if r.URL.Query().Get("fragment") == "1" {
+		view = "recovery-content"
+	}
+	s.render(w, http.StatusOK, view, p)
 }

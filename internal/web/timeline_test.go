@@ -213,7 +213,7 @@ func TestReleaseTimeline(t *testing.T) {
 func TestReleaseInspectorFirstSeenCaveat(t *testing.T) {
 	srv, g := newGateTestServer(t, gateDemo)
 	ctx := t.Context()
-	if _, err := g.PushBuild(ctx, "payments"); err != nil {
+	if _, err := g.PushUndatedBuild(ctx, "payments"); err != nil {
 		t.Fatal(err)
 	}
 	// fluxcd-ui starts ten minutes after dev2 pulled the build.

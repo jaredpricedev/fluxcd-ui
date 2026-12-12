@@ -52,7 +52,7 @@
     <section class="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-xs dark:border-slate-800 dark:bg-slate-900">
       <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-4 py-3 dark:border-slate-800">
         <h2 class="text-xs font-semibold tracking-wide text-slate-500 uppercase">Across all clusters</h2>
-        <p class="text-xs text-slate-500">Running in {{.Present}} of {{len .Envs}} clusters{{if .A}} · <span class="rounded bg-amber-100 px-1 text-amber-800 dark:bg-amber-500/15 dark:text-amber-300">highlighted</span> values differ from {{.A.Info.Name}}{{end}}</p>
+        {{with .CommitProof}}<p class="text-sm font-semibold">{{.}}</p>{{end}}<p class="text-xs text-slate-500">Running in {{.Present}} of {{len .Envs}} clusters{{if .A}} · <span class="rounded bg-amber-100 px-1 text-amber-800 dark:bg-amber-500/15 dark:text-amber-300">highlighted</span> values differ from {{.A.Info.Name}}{{end}}</p>
       </div>
       <div class="overflow-x-auto">
         <table class="w-full text-left text-sm">
@@ -76,12 +76,13 @@
                 <div class="flex items-center gap-2">
                   {{- if .IsA}}<span class="inline-flex size-5 items-center justify-center rounded-md bg-red-500/15 text-[11px] font-bold text-red-700 dark:text-red-300" title="Compared as A">A</span>{{else if .IsB}}<span class="inline-flex size-5 items-center justify-center rounded-md bg-emerald-500/15 text-[11px] font-bold text-emerald-700 dark:text-emerald-300" title="Compared as B">B</span>{{else}}<span class="inline-block size-5"></span>{{end}}
                   {{- if .Present}}
-                  <a href="/?cluster={{.Info.Name}}&inspect={{$.Kind.ID}}/{{$.Namespace}}/{{$.Name}}" class="font-medium hover:text-indigo-600 hover:underline dark:hover:text-indigo-400" title="Open in {{.Info.DisplayName}}">{{.Info.Name}}</a>
+                  <a href="/resources?cluster={{.Info.Name}}&inspect={{$.Kind.ID}}/{{$.Namespace}}/{{.Object}}" class="font-medium hover:text-indigo-600 hover:underline dark:hover:text-indigo-400" title="Open in {{.Info.DisplayName}}">{{.Info.Name}}</a>
                   {{- else}}
                   <span class="font-medium text-slate-500">{{.Info.Name}}</span>
                   {{- end}}
                   <span class="rounded px-1.5 py-0.5 text-[10px] uppercase ring-1 ring-inset {{tierClass .Info.Tier}}">{{.Info.Tier}}</span>
                 </div>
+                {{if and $.Paired .Present}}<p class="mt-1 font-mono text-xs">{{.Object}}</p>{{with .Commit}}<p class="text-xs text-slate-500" title="{{.}}">Commit {{shortRev .}}</p>{{end}}{{end}}
               </td>
               {{- if .Present}}
               <td class="px-4 py-2.5">

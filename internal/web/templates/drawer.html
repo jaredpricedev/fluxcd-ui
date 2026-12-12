@@ -131,6 +131,7 @@
       <a href="/compare?kind={{.Kind.ID}}&ns={{.Namespace}}&name={{.Name}}&a={{.Cluster}}" class="text-[11px] font-medium text-indigo-600 hover:underline dark:text-indigo-400" title="Compare this {{.Kind.GVK.Kind}} across clusters">Compare environments →</a>
       {{- end}}
     </div>
+    <a class="text-xs text-indigo-600 hover:underline dark:text-indigo-300" href="/resources?cluster={{.Cluster}}&inspect={{.Kind.ID}}/{{.Namespace}}/{{.Name}}">Resource link ↗</a>
     <h2 id="drawer-title" class="mt-1 truncate text-lg font-semibold"><span class="text-slate-400 dark:text-slate-500">{{.Namespace}}/</span>{{.Name}}</h2>
     {{- if not .Missing}}
     <div class="mt-2 flex flex-wrap items-center gap-2.5">

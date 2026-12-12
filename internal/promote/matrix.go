@@ -62,6 +62,7 @@ type Cell struct {
 	GatePendingCommit       string // org.opencontainers.image.revision of pending digest, when available
 	GateRegistryUnavailable bool   // no primary digest could be resolved
 	GateUpToDate            bool   // the registry says the primary already runs what its tag holds: nothing to release
+	GateProblem             string // observed hold does not protect the configured target
 	GateWarning             string // e.g. controller owns spec.suspend in managedFields
 }
 
@@ -126,6 +127,7 @@ type Plan struct {
 	AvailableModes []string // "oci-retag", "git-pr", "cluster-patch", "freeze-gate"
 	// Freeze-gate release fields (when targeting a mode: freeze-gate stage).
 	SourceObjectName string        // matched OCIRepository name in FromCluster (may differ by suffix)
+	PendingCommit    string        // OCI revision on the primary manifest pinned for this plan
 	PendingDigest    string        // primary's waiting registry digest (from OCI HEAD), if known
 	FetchTimeout     time.Duration // max time OCIRepository stays unsuspended waiting for fetch
 }
