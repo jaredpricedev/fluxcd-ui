@@ -102,6 +102,100 @@
 
   const closeModal = () => document.getElementById('modal')?.replaceChildren();
 
+  // The desktop rail can stay collapsed across pages. On small screens it's
+  // an overlay, so the content behind it must not receive keyboard focus.
+  const wide = matchMedia('(min-width: 64rem)');
+  const navToggle = document.getElementById('nav-toggle');
+  const sidebar = document.getElementById('sidebar');
+  const syncNav = () => {
+    const open = document.body.classList.contains('nav-open');
+    navToggle?.setAttribute('aria-expanded', String(wide.matches ? !document.body.classList.contains('nav-collapsed') : open));
+    document.querySelectorAll('#topbar, #filters, #main').forEach(el => { el.inert = open; });
+  };
+  const hideNav = () => {
+    if (!document.body.classList.contains('nav-open')) return;
+    document.body.classList.remove('nav-open');
+    syncNav();
+    navToggle?.focus();
+  };
+  const toggleNav = () => {
+    if (wide.matches) {
+      const collapsed = document.body.classList.toggle('nav-collapsed');
+      try { localStorage.setItem('fluxcd-ui:collapsed', String(collapsed)); } catch {}
+      syncNav();
+    } else if (document.body.classList.contains('nav-open')) {
+      hideNav();
+    } else {
+      document.body.classList.add('nav-open');
+      syncNav();
+      sidebar?.querySelector('[data-nav-toggle]')?.focus();
+    }
+  };
+  try {
+    document.body.classList.toggle('nav-collapsed', localStorage.getItem('fluxcd-ui:collapsed') === 'true');
+  } catch {}
+  syncNav();
+  wide.addEventListener('change', () => { hideNav(); syncNav(); });
+  const shortcuts = document.getElementById('shortcuts');
+  const showShortcuts = () => {
+    hideNav();
+    shortcuts?.showModal();
+  };
+  if (/Mac|iPhone|iPad/.test(navigator.platform)) {
+    document.querySelectorAll('[data-search-keys]').forEach(el => { el.textContent = '⌘ K'; });
+  }
+
+  // Keep view preferences outside the fragment replaced by SSE and polling.
+  const home = document.getElementById('home-body');
+  let mapMode = 'map', severity = '', inboxScroll = 0;
+  const syncHome = () => {
+    if (!home) return;
+    home.querySelectorAll('[data-map-mode]').forEach(btn => {
+      btn.setAttribute('aria-pressed', String(btn.dataset.mapMode === mapMode));
+    });
+    home.querySelector('.map-list').hidden = mapMode !== 'list';
+    home.querySelector('.map-canvas').hidden = home.querySelector('.map-key').hidden = mapMode !== 'map';
+    const filter = document.getElementById('severity');
+    if (!filter) return;
+    filter.value = severity;
+    const list = document.getElementById('inbox-list');
+    let count = 0;
+    list.querySelectorAll('[data-severity]').forEach(row => {
+      row.hidden = Boolean(severity && row.dataset.severity !== severity);
+      if (!row.hidden) count++;
+    });
+    home.querySelector('.count').textContent = String(count);
+    document.getElementById('empty-inbox').hidden = count !== 0;
+    list.hidden = count === 0;
+    list.scrollTop = inboxScroll;
+  };
+  if (home) {
+    home.addEventListener('htmx:beforeSwap', e => {
+      if (e.detail.target === home) inboxScroll = document.getElementById('inbox-list')?.scrollTop || 0;
+    });
+    home.addEventListener('htmx:afterSwap', e => {
+      if (e.detail.target === home) syncHome();
+    });
+    home.addEventListener('htmx:afterRequest', e => {
+      if (e.detail.elt === home) document.getElementById('home-error').hidden = e.detail.successful;
+    });
+    home.addEventListener('click', e => {
+      const mode = e.target.closest('[data-map-mode]');
+      if (mode) {
+        mapMode = mode.dataset.mapMode;
+        inboxScroll = document.getElementById('inbox-list')?.scrollTop || 0;
+        syncHome();
+      }
+      if (e.target.closest('[data-refresh-home]')) htmx.trigger(home, 'visible:refresh');
+    });
+    home.addEventListener('change', e => {
+      if (e.target.id !== 'severity') return;
+      severity = e.target.value;
+      inboxScroll = 0;
+      syncHome();
+    });
+  }
+
   // --- Theme toggle (cookie-backed so server renders without flash) ---
   const toggleTheme = () => {
     const root = document.documentElement;
@@ -126,7 +220,8 @@
     const container = document.getElementById('watchlist-items');
     document.querySelectorAll('[data-star]').forEach((btn) => {
       const id = btn.dataset.star;
-      btn.dataset.starred = items.some((x) => x.id === id) ? 'true' : 'false';
+      btn.dataset.starred = String(items.some(x => x.id === id));
+      btn.setAttribute('aria-pressed', btn.dataset.starred);
     });
     if (!bar || !container) return;
     if (items.length === 0) {
@@ -158,11 +253,15 @@
   };
 
   // --- Bulk Selection Bar ---
+  // Reapply selection on a live row swap, but never across a filter change.
+  const selectedRows = new Set();
   const syncBulkBar = () => {
     const bar = document.getElementById('bulk-bar');
     const count = document.getElementById('bulk-count');
     if (!bar || !count) return;
     const checked = document.querySelectorAll('[data-bulk-item]:checked');
+    selectedRows.clear();
+    checked.forEach(el => selectedRows.add(el.value));
     count.textContent = String(checked.length);
     if (checked.length > 0) {
       bar.classList.remove('hidden');
@@ -198,23 +297,29 @@
   const cmdk = () => document.getElementById('cmdk');
   const cmdkInput = () => document.getElementById('cmdk-input');
   const cmdkResults = () => document.getElementById('cmdk-results');
-  let cmdkTimer = null;
+  let cmdkTimer = null, priorFocus = null;
 
   const openCmdk = () => {
     const el = cmdk();
     if (!el) return;
+    hideNav();
+    priorFocus = document.activeElement;
     el.classList.remove('hidden');
     el.classList.add('flex');
     const inp = cmdkInput();
     inp.value = '';
     inp.focus();
+    pendingCmdk();
     loadCmdk('');
   };
   const closeCmdk = () => {
     const el = cmdk();
     if (!el) return;
+    clearTimeout(cmdkTimer);
+    cmdkSeq++;
     el.classList.add('hidden');
     el.classList.remove('flex');
+    priorFocus?.focus({ preventScroll: true });
   };
   // Keyboard navigation: ArrowUp/ArrowDown move the highlight, Enter opens it.
   let cmdkActive = 0;
@@ -223,15 +328,17 @@
     if (!items.length) return;
     cmdkActive = (i + items.length) % items.length;
     items.forEach((el, j) => el.setAttribute('aria-selected', j === cmdkActive ? 'true' : 'false'));
+    cmdkInput().setAttribute('aria-activedescendant', items[cmdkActive].id);
     items[cmdkActive].scrollIntoView({ block: 'nearest' });
   };
   let cmdkSeq = 0;
   // Pages are matched here; apps, clusters and Flux objects of every
   // cluster come from /api/palette.
   const cmdkPages = [
-    ['Home', '/', 'Fleet overview, needs attention, activity'],
-    ['Apps', '/apps', 'Every app across environments'],
+    ['Overview', '/', 'Fleet home, needs attention, activity'],
+    ['Applications', '/apps', 'Apps across environments'],
     ['Releases', '/promotions', 'Pipelines, approvals, promotions'],
+    ['Compare', '/compare', 'Compare environments and versions'],
     ['Resources', '/resources', 'Flux objects of one cluster'],
     ['Topology', '/topology', 'Dependency graph and blast radius'],
     ['Insights', '/insights', 'DORA metrics and deployment history'],
@@ -279,9 +386,13 @@
       r.textContent = right;
       btn.appendChild(r);
     }
+    btn.tabIndex = -1;
+    btn.id = 'result-' + res.childElementCount;
     btn.dataset.cmdkItem = '';
     btn.setAttribute('role', 'option');
-    btn.addEventListener('mouseenter', () => setCmdkActive(Array.from(res.querySelectorAll('[data-cmdk-item]')).indexOf(btn)));
+    btn.addEventListener('pointermove', () => {
+      if (btn.getAttribute('aria-selected') !== 'true') setCmdkActive(Array.from(res.querySelectorAll('[data-cmdk-item]')).indexOf(btn));
+    });
     btn.addEventListener('click', () => { closeCmdk(); run(); });
     res.appendChild(btn);
   };
@@ -291,20 +402,33 @@
     h.textContent = label;
     res.appendChild(h);
   };
+  const pendingCmdk = () => {
+    // Invalidate the last request immediately, including the debounce window.
+    cmdkSeq++;
+    cmdkInput().removeAttribute('aria-activedescendant');
+    cmdkResults().replaceChildren();
+    cmdkGroup(cmdkResults(), 'Searching…');
+  };
   const loadCmdk = (q) => {
     const res = cmdkResults();
     if (!res) return;
     const needle = q.trim().toLowerCase();
     const seq = ++cmdkSeq;
     fetch(`/api/palette?${new URLSearchParams({ q }).toString()}`)
-      .then((r) => r.json())
+      .then((r) => {
+        if (!r.ok) throw new Error('Search failed');
+        return r.json();
+      })
       .then((data) => {
         if (seq !== cmdkSeq) return; // a newer query is in flight
         res.replaceChildren();
         const pages = cmdkPages.filter(([name, , hint]) => !needle || `${name} ${hint}`.toLowerCase().includes(needle));
         if (pages.length) {
           cmdkGroup(res, 'Go to');
-          pages.forEach(([name, href, hint]) => cmdkRow(res, { title: name, sub: hint, right: '↵', run: () => { location.href = href; } }));
+          pages.forEach(([name, href, hint]) => {
+            const scoped = ['/resources', '/topology', '/automation', '/audit'].includes(href);
+            cmdkRow(res, { title: name, sub: hint, right: '↵', run: () => { location.href = href + (scoped ? clusterParam() : ''); } });
+          });
         }
         if (data.apps?.length) {
           cmdkGroup(res, 'Apps');
@@ -334,7 +458,11 @@
         }
         setCmdkActive(0);
       })
-      .catch(() => {});
+      .catch(() => {
+        if (seq !== cmdkSeq) return;
+        res.replaceChildren();
+        cmdkGroup(res, 'Search unavailable. Try again.');
+      });
   };
 
   // --- SVG Topology Pan, Zoom, Minimap & 0ms Hover Lineage ---
@@ -673,6 +801,10 @@
   let pressedOn = null;
   document.addEventListener('mousedown', (e) => { pressedOn = e.target; }, true);
   document.addEventListener('click', (e) => {
+    if (e.target.closest('[data-nav-toggle]')) toggleNav();
+    if (e.target.closest('[data-shortcuts]')) showShortcuts();
+    const account = document.querySelector('#topbar details[open]');
+    if (account && !account.contains(e.target)) account.open = false;
     const starBtn = e.target.closest('[data-star]');
     if (starBtn) {
       toggleStar(starBtn.dataset.star, starBtn.dataset.starLabel);
@@ -750,12 +882,22 @@
   document.addEventListener('input', (e) => {
     if (e.target.id === 'cmdk-input') {
       clearTimeout(cmdkTimer);
+      pendingCmdk();
       cmdkTimer = setTimeout(() => loadCmdk(e.target.value), 120);
     }
   });
 
   document.addEventListener('keydown', (e) => {
     if (!(e.target instanceof Element)) return;
+    if (shortcuts?.open) return;
+    if (e.key === 'Escape' && document.body.classList.contains('nav-open')) {
+      hideNav();
+      return;
+    }
+    if (e.key === 'Tab' && e.target.id === 'cmdk-input') {
+      e.preventDefault();
+      return;
+    }
     if (e.target.id === 'cmdk-input' && ['ArrowDown', 'ArrowUp', 'Enter'].includes(e.key)) {
       e.preventDefault();
       if (e.key === 'Enter') {
@@ -774,14 +916,18 @@
     if (e.key === 'Escape') {
       if (cmdk() && !cmdk().classList.contains('hidden')) closeCmdk();
       else if (document.getElementById('modal')?.childElementCount) closeModal();
+      else if (document.querySelector('#topbar details[open]')) document.querySelector('#topbar details').open = false;
       else closeDrawer();
     } else if (!e.target.closest('input, select, textarea') && !e.metaKey && !e.ctrlKey && !e.altKey) {
-      if (e.key === '/') {
+      if (e.key === '?') {
+        e.preventDefault();
+        showShortcuts();
+      } else if (e.key === '/') {
         const q = document.querySelector('[data-topology-stack-filter]') || document.getElementById('q');
-        if (q) {
-          e.preventDefault();
-          q.focus();
-        }
+        e.preventDefault();
+        hideNav();
+        if (q) q.focus();
+        else openCmdk();
       } else if (document.getElementById('topology-viewport')) {
         if (e.key === '+' || e.key === '=') {
           e.preventDefault();
@@ -816,7 +962,10 @@
     }
   });
 
-  document.addEventListener('htmx:afterSwap', () => {
+  document.addEventListener('htmx:afterSwap', e => {
+    if (e.detail.target?.id?.startsWith('rows-') && selectedRows.size) {
+      document.querySelectorAll('[data-bulk-item]').forEach(el => { el.checked = selectedRows.has(el.value); });
+    }
     renderWatchlist();
     syncBulkBar();
   });

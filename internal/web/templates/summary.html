@@ -1,6 +1,6 @@
 {{define "summary" -}}
 <div id="summary" class="flex flex-wrap items-center gap-2" role="radiogroup" aria-label="Status filter"
-     hx-get="/fragments/summary" hx-trigger="sse:changed" hx-include="#filters" hx-target="this" hx-swap="outerHTML"{{if .OOB}} hx-swap-oob="true"{{end}}>
+     hx-get="/fragments/summary" hx-trigger="sse:changed" hx-select="#summary" hx-select-oob="#resource-attention" hx-include="#filters" hx-target="this" hx-swap="outerHTML"{{if .OOB}} hx-swap-oob="true"{{end}}>
   {{- range .Chips}}
   <label class="cursor-pointer">
     <input type="radio" name="status" value="{{.Value}}" class="peer sr-only"{{if .Selected}} checked{{end}}>

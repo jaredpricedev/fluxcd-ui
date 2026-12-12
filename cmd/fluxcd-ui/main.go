@@ -159,6 +159,7 @@ func main() {
 	cfg.oidcCfg.Scopes = splitCSV(*oidcScopes)
 	cfg.oidcCfg.AllowedGroups = splitCSV(*oidcAllowed)
 	cfg.webOpts.Version = version
+	cfg.webOpts.Demo = cfg.demoMode || cfg.demoGateMode
 
 	log, err := newLogger(*logLevel, *logFormat)
 	if err != nil {

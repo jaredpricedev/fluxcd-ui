@@ -2,14 +2,14 @@
 {{- template "page-head" .}}
 {{- $cqs := ""}}{{if .MultiCluster}}{{$cqs = printf "?cluster=%s" .Cluster}}{{end}}
 <body class="min-h-full bg-slate-50 text-slate-900 antialiased dark:bg-slate-950 dark:text-slate-100" hx-ext="sse" sse-connect="/events" data-cluster="{{.Cluster}}">
-  <header class="sticky top-0 z-20 border-b border-slate-200 bg-white/90 backdrop-blur dark:border-slate-800 dark:bg-slate-950/90">
+  <header class="app-header">
     {{- template "topbar" .}}
   </header>
-  <main class="mx-auto max-w-screen-2xl space-y-3 px-4 py-4 sm:px-6">
+  <main id="main" tabindex="-1" class="mx-auto max-w-screen-2xl space-y-3 px-4 py-4 sm:px-6">
     <div class="flex flex-wrap items-center justify-between gap-3">
       <div>
         <div class="flex flex-wrap items-center gap-2.5">
-          <h1 class="text-lg font-semibold">GitOps Lineage &amp; Blast-Radius Topology</h1>
+          <h1 class="text-2xl font-semibold tracking-tight">Topology</h1>
           <div class="inline-flex rounded-lg border border-slate-200 bg-slate-100/80 p-0.5 text-xs dark:border-slate-700 dark:bg-slate-900">
             <a href="/topology?view=dag{{if $.MultiCluster}}&cluster={{$.Cluster}}{{end}}{{if $.Namespace}}&ns={{$.Namespace}}{{end}}{{if $.Owners}}&owners=1{{end}}{{if $.Focus}}&focus={{$.Focus}}{{end}}{{if $.Query}}&q={{$.Query}}{{end}}{{if $.OnlyFailing}}&failing=1{{end}}{{if $.ShowAll}}&all=1{{end}}"
                class="rounded-md px-2.5 py-1 font-medium transition-colors {{if ne .ViewMode "map"}}bg-white text-indigo-700 shadow-xs dark:bg-slate-800 dark:text-indigo-300{{else}}text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200{{end}}">DAG View</a>
@@ -479,14 +479,17 @@
 {{define "automation-page" -}}
 {{- template "page-head" .}}
 <body class="min-h-full bg-slate-50 text-slate-900 antialiased dark:bg-slate-950 dark:text-slate-100" hx-ext="sse" sse-connect="/events" data-cluster="{{.Cluster}}">
-  <header class="sticky top-0 z-20 border-b border-slate-200 bg-white/90 backdrop-blur dark:border-slate-800 dark:bg-slate-950/90">
+  <header class="app-header">
     {{- template "topbar" .}}
   </header>
-  <main class="mx-auto max-w-screen-2xl space-y-4 px-4 py-6 sm:px-6">
+  <main id="main" tabindex="-1" class="mx-auto max-w-screen-2xl space-y-4 px-4 py-6 sm:px-6">
     <div>
-      <h1 class="text-lg font-semibold">Image Automation, Notifications &amp; Flux Operator</h1>
+      <h1 class="text-2xl font-semibold tracking-tight">Automation</h1>
       <p class="text-sm text-slate-500">Auto-discovered Flux ecosystem CRDs (<code class="font-mono text-xs">image.toolkit.fluxcd.io</code>, <code class="font-mono text-xs">notification.toolkit.fluxcd.io</code>, <code class="font-mono text-xs">fluxcd.controlplane.io</code>).</p>
     </div>
+    <form id="filters" hidden>
+      <input type="hidden" name="view" value="automation">
+    </form>
     {{- range .Sections}}{{template "section" .}}{{end}}
   </main>
 {{- template "chrome-foot" .}}
@@ -495,13 +498,13 @@
 {{define "audit-page" -}}
 {{- template "page-head" .}}
 <body class="min-h-full bg-slate-50 text-slate-900 antialiased dark:bg-slate-950 dark:text-slate-100" data-cluster="{{.Cluster}}">
-  <header class="sticky top-0 z-20 border-b border-slate-200 bg-white/90 backdrop-blur dark:border-slate-800 dark:bg-slate-950/90">
+  <header class="app-header">
     {{- template "topbar" .}}
   </header>
-  <main class="mx-auto max-w-screen-2xl space-y-4 px-4 py-6 sm:px-6">
+  <main id="main" tabindex="-1" class="mx-auto max-w-screen-2xl space-y-4 px-4 py-6 sm:px-6">
     <div class="flex flex-wrap items-center justify-between gap-3">
       <div>
-        <h1 class="text-lg font-semibold">Operator Audit Trail</h1>
+        <h1 class="text-2xl font-semibold tracking-tight">Operator Audit Trail</h1>
         <p class="text-sm text-slate-500">Every reconcile, suspend, promote, approval, freeze, restart, and release inspection performed through the UI.
           {{- if .Durable}} Kept in the cluster and shared by every replica.{{else}} <span class="text-amber-700 dark:text-amber-400">Kept in memory only: set <code class="font-mono text-xs">--state-namespace</code> to keep it across restarts.</span>{{end}}</p>
       </div>

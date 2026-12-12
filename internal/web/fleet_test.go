@@ -464,3 +464,72 @@ func TestNoEvalTriggerFilters(t *testing.T) {
 		}
 	}
 }
+
+func TestOverviewLinks(t *testing.T) {
+	srv := newFleetTestServer(t)
+	_, body := doAsOIDC(srv, http.MethodGet, "/", "", fleetAdmin)
+	assertContains(t, body,
+		`href="/resources?cluster=staging&amp;status=failing"`,
+		`href="/topology?failing=1&amp;cluster=staging"`,
+		`href="/apps?target=prod-euw1"`,
+		`href="/insights?window=7d&amp;tier=prod"`,
+		`href="/audit?all=1"`,
+	)
+	for _, page := range []string{"/insights", "/audit"} {
+		_, body := doAsOIDC(srv, http.MethodGet, page, "", fleetAdmin)
+		assertNotContains(t, body, `id="live"`)
+	}
+}
+
+func TestHomeDeployStats(t *testing.T) {
+	// The clocks move forward on March 8. Monday midnight is only
+	// 23 hours after Sunday midnight.
+	loc, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := homeData{Generated: time.Date(2026, 3, 11, 10, 0, 0, 0, loc)}
+	monday := time.Date(2026, 3, 9, 0, 10, 0, 0, loc)
+	h.deployStats([]release.Deployment{
+		{Time: monday, Tier: "prod", Result: release.ResultFailed},
+		{Time: monday, Tier: "dev", Result: release.ResultSucceeded},
+		{Time: monday, Tier: "prod", Trigger: release.TriggerRollback},
+		{Time: h.Generated.Add(time.Hour), Tier: "prod"},
+		{Time: monday.AddDate(0, 0, -7), Tier: "prod", Result: release.ResultSucceeded},
+	})
+	if h.Deploys != 2 || h.Failed != 1 || h.Spark[4].Total != 2 || h.DORATier != "prod" || h.FailRate != "100%" {
+		t.Fatalf("deployment summary = %+v", h)
+	}
+}
+
+func TestFailureCardsWithDependencyCycle(t *testing.T) {
+	dep := func(name, parent string) *kustomizev1.Kustomization {
+		return &kustomizev1.Kustomization{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "team", Name: name},
+			Spec:       kustomizev1.KustomizationSpec{DependsOn: []kustomizev1.DependencyReference{{Name: parent}}},
+			Status:     kustomizev1.KustomizationStatus{Conditions: failed("blocked by " + parent)},
+		}
+	}
+	srv, _, _ := newTestServerWith(t, false, Options{}, dep("a", "b"), dep("b", "a"), dep("c", "a"))
+	cards := srv.failureCards(t.Context(), srv.buildFleet(t.Context()))
+	for _, c := range cards {
+		if strings.HasPrefix(c.Title, "team/") && len(c.Impacts) == 2 {
+			return
+		}
+	}
+	t.Fatalf("missing grouped dependency cycle: %+v", cards)
+}
+
+func TestLiveResourceContext(t *testing.T) {
+	srv := newFleetTestServer(t)
+	_, summary := doAsOIDC(srv, http.MethodGet, "/fragments/summary?cluster=staging", "", fleetAdmin)
+	assertContains(t, summary, `id="resource-attention"`, "billing-oci?cluster=staging")
+	_, rows := doAsOIDC(srv, http.MethodGet, "/fragments/rows/helmreleases?cluster=staging", "", fleetAdmin)
+	assertContains(t, rows, "data-bulk-item", "checkout-ui?cluster=staging")
+	_, automation := doAsOIDC(srv, http.MethodGet, "/automation?cluster=staging", "", fleetAdmin)
+	assertNotContains(t, automation, "data-bulk-item")
+	assertContains(t, automation, `/fragments/rows/imagerepositories?cluster=staging`, "payments-api?cluster=staging")
+	_, rows = doAsOIDC(srv, http.MethodGet, "/fragments/rows/imagerepositories?view=automation&cluster=staging", "", fleetAdmin)
+	assertContains(t, rows, "payments-api?cluster=staging")
+	assertNotContains(t, rows, "data-bulk-item")
+}

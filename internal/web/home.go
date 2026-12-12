@@ -20,7 +20,6 @@ type sparkBar struct {
 	Day    time.Time
 	Total  int
 	Failed int
-	Height int // percent of the tallest bar
 	Y, H   int // the bar in a 32-high viewBox
 }
 
@@ -28,26 +27,26 @@ type sparkBar struct {
 // what runs on its workload clusters, what needs a person, what is moving
 // through the pipelines, and what just happened.
 type homeData struct {
-	Fleet       *fleet
-	Flow        []*lane // in-flight releases
-	InFlight    int
-	Lanes       int
-	Attention   []attentionCard
-	Critical    int
-	Needs       int // cards a person has to act on
-	Activity    []activityItem
-	OpenReqs    int
-	MyApprovals int
-	Deploys     int
-	Failed      int
-	Spark       []sparkBar
-	LeadTime    string
-	FailRate    string
-	DORATier    string
-	Freezes     int
-	NextWindow  *release.WindowStatus
-	Actions     bool
-	Generated   time.Time
+	Fleet          *fleet
+	Flow           []*lane // in-flight releases
+	InFlight       int
+	Lanes          int
+	Attention      []attentionCard
+	FailureCluster string // sole management cluster with failing objects, if any
+	HistoryError   bool
+	Activity       []activityItem
+	OpenReqs       int
+	MyApprovals    int
+	Deploys        int
+	Failed         int
+	Spark          []sparkBar
+	LeadTime       string
+	FailRate       string
+	DORATier       string
+	Freezes        int
+	NextWindow     *release.WindowStatus
+	Actions        bool
+	Generated      time.Time
 }
 
 type homePage struct {
@@ -86,45 +85,55 @@ func (s *Server) buildHome(r *http.Request) homeData {
 			}
 		}
 		if rel.History != nil {
-			deps, _ := rel.History.List(ctx)
-			h.deployStats(deps)
+			deps, err := rel.History.List(ctx)
+			h.HistoryError = err != nil
+			if err == nil {
+				h.deployStats(deps)
+			}
 		}
 	}
+	failingClusters := 0
 	for _, c := range f.Clusters {
 		if c.Info.Freeze.Active {
 			h.Freezes++
 		}
-	}
-	h.Attention = s.attention(r, f, lanes, reqs)
-	for _, c := range h.Attention {
-		switch c.Severity {
-		case "critical":
-			h.Critical++
-			h.Needs++
-		case "action", "warning":
-			h.Needs++
+		if c.Health.Failed > 0 {
+			failingClusters++
+			h.FailureCluster = c.Info.Name
 		}
 	}
+	if failingClusters > 1 {
+		h.FailureCluster = "" // Show the whole fleet instead of picking one.
+	}
+	h.Attention = s.attention(r, f, lanes, reqs)
 	h.Activity = s.activity(ctx, f, 14)
 	return h
 }
 
 func (h *homeData) deployStats(deps []release.Deployment) {
-	now := time.Now()
+	now := h.Generated
 	start := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location()).AddDate(0, 0, -6)
 	h.Spark = make([]sparkBar, 7)
 	for i := range h.Spark {
 		h.Spark[i].Day = start.AddDate(0, 0, i)
 	}
-	tiers := map[string]bool{}
+	tier := ""
 	for _, d := range deps {
-		tiers[d.Tier] = true
-		if d.Time.Before(start) || d.Trigger == "rollback" {
+		if d.Time.After(now) || d.Trigger == release.TriggerRollback {
 			continue
 		}
-		i := int(d.Time.Sub(start) / (24 * time.Hour))
-		if i < 0 || i > 6 {
+		// Lower ranks are closer to production. Break ties consistently.
+		rank := cmp.Compare(release.TierRank(d.Tier), release.TierRank(tier))
+		if d.Tier != "" && (tier == "" || cmp.Or(rank, cmp.Compare(d.Tier, tier)) < 0) {
+			tier = d.Tier
+		}
+		if d.Time.Before(start) {
 			continue
+		}
+		// Calendar days can span 23 or 25 hours in the server's time zone.
+		i := len(h.Spark) - 1
+		for i > 0 && d.Time.Before(h.Spark[i].Day) {
+			i--
 		}
 		h.Spark[i].Total++
 		h.Deploys++
@@ -139,21 +148,14 @@ func (h *homeData) deployStats(deps []release.Deployment) {
 	}
 	for i := range h.Spark {
 		b := &h.Spark[i]
-		b.Height = b.Total * 100 / top
 		b.H = max(1, b.Total*30/top)
 		b.Y = 32 - b.H
 	}
 	// Lead time and change failure rate of the most production-like tier.
-	tier := ""
-	for t := range tiers {
-		if tier == "" || release.TierRank(t) > release.TierRank(tier) {
-			tier = t
-		}
-	}
 	if tier == "" {
 		return
 	}
-	d := release.ComputeDORA(deps, tier, 30*24*time.Hour, now)
+	d := release.ComputeDORA(deps, tier, now.Sub(start)+time.Nanosecond, now)
 	h.DORATier = tier
 	if d.LeadTimeSamples > 0 {
 		h.LeadTime = humanDuration(d.LeadTime)

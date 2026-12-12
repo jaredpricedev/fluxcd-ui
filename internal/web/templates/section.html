@@ -14,7 +14,7 @@
   </p>
   {{- else}}
   <div class="overflow-x-auto border-t border-slate-200 dark:border-slate-800">
-    <table class="w-full text-left text-sm">
+    <table class="resource-table w-full text-left text-sm">
       <thead class="bg-slate-50 text-xs font-medium tracking-wide text-slate-500 uppercase dark:bg-slate-900/60 dark:text-slate-400">
         <tr>
           {{- if .Actions}}<th scope="col" class="w-8 pl-4 py-2"><span class="sr-only">Select</span></th>{{end}}
@@ -68,7 +68,7 @@
     <td class="px-4 py-2 whitespace-nowrap">
       <div class="flex items-center gap-1.5">
         <button type="button" data-star="{{.Kind}}/{{.Namespace}}/{{.Name}}" data-star-label="{{.Namespace}}/{{.Name}}" data-no-row-open
-                class="text-slate-300 opacity-0 transition-opacity hover:text-amber-400 group-hover:opacity-100 data-[starred=true]:text-amber-400 data-[starred=true]:opacity-100 dark:text-slate-600"
+                class="text-slate-300 opacity-100 transition-opacity focus-visible:opacity-100 lg:opacity-0 hover:text-amber-400 group-hover:opacity-100 data-[starred=true]:text-amber-400 data-[starred=true]:opacity-100 dark:text-slate-600"
                 title="Pin to Watchlist" aria-label="Pin to Watchlist">★</button>
         <span class="text-slate-400 dark:text-slate-500">{{.Namespace}}/</span><span class="font-medium">{{.Name}}</span>
         {{- with .RemoteTarget}}
@@ -76,16 +76,16 @@
         {{- end}}
       </div>
     </td>
-    {{- range .Cells}}
+    {{- range $i, $cell := .Cells}}
     {{- if and .Source .Source.Checked}}
-    <td class="max-w-xs px-4 py-2 text-slate-600 dark:text-slate-300" title="{{.Source.Summary}}">
+    <td data-column="{{index $.Kind.Columns $i}}" class="max-w-xs px-4 py-2 text-slate-600 dark:text-slate-300" title="{{.Source.Summary}}">
       <div class="flex items-center gap-1.5"><span class="size-1.5 shrink-0 rounded-full {{dotClass .Source.State}}" aria-hidden="true"></span><span class="truncate">{{.Text}}</span></div>
       {{- if not .Source.OK}}
       <p class="mt-1 truncate text-xs {{or (messageClass .Source.State) "text-slate-500"}}">{{.Source.Label}}</p>
       {{- end}}
     </td>
     {{- else}}
-    <td class="max-w-xs truncate px-4 py-2 text-slate-600 dark:text-slate-300{{if .Mono}} font-mono text-xs leading-5{{end}}" title="{{.Text}}">{{or .Text "—"}}</td>
+    <td data-column="{{index $.Kind.Columns $i}}" class="max-w-xs truncate px-4 py-2 text-slate-600 dark:text-slate-300{{if .Mono}} font-mono text-xs leading-5{{end}}" title="{{.Text}}">{{or .Text "—"}}</td>
     {{- end}}
     {{- end}}
     <td class="px-4 py-2 font-mono text-xs leading-5 whitespace-nowrap text-slate-600 dark:text-slate-300" title="{{.Revision}}">{{with .Revision}}{{shortRev .}}{{else}}—{{end}}</td>

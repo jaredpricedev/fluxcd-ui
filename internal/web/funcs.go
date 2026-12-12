@@ -22,8 +22,8 @@ import (
 var pillClasses = map[flux.State]string{
 	flux.StateReady:       "bg-emerald-50 text-emerald-700 ring-emerald-600/20 dark:bg-emerald-500/10 dark:text-emerald-400 dark:ring-emerald-500/20",
 	flux.StateFailed:      "bg-red-50 text-red-700 ring-red-600/20 dark:bg-red-500/10 dark:text-red-400 dark:ring-red-500/20",
-	flux.StateProgressing: "bg-amber-50 text-amber-700 ring-amber-600/20 dark:bg-amber-500/10 dark:text-amber-400 dark:ring-amber-500/20",
-	flux.StateSuspended:   "bg-slate-100 text-slate-600 ring-slate-500/20 dark:bg-slate-500/10 dark:text-slate-300 dark:ring-slate-400/20",
+	flux.StateProgressing: "bg-sky-50 text-sky-700 ring-sky-600/20 dark:bg-sky-500/10 dark:text-sky-400 dark:ring-sky-500/20",
+	flux.StateSuspended:   "bg-amber-100 text-amber-700 ring-amber-500/20 dark:bg-amber-500/10 dark:text-amber-300 dark:ring-amber-400/20",
 	flux.StateStatic:      "bg-sky-50 text-sky-700 ring-sky-600/20 dark:bg-sky-500/10 dark:text-sky-400 dark:ring-sky-500/20",
 	flux.StateUnknown:     "bg-zinc-50 text-zinc-600 ring-zinc-500/20 dark:bg-zinc-500/10 dark:text-zinc-400 dark:ring-zinc-400/20",
 }
@@ -31,15 +31,15 @@ var pillClasses = map[flux.State]string{
 var dotClasses = map[flux.State]string{
 	flux.StateReady:       "bg-emerald-500",
 	flux.StateFailed:      "bg-red-500",
-	flux.StateProgressing: "bg-amber-500",
-	flux.StateSuspended:   "bg-slate-400",
+	flux.StateProgressing: "bg-sky-500",
+	flux.StateSuspended:   "bg-amber-400",
 	flux.StateStatic:      "bg-sky-500",
 	flux.StateUnknown:     "bg-zinc-400",
 }
 
 var messageClasses = map[flux.State]string{
 	flux.StateFailed:      "text-red-600 dark:text-red-400",
-	flux.StateProgressing: "text-amber-700 dark:text-amber-400",
+	flux.StateProgressing: "text-sky-700 dark:text-sky-400",
 }
 
 var calloutClasses = map[flux.State]string{

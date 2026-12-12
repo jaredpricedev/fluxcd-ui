@@ -66,6 +66,7 @@ type Backend interface {
 
 // Options configures a Server.
 type Options struct {
+	Demo    bool
 	Version string
 	// Actions enables suspend, resume and reconcile.
 	Actions bool
@@ -423,7 +424,7 @@ func (s *Server) handleContent(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 	be, _ := s.backendFor(r)
-	s.render(w, http.StatusOK, "summary", s.buildPage(r.Context(), be, s.selectedCluster(r), parseFilter(r)).Summary)
+	s.render(w, http.StatusOK, "summary-fragment", s.buildPage(r.Context(), be, s.selectedCluster(r), parseFilter(r)))
 }
 
 // handleRows serves one section's table body plus its count badge, for live
@@ -439,6 +440,7 @@ func (s *Server) handleRows(w http.ResponseWriter, r *http.Request) {
 	sec, _ := s.loadSectionWith(r.Context(), be, k, parseFilter(r))
 	sec.Cluster = clusterName
 	sec.ClusterQS = s.clusterSuffix(clusterName)
+	sec.Actions = s.opts.Actions && r.URL.Query().Get("view") != "automation"
 	sec.OOB = true
 	s.render(w, http.StatusOK, "rows", sec)
 }

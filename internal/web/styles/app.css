@@ -1,8 +1,24 @@
 @import "tailwindcss" source(none);
+@import "./shell.css";
+@import "./dashboard.css";
+
+@font-face {
+  font-family: Inter;
+  font-weight: 100 900;
+  font-display: swap;
+  src: url("/static/fonts/inter-latin-wght-normal.woff2") format("woff2");
+}
+@theme {
+  --font-sans: Inter, ui-sans-serif, system-ui, sans-serif;
+  --color-indigo-500: #5572f7;
+  --color-indigo-600: #365de9;
+  --color-indigo-700: #284bca;
+}
 
 /* Class names live in the templates and in Go (status → color mappings). */
 @source "../templates";
 @source "../*.go";
+@source inline("stroke-red-500 stroke-sky-500 stroke-amber-400 stroke-slate-300 dark:stroke-slate-600 stroke-emerald-500");
 /* ...and in app.js, which builds the command palette and watchlist. */
 @source "../static/js/app.js";
 
@@ -32,6 +48,16 @@
     color-scheme: dark;
   }
 
+  button:enabled, summary, select {
+    cursor: pointer;
+  }
+  :focus-visible {
+    outline: 2px solid #5282ff;
+    outline-offset: 2px;
+  }
+  :where(main) {
+    scroll-margin-top: 5rem;
+  }
   summary::-webkit-details-marker {
     display: none;
   }
@@ -42,7 +68,7 @@
  * repeated surfaces here keeps the fleet, apps and release views consistent.
  */
 @utility card {
-  @apply rounded-2xl border border-slate-200/80 bg-white shadow-[0_1px_2px_rgb(15_23_42/0.04),0_1px_12px_-4px_rgb(15_23_42/0.06)] dark:border-slate-800 dark:bg-slate-900/80 dark:shadow-none;
+  @apply rounded-xl border border-slate-200 bg-white shadow-[0_1px_2px_rgb(15_23_42/0.04),0_1px_12px_-4px_rgb(15_23_42/0.06)] dark:border-slate-800 dark:bg-slate-900/80 dark:shadow-none;
 }
 @utility card-head {
   @apply flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 px-4 py-3 dark:border-slate-800/80;
@@ -64,18 +90,6 @@
 }
 @utility chip-slate {
   @apply bg-slate-50 text-slate-600 ring-slate-200 dark:bg-slate-800/60 dark:text-slate-300 dark:ring-slate-700;
-}
-@utility navlink {
-  @apply inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 font-medium text-slate-600 transition-colors hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800/80 dark:hover:text-slate-100;
-  &[aria-current="page"] {
-    @apply bg-slate-900 text-white hover:bg-slate-900 hover:text-white dark:bg-white dark:text-slate-900 dark:hover:bg-white dark:hover:text-slate-900;
-  }
-}
-@utility kpi {
-  @apply card relative flex min-h-32 flex-col justify-between gap-3 overflow-hidden p-4 transition hover:border-slate-300 hover:shadow-md dark:hover:border-slate-700;
-}
-@utility kpi-value {
-  @apply text-3xl leading-none font-semibold tracking-tight tabular-nums;
 }
 @utility seg {
   @apply flex h-1.5 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800;
@@ -100,16 +114,10 @@
       animation: none;
     }
   }
-  .ring-progress {
-    transition: stroke-dasharray 0.6s ease;
-  }
 }
 
 @layer base {
   body {
     font-feature-settings: "cv02", "cv03", "cv04", "cv11", "tnum" 0;
-  }
-  .scrollbar-none {
-    scrollbar-width: none;
   }
 }

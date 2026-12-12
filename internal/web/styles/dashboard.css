@@ -1,0 +1,186 @@
+@layer utilities {
+  .overview-title {
+    @apply mb-6 flex flex-wrap items-center justify-between gap-4;
+    h1 { @apply text-[28px] leading-tight font-semibold tracking-tight; }
+    p { @apply mt-1.5 text-[13px] text-slate-500 dark:text-slate-400; }
+    p span { @apply mx-1 text-slate-400; }
+    .btn { @apply h-9 gap-2 px-3.5 text-[13px]; }
+  }
+  #home-body.htmx-request [data-refresh-home] svg { @apply motion-safe:animate-spin; }
+  .metrics {
+    @apply mb-5 grid gap-3 sm:gap-4;
+    grid-template-columns: repeat(2, minmax(0,1fr));
+  }
+  .metric {
+    @apply relative flex min-w-0 flex-col gap-2 px-5 py-4 transition hover:border-indigo-300 hover:shadow-sm dark:hover:border-indigo-500;
+    strong { @apply text-[30px] leading-9 font-semibold tracking-tight tabular-nums; }
+    small { @apply text-lg font-medium text-slate-400; }
+    p { @apply text-xs text-slate-500 dark:text-slate-400; }
+    p span { font-weight: 550; }
+    container-type: inline-size;
+  }
+  .metric-title {
+    @apply flex items-center gap-2.5 text-[13px] font-medium text-slate-600 dark:text-slate-300;
+    span { @apply grid size-7 place-items-center rounded-lg; }
+    svg { @apply size-[17px]; }
+  }
+  .metric-ring {
+    @apply absolute top-1/2 right-5 size-16 -translate-y-1/2 -rotate-90;
+  }
+  .metric-spark {
+    @apply absolute top-1/2 right-5 flex -translate-y-1/4 gap-1;
+    svg { @apply h-10 w-2; }
+  }
+  @container (width < 14rem) {
+    .metric-ring { @apply top-[55%] size-12; }
+    .metric-spark svg { @apply h-8 w-1.5; }
+  }
+  @container (width < 11rem) {
+    .metric-ring { @apply right-3 size-9; }
+    .metric-spark { @apply right-3 gap-0.5; }
+    .metric-spark svg { @apply h-6 w-1; }
+  }
+  @container (width < 7rem) {
+    .metric-ring, .metric-spark { display: none; }
+  }
+  .overview-grid {
+    @apply grid items-start gap-5;
+    grid-template-columns: minmax(0,1fr);
+    > section { @apply min-w-0; }
+    .card-head {
+      @apply min-h-15 border-slate-200 px-5 dark:border-slate-800;
+      h2 { @apply flex items-center gap-2 text-base font-semibold tracking-tight; }
+      a { @apply text-xs font-medium text-indigo-600 hover:underline dark:text-indigo-400; }
+    }
+    [data-lane] ol { @apply basis-96 overflow-x-auto py-1; }
+    [data-lane] button { @apply max-w-full whitespace-normal; }
+  }
+  #fleet-map [hidden], #home-body [hidden] { display: none; }
+  .count {
+    @apply rounded-full bg-slate-100 px-2 py-0.5 text-xs font-medium text-slate-600 tabular-nums dark:bg-slate-800 dark:text-slate-300;
+  }
+  .inbox:has([data-severity="critical"]) .count {
+    @apply bg-red-50 text-red-700 dark:bg-red-500/10 dark:text-red-300;
+  }
+  #inbox-list { max-height: 32rem; }
+  #inbox-list .diagnose {
+    @apply border-indigo-100 bg-indigo-50 text-indigo-700 shadow-none hover:bg-indigo-100 dark:border-indigo-500/20 dark:bg-indigo-500/10 dark:text-indigo-300 dark:hover:bg-indigo-500/25;
+    svg { @apply size-3.5; }
+  }
+  .view-toggle {
+    @apply flex gap-1 rounded-lg bg-slate-100 p-[3px] text-xs font-medium text-slate-500 dark:bg-slate-950 dark:text-slate-400;
+    button { @apply flex items-center gap-1.5 rounded-md px-2.5 py-1.5 hover:text-indigo-600; }
+    svg { @apply size-3.5; }
+    [aria-pressed=true] { @apply bg-white text-indigo-600 shadow-sm dark:bg-slate-800 dark:text-indigo-300; }
+  }
+  #fleet-map { container-type: inline-size; }
+  .map-canvas {
+    --gap: clamp(3.5rem, 15cqw, 9rem);
+    --wire: #a8bbd8;
+    @apply flex flex-col gap-5 bg-slate-50/70 px-[5%] py-6 dark:bg-slate-950/50;
+    background-image: radial-gradient(#d7deea 0.9px, transparent 1px);
+    background-size: 16px 16px;
+    @variant dark {
+      --wire: #536987;
+      background-image: radial-gradient(#25354f 0.9px, transparent 1px);
+    }
+  }
+  .map-labels, .map-row {
+    display: grid;
+    grid-template-columns: repeat(2,minmax(0,1fr));
+    column-gap: var(--gap);
+    align-items: center;
+  }
+  .map-labels {
+    @apply text-[10.5px] font-semibold tracking-[.1em] text-slate-500 uppercase dark:text-slate-400;
+  }
+  .map-node {
+    @apply relative min-w-0 rounded-xl border border-slate-200 bg-white px-4 py-3.5 text-sm shadow-xs transition hover:border-indigo-400 hover:shadow-md dark:border-slate-700 dark:bg-slate-900 dark:hover:border-indigo-500;
+  }
+  .node-title { @apply truncate text-sm font-semibold; }
+  .node-meta { @apply mt-0.5 truncate text-xs text-slate-500 dark:text-slate-400; }
+  .node-status { @apply flex items-center gap-1 text-[11px] font-medium; }
+  .manager > svg { @apply mt-3 h-1.5; }
+  .workload { @apply flex items-center gap-3; }
+  .cloud-icon {
+    @apply grid size-8 shrink-0 place-items-center rounded-lg bg-blue-50 text-blue-600 dark:bg-blue-500/10 dark:text-blue-400;
+    svg { @apply size-5; }
+  }
+  /* Each branch contributes its half of the trunk, including when a
+     management cluster has more than two remote targets. */
+  .target-branch {
+    @apply relative py-1.5;
+    &::before, &::after {
+      content: "";
+      position: absolute;
+      left: calc(var(--gap) / -2);
+      width: calc(var(--gap) / 2);
+      height: 50%;
+      border-left: 1.5px solid var(--wire);
+    }
+    &::before { top: 0; border-bottom: 1.5px solid var(--wire); }
+    &::after { top: 50%; }
+    &:first-child::before { border: 0; }
+    &:first-child::after { border-top: 1.5px solid var(--wire); border-top-left-radius: 14px; }
+    &:last-child::before { border-bottom-left-radius: 14px; }
+    &:last-child::after { border: 0; }
+    &:only-child::after { border-radius: 0; border-top: 1.5px solid var(--wire); }
+  }
+  .manager::before {
+    content: "";
+    position: absolute;
+    left: 100%;
+    top: 50%;
+    width: calc(var(--gap) / 2 + 2px);
+    border-top: 1.5px solid var(--wire);
+  }
+  .manager::after, .workload::before {
+    content: "";
+    @apply absolute top-1/2 size-2.5 -translate-y-1/2 rounded-full border-2 border-white bg-blue-400 dark:border-slate-900;
+  }
+  .manager::after { right: -5px; }
+  .workload::before { left: -5px; }
+  .map-key {
+    @apply flex flex-wrap items-center justify-center gap-x-5 gap-y-2 border-t border-slate-200 px-3 py-3.5 text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400;
+    span { @apply flex items-center gap-1.5; }
+    i { @apply size-2 rounded-full; }
+  }
+  @container (width < 37rem) {
+    .map-canvas { --gap: 8cqw; @apply px-3; }
+    .map-node { @apply px-2.5; }
+    .cloud-icon { display: none; }
+    .manager > div, .workload { @apply flex-wrap gap-1.5; }
+    .node-status, .workload > span:last-child { @apply w-full; }
+  }
+  @container (width < 27rem) {
+    .map-labels { @apply text-[9px] tracking-normal; }
+    .manager > div { align-items: flex-start; }
+    .manager .node-meta { font-size: 10px; }
+    .manager > div svg { @apply size-6; }
+    .node-title { @apply text-xs; }
+    .node-meta { @apply text-[10px]; }
+    .map-key { @apply gap-x-3 text-[10px]; }
+  }
+  @container (width < 20rem) {
+    .manager > div svg { display: none; }
+  }
+  @media (width >= 52rem) {
+    .metrics { grid-template-columns: repeat(4,minmax(0,1fr)); }
+  }
+  @media (width >= 72rem) {
+    .overview-grid { grid-template-columns: minmax(0,1.75fr) minmax(22rem,1fr); }
+    .inbox { @apply flex flex-col self-stretch; }
+    #inbox-list { flex: 1 1 0; min-height: 22rem; max-height: none; }
+  }
+  @media (width < 40rem) {
+    .metric { @apply gap-1 p-3; }
+    .metric-title { @apply gap-1.5 text-xs; }
+    .metric-title span { @apply size-6 shrink-0; }
+    .metric strong { @apply text-2xl; }
+    .metric p { @apply text-[11px]; }
+    .overview-grid .card-head { @apply px-3; }
+    .overview-title h1 { @apply text-2xl; }
+    .overview-title p { @apply text-xs; }
+    .overview-title p span { margin: 0; }
+  }
+}

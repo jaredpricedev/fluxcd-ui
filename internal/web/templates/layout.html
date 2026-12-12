@@ -5,7 +5,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="htmx-config" content='{"historyCacheSize":0,"refreshOnHistoryMiss":true,"allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false}'>
-  <title>Flux{{if .MultiCluster}} · {{.ClusterInfo.DisplayName}}{{end}}</title>
+  <title>{{.PageTitle}}{{if and .MultiCluster (not .FleetWide)}} · {{.ClusterInfo.DisplayName}}{{end}} · Flux CD</title>
   <link rel="icon" type="image/svg+xml" href="/static/favicon.svg?v={{.Version}}">
   <link rel="stylesheet" href="/static/css/app.css?v={{.Version}}">
   <script defer src="/static/js/htmx.min.js?v={{.Version}}"></script>
@@ -15,113 +15,115 @@
 {{- end}}
 
 {{define "topbar" -}}
-{{- $fleetPage := or (eq .ActiveNav "home") (eq .ActiveNav "apps") (eq .ActiveNav "promotions")}}
-{{- $cqs := ""}}{{if and .MultiCluster (not $fleetPage)}}{{$cqs = printf "?cluster=%s" .Cluster}}{{end}}
-<div class="border-b border-slate-200/70 dark:border-slate-800/80">
-  <div class="mx-auto flex max-w-screen-2xl flex-wrap items-center gap-x-4 gap-y-2 px-4 py-2 sm:px-6">
-    <a href="/" class="group flex items-center gap-2 font-semibold tracking-tight" title="Fleet home">
-      <span class="grid size-7 place-items-center rounded-lg bg-gradient-to-br from-indigo-500 to-violet-600 text-white shadow-sm shadow-indigo-500/30">
-        <svg viewBox="0 0 24 24" class="size-4" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M20.5 12a8.5 8.5 0 0 1-14.6 5.9"/><path d="M3.5 12a8.5 8.5 0 0 1 14.6-5.9"/><path d="M18.5 2.5v3.8h-3.8"/><path d="M5.5 21.5v-3.8h3.8"/>
-        </svg>
-      </span>
-      <span>Flux</span>
-    </a>
-
-    <nav class="scrollbar-none flex max-w-full min-w-0 items-center gap-0.5 overflow-x-auto text-sm whitespace-nowrap" aria-label="Primary">
-      <a href="/" class="navlink"{{if eq .ActiveNav "home"}} aria-current="page"{{end}}>{{template "icon" "home"}}Home</a>
-      <a href="/apps" class="navlink"{{if eq .ActiveNav "apps"}} aria-current="page"{{end}}>{{template "icon" "apps"}}Apps</a>
-      <a href="/promotions" class="navlink"{{if eq .ActiveNav "promotions"}} aria-current="page"{{end}}>{{template "icon" "releases"}}Releases</a>
-      <span class="mx-1 h-5 w-px bg-slate-200 dark:bg-slate-800" aria-hidden="true"></span>
-      <a href="/resources{{$cqs}}" class="navlink"{{if eq .ActiveNav "resources"}} aria-current="page"{{end}}>{{template "icon" "resources"}}Resources</a>
-      <a href="/topology{{$cqs}}" class="navlink"{{if eq .ActiveNav "topology"}} aria-current="page"{{end}}>{{template "icon" "topology"}}Topology</a>
+{{- $cqs := ""}}{{if and .MultiCluster (or (not .FleetWide) (eq .ActiveNav "insights"))}}{{$cqs = printf "?cluster=%s" .Cluster}}{{end}}
+<a href="#main" class="sr-only focus:not-sr-only focus:absolute focus:z-50 focus:bg-white focus:p-3 focus:text-slate-900">Skip to content</a>
+<div class="nav-backdrop" data-nav-toggle></div>
+<aside id="sidebar" aria-label="Workspace">
+  <div class="brand">
+    <a href="/" class="flex items-center gap-2.5"><img src="/static/favicon.svg?v={{.Version}}" width="32" height="32" alt="">Flux CD</a>
+    <button type="button" class="ml-auto p-2 lg:hidden" data-nav-toggle aria-label="Close navigation">{{template "icon" "close"}}</button>
+  </div>
+  <div class="min-h-0 flex-1 overflow-y-auto px-3">
+    <nav aria-label="Primary">
+      <p class="nav-section">Fleet</p>
+      <a href="/" class="navlink"{{if eq .ActiveNav "home"}} aria-current="page"{{end}}>{{template "icon" "dashboard"}}Overview</a>
+      <a href="/apps" class="navlink"{{if eq .ActiveNav "apps"}} aria-current="page"{{end}}>{{template "icon" "apps"}}Applications</a>
+      <a href="/promotions" class="navlink"{{if eq .ActiveNav "promotions"}} aria-current="page"{{end}}>{{template "icon" "rocket"}}Releases</a>
+      {{- if .MultiCluster}}
+      <a href="/compare" class="navlink"{{if eq .ActiveNav "compare"}} aria-current="page"{{end}}>{{template "icon" "compare"}}Compare</a>
+      {{- end}}
       <a href="/insights{{$cqs}}" class="navlink"{{if eq .ActiveNav "insights"}} aria-current="page"{{end}}>{{template "icon" "insights"}}Insights</a>
+      <p class="nav-section">Operations</p>
+      <a href="/resources{{$cqs}}" class="navlink"{{if eq .ActiveNav "resources"}} aria-current="page"{{end}}>{{template "icon" "cube"}}Resources</a>
+      <a href="/topology{{$cqs}}" class="navlink"{{if eq .ActiveNav "topology"}} aria-current="page"{{end}}>{{template "icon" "topology"}}Topology</a>
       <a href="/automation{{$cqs}}" class="navlink"{{if eq .ActiveNav "automation"}} aria-current="page"{{end}}>{{template "icon" "automation"}}Automation</a>
-      <a href="/audit{{$cqs}}" class="navlink"{{if eq .ActiveNav "audit"}} aria-current="page"{{end}}>{{template "icon" "audit"}}Audit</a>
+      <a href="/audit{{$cqs}}" class="navlink"{{if eq .ActiveNav "audit"}} aria-current="page"{{end}}>{{template "icon" "history"}}Audit log</a>
     </nav>
-
-    <div class="ml-auto flex items-center gap-2">
-      <button type="button" data-open-cmdk class="hidden w-56 items-center gap-2 rounded-lg border border-slate-200 bg-slate-50/80 px-2.5 py-1.5 text-xs text-slate-500 transition hover:border-slate-300 hover:bg-white hover:text-slate-700 md:inline-flex lg:w-64 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400 dark:hover:border-slate-700 dark:hover:text-slate-200" title="Command Palette (Cmd+K)">
-        {{template "icon" "search"}}
-        <span class="flex-1 truncate text-left">Search apps, clusters…</span>
-        <kbd class="rounded border border-slate-300 bg-white px-1 font-mono text-[10px] dark:border-slate-700 dark:bg-slate-800">⌘K</kbd>
-      </button>
-      <span id="live" data-live="connecting" class="group flex items-center gap-1.5 rounded-full px-2 py-1 text-xs text-slate-500 dark:text-slate-400" title="Live updates">
-        <span class="relative flex size-2">
-          <span class="absolute inline-flex size-full rounded-full bg-emerald-400 opacity-0 group-data-[live=open]:animate-ping group-data-[live=open]:opacity-60"></span>
-          <span class="relative inline-flex size-2 rounded-full bg-slate-400 group-data-[live=open]:bg-emerald-500 group-data-[live=closed]:bg-red-500"></span>
-        </span>
-        <span data-label class="hidden sm:inline">Connecting…</span>
-      </span>
-      <button type="button" data-theme-toggle class="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-700 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
-              title="Toggle light/dark theme" aria-label="Toggle light/dark theme">
-        <svg viewBox="0 0 20 20" fill="currentColor" class="size-4 dark:hidden" aria-hidden="true"><path fill-rule="evenodd" d="M7.46 1.9a.75.75 0 0 1 .17.82 6.5 6.5 0 0 0 8.65 8.65.75.75 0 0 1 .99.99A8 8 0 1 1 6.64 1.73a.75.75 0 0 1 .82.17Z" clip-rule="evenodd"/></svg>
-        <svg viewBox="0 0 20 20" fill="currentColor" class="hidden size-4 dark:block" aria-hidden="true"><path d="M10 2a.75.75 0 0 1 .75.75v1.5a.75.75 0 0 1-1.5 0v-1.5A.75.75 0 0 1 10 2ZM10 15a.75.75 0 0 1 .75.75v1.5a.75.75 0 0 1-1.5 0v-1.5A.75.75 0 0 1 10 15ZM10 7a3 3 0 1 0 0 6 3 3 0 0 0 0-6ZM15.66 5.4a.75.75 0 0 0-1.06-1.06l-1.06 1.06a.75.75 0 0 0 1.06 1.06l1.06-1.06ZM6.46 14.6a.75.75 0 1 0-1.06-1.06l-1.06 1.06a.75.75 0 0 0 1.06 1.06l1.06-1.06ZM18 10a.75.75 0 0 1-.75.75h-1.5a.75.75 0 0 1 0-1.5h1.5A.75.75 0 0 1 18 10ZM5 10a.75.75 0 0 1-.75.75h-1.5a.75.75 0 0 1 0-1.5h1.5A.75.75 0 0 1 5 10ZM14.6 15.66a.75.75 0 0 0 1.06-1.06l-1.06-1.06a.75.75 0 1 0-1.06 1.06l1.06 1.06ZM5.4 6.46a.75.75 0 0 0 1.06-1.06L5.4 4.34a.75.75 0 0 0-1.06 1.06L5.4 6.46Z"/></svg>
-      </button>
-      {{- with .User}}
-      <span class="flex items-center gap-1.5 rounded-full border border-slate-200 py-0.5 pr-2 pl-0.5 text-xs text-slate-600 dark:border-slate-800 dark:text-slate-300" title="Signed in">
-        <span class="grid size-5 place-items-center rounded-full bg-slate-900 text-[10px] font-semibold text-white uppercase dark:bg-slate-100 dark:text-slate-900">{{slice . 0 1}}</span>
-        <span>{{.}}</span>
-        {{- with $.UserRole}}
-        <span class="rounded-full px-1.5 py-0.5 text-[10px] font-semibold uppercase ring-1 ring-inset {{roleClass .}}">{{.}}</span>
-        {{- end}}
-      </span>
-      {{- with $.SignOutURL}}
-      <a href="{{.}}" class="rounded-lg px-2 py-1 text-xs font-medium text-slate-500 hover:bg-slate-100 hover:text-slate-700 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
-         title="End your session">Sign out</a>
-      {{- end}}
-      {{- end}}
-      <span class="hidden font-mono text-[11px] text-slate-400 xl:inline dark:text-slate-500" title="fluxcd-ui version">{{displayVersion .Version}}</span>
-    </div>
-  </div>
-  {{- if .MultiCluster}}
-  <div class="mx-auto flex max-w-screen-2xl items-center gap-3 overflow-x-auto px-4 pb-2 sm:px-6 scrollbar-none">
-    {{- if $fleetPage}}
-    <span class="eyebrow shrink-0">Fleet</span>
-    <div class="flex items-center gap-1.5" role="navigation" aria-label="Clusters">
+    {{- if .Clusters}}
+    <nav aria-label="Clusters" class="mt-6 border-t border-white/10">
+      <p class="nav-section">Clusters <span class="ml-1">{{len .Clusters}}</span></p>
       {{- range .Clusters}}
-      <a href="/resources?cluster={{.Name}}" class="inline-flex items-center gap-1.5 rounded-full border border-slate-200 bg-white px-2.5 py-0.5 text-xs font-medium text-slate-600 transition hover:border-slate-300 hover:text-slate-900 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300 dark:hover:border-slate-700"
-         title="{{.DisplayName}} · {{if .Freeze.Active}}frozen: {{.Freeze.Reason}}{{else if .Connected}}connected{{else}}disconnected{{with .Err}}: {{.}}{{end}}{{end}}">
-        <span class="size-1.5 rounded-full {{if not .Connected}}bg-red-500{{else if .Freeze.Active}}bg-sky-400{{else}}bg-emerald-500{{end}}"></span>
-        {{.Name}}
-        <span class="rounded px-1 text-[10px] uppercase ring-1 ring-inset {{tierClass .Tier}}">{{.Tier}}</span>
-        {{- if .Freeze.Active}}<span class="text-sky-500" aria-label="frozen">❄</span>{{end}}
+      <a href="{{if eq $.ActiveNav "topology"}}/topology{{else if eq $.ActiveNav "automation"}}/automation{{else if eq $.ActiveNav "audit"}}/audit{{else}}/resources{{end}}?cluster={{.Name}}"
+         class="navlink cluster-link"{{if and (not $.FleetWide) (eq .Name $.Cluster)}} aria-current="true"{{end}}
+         title="{{.DisplayName}} · {{.Tier}} · {{if not .Connected}}Disconnected {{.Err}}{{else if .Freeze.Active}}Frozen · {{.Freeze.Reason}}{{else}}Connected{{end}}">
+        <span class="size-2 shrink-0 rounded-full {{if not .Connected}}bg-red-400{{else if .Freeze.Active}}bg-sky-400{{else}}bg-emerald-400{{end}}"></span>
+        <span class="truncate">{{.Name}}</span>
+        <span class="sr-only">{{if .Connected}}Connected{{else}}Disconnected{{end}}</span>
+        {{- if .Freeze.Active}}<span class="ml-auto text-sky-300" aria-label="Frozen">{{template "icon" "snow"}}</span>{{end}}
       </a>
       {{- end}}
-    </div>
-    {{- else}}
-    <span class="eyebrow shrink-0">Cluster</span>
-    <div class="flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-100/80 p-0.5 dark:border-slate-800 dark:bg-slate-900" role="navigation" aria-label="Clusters">
-      {{- range .Clusters}}
-      <a href="{{if eq $.ActiveNav "topology"}}/topology{{else if eq $.ActiveNav "insights"}}/insights{{else if eq $.ActiveNav "automation"}}/automation{{else if eq $.ActiveNav "audit"}}/audit{{else}}/resources{{end}}?cluster={{.Name}}"
-         class="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition-colors {{if eq .Name $.Cluster}}bg-white text-slate-900 shadow-xs dark:bg-slate-800 dark:text-white{{else}}text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200{{end}}">
-        <span class="size-1.5 rounded-full {{if .Freeze.Active}}bg-amber-500{{else if .Connected}}bg-emerald-500{{else}}bg-red-500{{end}}"></span>
-        <span>{{.Name}}</span>
-        {{- if .Freeze.Active}}<span title="Frozen: {{.Freeze.Reason}}" class="text-[10px] text-amber-600 dark:text-amber-400">❄</span>{{end}}
-      </a>
-      {{- end}}
-    </div>
-    {{- with .ClusterInfo.Workloads}}
-    <span class="hidden text-xs text-slate-400 lg:inline">deploys to {{range $i, $w := .}}{{if $i}}, {{end}}<span class="font-medium text-slate-600 dark:text-slate-300">{{or $w.DisplayName $w.Name}}</span>{{end}}</span>
-    {{- end}}
+    </nav>
     {{- end}}
   </div>
+  <div class="sidebar-foot">
+    <button type="button" data-shortcuts class="navlink">{{template "icon" "keyboard"}}Shortcuts <kbd class="ml-auto">?</kbd></button>
+    <div class="mt-3 flex items-center justify-between gap-2 border-t border-white/10 px-3 pt-4 text-xs text-slate-400">
+      {{if .Demo}}<span class="flex shrink-0 items-center gap-2 text-sky-300">{{template "icon" "flask"}}Demo mode</span>{{else}}<span>fluxcd-ui</span>{{end}}
+      <span class="truncate font-mono text-[11px]" title="fluxcd-ui version">{{displayVersion .Version}}</span>
+    </div>
+  </div>
+</aside>
+<div id="topbar">
+  <button type="button" id="nav-toggle" class="tool" data-nav-toggle aria-controls="sidebar" aria-label="Toggle navigation">{{template "icon" "panel"}}</button>
+  <span class="h-5 w-px bg-slate-200 dark:bg-slate-700"></span>
+  <div class="flex min-w-0 items-center gap-2 text-sm">
+    <span class="truncate text-slate-500 dark:text-slate-400">{{if .FleetWide}}Fleet{{else}}{{or .Cluster "Cluster"}}{{end}}</span>
+    <span class="text-slate-400 [&_svg]:size-3.5">{{template "icon" "chevron"}}</span>
+    <span class="shrink-0 font-medium">{{.PageTitle}}</span>
+  </div>
+  <button type="button" data-open-cmdk class="global-search" aria-label="Search apps, clusters and objects" aria-keyshortcuts="Control+k Meta+k">
+    {{template "icon" "search"}}
+    <span class="hidden flex-1 truncate text-left md:block">Search apps, clusters…</span>
+    <kbd class="hidden md:block" data-search-keys>Ctrl K</kbd>
+  </button>
+  {{- if and (ne .ActiveNav "audit") (ne .ActiveNav "insights")}}
+  <span id="live" data-live="connecting" class="group flex shrink-0 items-center gap-2 text-xs font-medium text-slate-500 dark:text-slate-400" title="Live updates" role="status">
+    <span class="size-2 rounded-full bg-slate-400 group-data-[live=open]:bg-emerald-500 group-data-[live=open]:ring-4 group-data-[live=open]:ring-emerald-500/10 group-data-[live=closed]:bg-red-500"></span>
+    <span data-label class="max-sm:sr-only">Connecting…</span>
+  </span>
+  {{- end}}
+  <button type="button" data-theme-toggle class="tool" title="Toggle light/dark theme" aria-label="Toggle light/dark theme">
+    <span class="dark:hidden">{{template "icon" "moon"}}</span><span class="hidden dark:block">{{template "icon" "sun"}}</span>
+  </button>
+  {{- with .User}}
+  <details class="relative">
+    <summary class="grid size-8 cursor-pointer list-none place-items-center rounded-full bg-indigo-100 text-sm font-semibold text-indigo-700 dark:bg-indigo-500/20 dark:text-indigo-200" title="Signed in" aria-label="Account for {{.}}">{{first .}}</summary>
+    <div class="card absolute top-10 right-0 z-10 w-56 space-y-3 p-4 text-sm shadow-lg">
+      <p class="break-all">{{.}}</p>
+      {{- with $.UserRole}}<span class="chip {{roleClass .}}">{{.}}</span>{{end}}
+      {{- with $.SignOutURL}}<a href="{{.}}" class="btn block">Sign out</a>{{end}}
+    </div>
+  </details>
   {{- end}}
 </div>
 {{- end}}
 
 {{define "chrome-foot" -}}
+  <dialog id="shortcuts" class="card m-auto w-[min(24rem,92vw)] p-5 text-sm text-inherit shadow-xl backdrop:bg-slate-950/50" aria-labelledby="keys-title">
+    <form method="dialog" class="mb-4 flex items-center justify-between">
+      <h2 id="keys-title" class="text-base font-semibold">Keyboard shortcuts</h2>
+      <button class="tool" aria-label="Close shortcuts">{{template "icon" "close"}}</button>
+    </form>
+    <dl class="grid grid-cols-[1fr_auto] items-center gap-3">
+      <dt>Search the fleet</dt><dd><kbd data-search-keys>Ctrl K</kbd></dd>
+      <dt>Focus page search</dt><dd><kbd>/</kbd></dd>
+      <dt>Navigate results</dt><dd><kbd>↑ ↓</kbd></dd>
+      <dt>Open selection</dt><dd><kbd>Enter</kbd></dd>
+      <dt>Close panel</dt><dd><kbd>Esc</kbd></dd>
+      <dt>Show shortcuts</dt><dd><kbd>?</kbd></dd>
+    </dl>
+  </dialog>
   <div id="drawer"></div>
   <div id="modal"></div>
   <div id="cmdk" class="fixed inset-0 z-50 hidden items-start justify-center bg-slate-950/60 p-4 pt-20 backdrop-blur-xs" role="dialog" aria-modal="true" aria-label="Command palette">
     <div class="w-full max-w-xl overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl dark:border-slate-700 dark:bg-slate-900">
       <div class="flex items-center gap-2 border-b border-slate-200 px-4 py-3 dark:border-slate-800">
         <svg viewBox="0 0 20 20" fill="currentColor" class="size-4 text-slate-400"><path fill-rule="evenodd" d="M9 3.5a5.5 5.5 0 1 0 0 11 5.5 5.5 0 0 0 0-11ZM2 9a7 7 0 1 1 12.45 4.39l3.08 3.08a.75.75 0 1 1-1.06 1.06l-3.08-3.08A7 7 0 0 1 2 9Z" clip-rule="evenodd"/></svg>
-        <input id="cmdk-input" type="search" placeholder="Search apps, clusters, versions, Flux objects…" autocomplete="off" spellcheck="false"
+        <input id="cmdk-input" role="combobox" aria-label="Search the fleet" aria-controls="cmdk-results" aria-expanded="true" type="search" placeholder="Search apps, clusters, versions, Flux objects…" autocomplete="off" spellcheck="false"
                class="w-full bg-transparent text-sm focus:outline-none">
         <kbd class="rounded border border-slate-300 px-1.5 font-mono text-[10px] text-slate-400 dark:border-slate-700">ESC</kbd>
       </div>
-      <div id="cmdk-results" class="max-h-[28rem] overflow-y-auto text-sm" role="listbox"></div>
+      <div id="cmdk-results" class="max-h-[min(28rem,55dvh)] overflow-y-auto text-sm" role="listbox"></div>
       <div class="flex items-center gap-3 border-t border-slate-100 px-4 py-2 text-[11px] text-slate-400 dark:border-slate-800"><span><kbd class="font-mono">↑↓</kbd> navigate</span><span><kbd class="font-mono">↵</kbd> open</span><span><kbd class="font-mono">esc</kbd> close</span></div>
     </div>
   </div>
@@ -133,9 +135,10 @@
 {{define "index" -}}
 {{- template "page-head" .}}
 <body class="min-h-full bg-slate-50 text-slate-900 antialiased dark:bg-slate-950 dark:text-slate-100" hx-ext="sse" sse-connect="/events" data-cluster="{{.Cluster}}"{{with .InspectPath}} data-auto-inspect="{{.}}"{{end}}>
-  <header class="sticky top-0 z-20 border-b border-slate-200 bg-white/90 backdrop-blur dark:border-slate-800 dark:bg-slate-950/90">
+  <header class="app-header">
     {{- template "topbar" .}}
-    <form id="filters" action="/" method="get" class="mx-auto flex max-w-screen-2xl flex-col gap-2.5 px-4 py-3 sm:px-6"
+    <h1 class="sr-only">Resources</h1>
+    <form id="filters" action="/resources" method="get" class="mx-auto flex max-w-screen-2xl flex-col gap-2.5 px-4 py-3 sm:px-6"
           hx-get="/fragments/content" hx-target="#content" hx-swap="innerHTML" hx-sync="this:replace"
           hx-trigger="input changed delay:250ms from:#q, change, submit" hx-disinherit="*">
       {{- if .MultiCluster}}<input type="hidden" name="cluster" value="{{.Cluster}}">{{end}}
@@ -164,7 +167,7 @@
     </form>
   </header>
 
-  <main class="mx-auto max-w-screen-2xl space-y-4 px-4 py-5 sm:px-6">
+  <main id="main" tabindex="-1" class="mx-auto max-w-screen-2xl space-y-4 px-4 py-5 sm:px-6">
     {{- if .ClusterInfo.Freeze.Active}}
     <div class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-950 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200">
       <div class="flex items-center gap-2.5">
@@ -205,9 +208,9 @@
     </div>
 
     {{- if .Actions}}
-    <div id="bulk-bar" class="sticky bottom-4 z-20 hidden items-center justify-between gap-3 rounded-xl border border-indigo-300 bg-indigo-600 px-4 py-2.5 text-sm text-white shadow-xl dark:border-indigo-400/40 dark:bg-indigo-500">
+    <div id="bulk-bar" class="sticky bottom-4 z-20 hidden flex-wrap items-center justify-between gap-3 rounded-xl border border-indigo-300 bg-indigo-600 px-4 py-2.5 text-sm text-white shadow-xl dark:border-indigo-400/40 dark:bg-indigo-500">
       <span><strong id="bulk-count">0</strong> objects selected</span>
-      <div class="flex items-center gap-2">
+      <div class="flex flex-wrap items-center gap-2">
         <button type="button" data-bulk-action="reconcile" class="rounded-lg bg-white/15 px-3 py-1 text-xs font-semibold hover:bg-white/25">Reconcile</button>
         <button type="button" data-bulk-action="suspend" class="rounded-lg bg-white/15 px-3 py-1 text-xs font-semibold hover:bg-white/25">Suspend</button>
         <button type="button" data-bulk-action="resume" class="rounded-lg bg-white/15 px-3 py-1 text-xs font-semibold hover:bg-white/25">Resume</button>
@@ -225,6 +228,16 @@
 {{- end}}
 
 {{define "content" -}}
+{{- template "resource-attention" .}}
+{{- range .Sections}}{{template "section" .}}{{end}}
+{{- end}}
+
+{{define "content-fragment"}}{{template "content" .}}{{template "summary" .Summary}}{{end}}
+
+{{define "summary-fragment"}}{{template "summary" .Summary}}{{template "resource-attention" .}}{{end}}
+
+{{define "resource-attention" -}}
+<div id="resource-attention"{{if not .Attention}} hidden{{end}}>
 {{- if .Attention}}
 <section class="overflow-hidden rounded-xl border border-red-200 bg-red-50/50 shadow-xs dark:border-red-500/25 dark:bg-red-950/20">
   <div class="flex items-center justify-between border-b border-red-200/70 px-4 py-2.5 dark:border-red-500/20">
@@ -237,11 +250,11 @@
   <ul class="divide-y divide-red-200/50 dark:divide-red-500/15">
     {{- range .Attention}}
     <li class="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-sm hover:bg-red-100/40 dark:hover:bg-red-500/10">
-      <button type="button" class="flex min-w-0 flex-1 items-center gap-3 text-left"
+      <button type="button" class="flex min-w-0 flex-1 flex-col items-start gap-1.5 text-left lg:flex-row lg:items-center lg:gap-3"
               hx-get="/objects/{{.Row.Kind}}/{{.Row.Namespace}}/{{.Row.Name}}{{$.ClusterQS}}" hx-target="#drawer" hx-swap="innerHTML">
         <span class="rounded bg-red-100 px-1.5 py-0.5 font-mono text-[11px] font-medium text-red-800 dark:bg-red-500/20 dark:text-red-300">{{.KindTitle}}</span>
-        <span class="font-medium whitespace-nowrap"><span class="text-slate-500 dark:text-slate-400">{{.Row.Namespace}}/</span>{{.Row.Name}}</span>
-        <span class="truncate text-xs text-red-700 dark:text-red-300">{{.Row.Status.Message}}</span>
+        <span class="max-w-full font-medium wrap-anywhere lg:shrink-0 lg:max-w-[45%]"><span class="text-slate-500 dark:text-slate-400">{{.Row.Namespace}}/</span>{{.Row.Name}}</span>
+        <span class="line-clamp-2 max-w-full text-xs wrap-anywhere text-red-700 lg:block lg:truncate dark:text-red-300">{{.Row.Status.Message}}</span>
       </button>
       <button type="button" class="shrink-0 rounded-lg border border-red-300 bg-white px-2.5 py-1 text-xs font-medium text-red-700 hover:bg-red-50 dark:border-red-500/30 dark:bg-slate-900 dark:text-red-300"
               hx-get="/objects/{{.Row.Kind}}/{{.Row.Namespace}}/{{.Row.Name}}{{$.ClusterQS}}" hx-target="#drawer" hx-swap="innerHTML">
@@ -252,7 +265,5 @@
   </ul>
 </section>
 {{- end}}
-{{- range .Sections}}{{template "section" .}}{{end}}
+</div>
 {{- end}}
-
-{{define "content-fragment"}}{{template "content" .}}{{template "summary" .Summary}}{{end}}

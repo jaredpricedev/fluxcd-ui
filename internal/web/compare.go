@@ -123,7 +123,7 @@ func (s *Server) handleCompare(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "kind, ns and name are required", http.StatusBadRequest)
 		return
 	}
-	p := comparePage{navPage: s.buildNav(r, "promotions"), Kind: k, Namespace: ns, Name: name, IsHelm: k.ID == "helmreleases"}
+	p := comparePage{navPage: s.buildNav(r, "compare"), Kind: k, Namespace: ns, Name: name, IsHelm: k.ID == "helmreleases"}
 	mgr := s.opts.Clusters
 	if mgr == nil {
 		p.Err = "Comparing environments needs several clusters (--clusters-config or --contexts)."
@@ -561,7 +561,7 @@ type comparePickerPage struct {
 // handleComparePicker lists the objects that run in more than one cluster,
 // for /compare without an object.
 func (s *Server) handleComparePicker(w http.ResponseWriter, r *http.Request) {
-	p := comparePickerPage{navPage: s.buildNav(r, "promotions")}
+	p := comparePickerPage{navPage: s.buildNav(r, "compare")}
 	byKey := map[string]*comparable{}
 	var order []string
 	for _, src := range s.fleetSources() {

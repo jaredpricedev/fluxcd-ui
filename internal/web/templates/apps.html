@@ -1,23 +1,22 @@
 {{define "apps-page" -}}
 {{- template "page-shell-open" .}}
-  <main class="mx-auto max-w-screen-2xl space-y-5 px-4 py-6 sm:px-6">
+  <main id="main" tabindex="-1" class="mx-auto max-w-screen-2xl space-y-5 px-4 py-6 sm:px-6">
     <section class="flex flex-wrap items-end justify-between gap-4">
       <div>
-        <p class="eyebrow">Apps</p>
-        <h1 class="mt-1 text-2xl font-semibold tracking-tight">Everything you deploy, in every environment</h1>
-        <p class="mt-1 max-w-3xl text-sm text-slate-500 dark:text-slate-400">Kustomizations and HelmReleases grouped by app across management clusters, with the workload cluster each one lands on. Environment suffixes in names (<span class="font-mono">-prod</span>, <span class="font-mono">prod-euw1-</span>) are folded together.</p>
+        <h1 class="text-2xl font-semibold tracking-tight">Applications</h1>
+        <p class="mt-1 text-sm text-slate-500 dark:text-slate-400">Compare versions and health across management and workload clusters.</p>
       </div>
     </section>
 
     <form id="apps-filters" action="/apps" method="get" class="card flex flex-wrap items-center gap-3 p-3"
           hx-get="/apps" hx-target="#apps-results" hx-select="#apps-results" hx-select-oob="#apps-chips" hx-swap="outerHTML" hx-push-url="true"
-          hx-trigger="input changed delay:250ms from:#q, change" hx-disinherit="*">
+          hx-sync="this:replace" hx-trigger="input changed delay:250ms from:#q, change, submit" hx-disinherit="*">
       <label class="relative min-w-56 flex-1 sm:max-w-sm">
         <span class="sr-only">Search apps</span>
         <span class="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-slate-400">{{template "icon" "search"}}</span>
         <input id="q" name="q" type="search" value="{{.Query}}" placeholder="Search apps, versions, clusters…" autocomplete="off" spellcheck="false" class="input w-full pl-9" data-apps-q>
       </label>
-      <div id="apps-chips" class="flex flex-wrap items-center gap-1" role="radiogroup" aria-label="Health">
+      <div id="apps-chips" class="order-last flex w-full flex-wrap items-center gap-1 border-t border-slate-100 pt-3 dark:border-slate-800" role="radiogroup" aria-label="Health">
         {{- template "apps-chip" (chipData "health" "" "All" (index $.Counts "all") $.Health)}}
         {{- template "apps-chip" (chipData "health" "failing" "Failing" (index $.Counts "failing") $.Health)}}
         {{- template "apps-chip" (chipData "health" "progressing" "Progressing" (index $.Counts "progressing") $.Health)}}
@@ -25,7 +24,7 @@
         {{- template "apps-chip" (chipData "health" "inflight" "In flight" (index $.Counts "inflight") $.Health)}}
         {{- template "apps-chip" (chipData "health" "suspended" "Suspended" (index $.Counts "suspended") $.Health)}}
       </div>
-      <div class="ml-auto flex flex-wrap items-center gap-2">
+      <div class="ml-auto flex flex-wrap items-center gap-2 max-sm:ml-0">
         <label><span class="sr-only">Layer</span>
           <select name="layer" class="input py-1 text-xs">
             <option value="">Apps &amp; platform</option>
@@ -82,7 +81,7 @@
               </td>
               {{- range .Columns}}
               {{- $col := .}}
-              <td class="px-4 py-3">
+              <td class="px-4 py-3" data-environment="{{.Cluster.Name}}">
                 {{- if .Delivery}}
                 <p class="flex items-center gap-2" title="{{with .DeliverySource}}{{.}}: {{end}}{{len .Delivery}} delivery Kustomization{{if gt (len .Delivery) 1}}s{{end}}">
                   <span class="size-2 shrink-0 rounded-full {{dotClass .DeliveryHealth.Worst}}"></span>
@@ -123,7 +122,7 @@
             {{- else}}
             <tr><td colspan="99" class="px-4 py-14 text-center">
               <p class="text-sm font-medium">No apps match.</p>
-              <p class="mt-1 text-xs text-slate-500">Try clearing the search or filters.</p>
+              <p class="mt-1 text-xs text-slate-500"><a href="/apps" class="font-medium text-indigo-600 hover:underline dark:text-indigo-300">Clear search and filters</a></p>
             </td></tr>
             {{- end}}
           </tbody>
@@ -146,7 +145,7 @@
 {{define "app-page" -}}
 {{- template "page-shell-open" .}}
 {{- $a := .App}}
-  <main class="mx-auto max-w-screen-2xl space-y-6 px-4 py-6 sm:px-6">
+  <main id="main" tabindex="-1" class="mx-auto max-w-screen-2xl space-y-6 px-4 py-6 sm:px-6">
     <nav class="flex items-center gap-1.5 text-xs text-slate-500" aria-label="Breadcrumb">
       <a href="/apps" class="hover:text-indigo-600">Apps</a><span aria-hidden="true">/</span><span class="font-medium text-slate-700 dark:text-slate-300">{{$a.Key}}</span>
     </nav>

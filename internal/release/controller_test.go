@@ -293,11 +293,19 @@ func TestFreezeWindowScheduler(t *testing.T) {
 		t.Fatal("re-frozen after a manual unfreeze")
 	}
 	ws := svc.Windows(ctx)
-	if len(ws) != 2 || ws[0].Window.Name != "release-party" || !ws[0].Active || len(ws[0].Suppressed) != 1 {
+	// On weekends both windows may be active, ordered by start time.
+	if len(ws) != 2 {
 		t.Fatalf("windows = %+v", ws)
 	}
-	if ws[1].Window.Name != "weekend" || len(ws[1].Clusters) != 1 || ws[1].Clusters[0] != "staging" {
-		t.Fatalf("weekend window = %+v", ws[1])
+	party, weekend := ws[0], ws[1]
+	if party.Window.Name == "weekend" {
+		party, weekend = weekend, party
+	}
+	if party.Window.Name != "release-party" || !party.Active || len(party.Suppressed) != 1 || party.Suppressed[0] != "prod" {
+		t.Fatalf("windows = %+v", ws)
+	}
+	if weekend.Window.Name != "weekend" || len(weekend.Clusters) != 1 || weekend.Clusters[0] != "staging" {
+		t.Fatalf("weekend window = %+v", weekend)
 	}
 }
 

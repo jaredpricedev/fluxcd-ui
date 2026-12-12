@@ -1,0 +1,117 @@
+/* Keep navigation outside the scrollable panels and clear of the inspector. */
+@layer components {
+  body {
+    --rail: 13.5rem;
+    --bar: 4rem;
+  }
+  .app-header {
+    @apply sticky top-0 z-20 border-b border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900;
+  }
+  .app-header + main, #filters, #topbar {
+    max-width: 96rem;
+  }
+  #sidebar {
+    @apply fixed inset-y-0 left-0 z-20 flex flex-col text-slate-300;
+    width: var(--rail);
+    background: #101a30;
+  }
+  .brand {
+    @apply flex shrink-0 items-center gap-2 px-6 text-xl font-semibold tracking-tight text-white;
+    height: var(--bar);
+  }
+  .nav-section {
+    @apply mt-6 mb-2.5 px-3 text-[10.5px] font-semibold tracking-[.12em] text-slate-400 uppercase;
+  }
+  .navlink {
+    @apply mb-1 flex min-h-10 w-full items-center gap-3 rounded-lg px-3 text-[13.5px] font-medium transition-colors hover:bg-white/8 hover:text-white;
+    svg { @apply size-[18px] text-slate-400; }
+    &:hover svg { color: inherit; }
+    &[aria-current="page"] {
+      @apply bg-indigo-600 text-white;
+      svg { color: inherit; }
+    }
+    &[aria-current="true"] { @apply bg-white/10 text-white; }
+  }
+  .cluster-link { @apply min-h-9 gap-4 pl-[17px]; }
+  .sidebar-foot { @apply shrink-0 px-3 pb-5; }
+  .sidebar-foot kbd, #shortcuts kbd, .global-search kbd {
+    @apply rounded border border-current/25 px-1.5 py-0.5 font-sans text-[11px] leading-4;
+  }
+  #topbar {
+    @apply mx-auto flex items-center gap-3 px-4 sm:gap-5 sm:px-6;
+    height: var(--bar);
+  }
+  .tool {
+    @apply grid size-8 shrink-0 place-items-center rounded-lg text-slate-500 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white;
+    svg { @apply size-[18px]; }
+  }
+  #nav-toggle { @apply -mx-1.5; }
+  .global-search {
+    @apply ml-auto flex h-9 items-center gap-2.5 rounded-lg px-1 text-[13px] text-slate-500 transition-colors hover:text-slate-900 md:w-72 md:border md:border-slate-200 md:bg-slate-50 md:px-3 md:hover:border-slate-300 dark:text-slate-400 dark:hover:text-slate-200 dark:md:border-slate-700 dark:md:bg-slate-950/60;
+    kbd { @apply bg-white dark:bg-slate-900; }
+  }
+  .nav-backdrop { display: none; }
+  @media (width >= 64rem) {
+    body:not(.nav-collapsed) { padding-left: var(--rail); }
+    .nav-collapsed #sidebar { display: none; }
+  }
+  @media (width < 64rem) {
+    body { --bar: 3.5rem; }
+    body:not(.nav-open) #sidebar { display: none; }
+    .nav-open { overflow: hidden; }
+    .nav-open .nav-backdrop { @apply fixed inset-0 z-10 block bg-slate-950/50; }
+    #sidebar { width: min(18rem, 90vw); }
+    .app-header:has(#filters) { position: relative; }
+  }
+  @media (height < 40rem) {
+    #sidebar { overflow-y: auto; }
+    #sidebar > div { flex-shrink: 0; flex-basis: auto; }
+  }
+}
+
+/* On phones keep names and health together, with labels for stacked cells. */
+@layer utilities {
+  @media (width < 48rem) {
+    #apps-results table, #apps-results tbody, #apps-results tr, #apps-results td,
+    .resource-table, .resource-table tbody, .resource-table tr, .resource-table td {
+      display: block;
+      min-width: 0;
+      width: 100%;
+      max-width: none;
+    }
+    #apps-results thead, .resource-table thead { @apply sr-only; }
+    #apps-results [data-app] { padding-bottom: .5rem; }
+    #apps-results [data-app] td { @apply py-1.5; }
+    #apps-results [data-app] td:first-child { @apply pt-4 pb-3; }
+    #apps-results [data-environment] {
+      display: grid;
+      grid-template-columns: minmax(0, 30%) minmax(0, 1fr);
+      gap: 0 .5rem;
+    }
+    #apps-results [data-environment]::before {
+      content: attr(data-environment);
+      @apply row-span-5 text-xs font-medium wrap-anywhere text-slate-500;
+    }
+    #apps-results [data-app] td:last-child::before { content: "Changed "; }
+    #apps-filters select { max-width: 72vw; }
+    details[id^=section-] > summary { @apply flex-wrap gap-2 px-3 text-sm; }
+    .resource-table [data-inspect] { @apply relative px-3 py-2; }
+    .resource-table [data-inspect] td { @apply px-0 py-1; }
+    .resource-table [data-no-row-open]:is(td) { @apply absolute top-2 right-3 w-auto; }
+    .resource-table td:has([data-star]) > div {
+      @apply flex-wrap gap-1 pr-6 whitespace-normal;
+      span { overflow-wrap: anywhere; }
+    }
+    .resource-table [data-column] {
+      @apply text-xs;
+      > div { display: inline-flex; max-width: 100%; vertical-align: middle; }
+    }
+    .resource-table [data-column]::before {
+      content: attr(data-column) "  ";
+      @apply mr-1 font-sans text-xs text-slate-500;
+    }
+    .resource-table td:nth-last-child(3) { @apply truncate; }
+    .resource-table td:last-child { @apply text-xs; }
+    #topbar { gap: .65rem; }
+  }
+}

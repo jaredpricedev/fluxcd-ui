@@ -1,6 +1,20 @@
 {{define "icon" -}}
 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="size-4 shrink-0" aria-hidden="true">
 {{- if eq . "home"}}<path d="m3 10.5 9-7 9 7"/><path d="M5 9.5V20a1 1 0 0 0 1 1h4v-6h4v6h4a1 1 0 0 0 1-1V9.5"/>
+{{- else if eq . "dashboard"}}<rect x="3" y="3" width="7" height="10" rx="1.5"/><rect x="14" y="3" width="7" height="6" rx="1.5"/><rect x="3" y="17" width="7" height="4" rx="1.5"/><rect x="14" y="13" width="7" height="8" rx="1.5"/>
+{{- else if eq . "rocket"}}<path d="M9 15 6 12l6-6c3-3 6-3.5 9-3 0 4-1 7-3 9l-6 6zM6 12l-4-1 4-4h5m1 11 1 4 4-4v-5M7 17q-3 0-4 4 4-1 4-4Z"/><circle cx="15.5" cy="8.5" r="1.5"/>
+{{- else if eq . "compare"}}<circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="M6 8.5V18a2 2 0 0 0 2 2h3m-2.5-2.5L11 20l-2.5 2.5M18 15.5V6a2 2 0 0 0-2-2h-3m2.5 2.5L13 4l2.5-2.5"/>
+{{- else if eq . "cube"}}<path d="m12 2 9 5v10l-9 5-9-5V7ZM3 7l9 5 9-5m-9 5v10M7.5 4.5l9 5"/>
+{{- else if eq . "history"}}<path d="M3 12a9 9 0 1 1 2.5 6.2M3 5v7h6m3-5v5l3 2"/>
+{{- else if eq . "panel"}}<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/>
+{{- else if eq . "close"}}<path d="M6 6l12 12M6 18 18 6"/>
+{{- else if eq . "moon"}}<path d="M20.8 13.5A9 9 0 0 1 10.5 3.2a9 9 0 1 0 10.3 10.3Z"/>
+{{- else if eq . "sun"}}<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/>
+{{- else if eq . "flask"}}<path d="M9 3h6M10 3v7L4 20q0 1 1 1h14q1 0 1-1l-6-10V3M8 14h8"/>
+{{- else if eq . "keyboard"}}<rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 9h.1M10 9h.1M14 9h.1M18 9h.1M6 12h.1M10 12h.1M14 12h.1M18 12h.1M8 15h8"/>
+{{- else if eq . "network"}}<rect x="9" y="3" width="6" height="6" rx="1"/><rect x="2" y="15" width="6" height="6" rx="1"/><rect x="16" y="15" width="6" height="6" rx="1"/><path d="M12 9v3m-7 3v-3h14v3"/>
+{{- else if eq . "warning"}}<path d="M10.3 4a2 2 0 0 1 3.4 0l8 14a2 2 0 0 1-1.7 3H4a2 2 0 0 1-1.7-3zM12 9v4m0 4h.01"/>
+{{- else if eq . "refresh"}}<path d="M20 4v6h-6M4 20v-6h6M20 10a8 8 0 0 0-15-2m-1 6a8 8 0 0 0 15 2"/>
 {{- else if eq . "apps"}}<rect x="3.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.5"/>
 {{- else if eq . "releases"}}<path d="M4 7h11"/><path d="m12 4 3 3-3 3"/><path d="M20 17H9"/><path d="m12 14-3 3 3 3"/><circle cx="19" cy="7" r="1.5"/><circle cx="5" cy="17" r="1.5"/>
 {{- else if eq . "resources"}}<path d="M4 6h16"/><path d="M4 12h16"/><path d="M4 18h10"/>

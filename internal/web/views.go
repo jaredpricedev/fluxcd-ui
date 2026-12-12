@@ -52,7 +52,8 @@ type rescueActionsBackend interface {
 
 // navPage holds shared chrome data for every full-page view.
 type navPage struct {
-	ActiveNav    string // "overview", "topology", "promotions", "automation", "audit"
+	ActiveNav    string
+	Demo         bool
 	Version      string
 	User         string
 	UserRole     string
@@ -62,6 +63,22 @@ type navPage struct {
 	ClusterInfo  cluster.Info
 	Clusters     []cluster.Info
 	MultiCluster bool
+}
+
+func (p navPage) PageTitle() string {
+	return map[string]string{
+		"home": "Overview", "apps": "Applications", "promotions": "Releases",
+		"compare": "Compare", "resources": "Resources", "topology": "Topology",
+		"insights": "Insights", "automation": "Automation", "audit": "Audit log",
+	}[p.ActiveNav]
+}
+
+func (p navPage) FleetWide() bool {
+	switch p.ActiveNav {
+	case "home", "apps", "promotions", "compare", "insights":
+		return true
+	}
+	return false
 }
 
 func (s *Server) buildNav(r *http.Request, active string) navPage {
@@ -76,6 +93,7 @@ func (s *Server) buildNav(r *http.Request, active string) navPage {
 	}
 	np := navPage{
 		ActiveNav:  active,
+		Demo:       s.opts.Demo,
 		Version:    s.opts.Version,
 		User:       id.User,
 		UserRole:   role,
@@ -739,6 +757,9 @@ func (s *Server) handleAutomation(w http.ResponseWriter, r *http.Request) {
 	f := parseFilter(r)
 	for _, k := range flux.KindsByCategory(flux.CategoryAutomation, flux.CategoryNotifications, flux.CategoryOperator) {
 		sec, _ := s.loadSectionWith(r.Context(), be, k, f)
+		sec.Cluster = ap.Cluster
+		sec.Actions = false // The automation page has no bulk action bar.
+		sec.ClusterQS = s.clusterSuffix(ap.Cluster)
 		ap.Sections = append(ap.Sections, sec)
 	}
 	s.render(w, http.StatusOK, "automation-page", ap)

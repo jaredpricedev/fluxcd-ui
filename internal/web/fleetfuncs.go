@@ -2,9 +2,9 @@ package web
 
 import (
 	"html/template"
-	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // fleetFuncs are the template helpers of the fleet, apps and release views.
@@ -114,20 +114,8 @@ func fleetFuncs() template.FuncMap {
 			}
 			return "from-sky-500 to-indigo-500"
 		},
-		"greeting": func(t time.Time) string {
-			switch h := t.Hour(); {
-			case h < 5:
-				return "Working late"
-			case h < 12:
-				return "Good morning"
-			case h < 18:
-				return "Good afternoon"
-			}
-			return "Good evening"
-		},
-		"pctDash": func(p int) string { return strconv.Itoa(p) + " " + strconv.Itoa(100-p) },
 		"weekday": func(t time.Time) string { return t.Format("Mon") },
-		"first":   func(s string) string { return strings.ToUpper(s[:min(1, len(s))]) },
+		"first":   func(s string) string { _, size := utf8.DecodeRuneInString(s); return strings.ToUpper(s[:size]) },
 		"rest":    func(n, limit int) int { return max(0, n-limit) },
 		"chipData": func(name, value, label string, count int, selected string) filterChip {
 			return filterChip{Name: name, Value: value, Label: label, Count: count, Selected: selected}

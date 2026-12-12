@@ -73,6 +73,11 @@ type barSeg struct {
 	Class string
 }
 
+// Stroke reuses the bar colors on the health ring.
+func (b barSeg) Stroke() string {
+	return strings.ReplaceAll(b.Class, "fill-", "stroke-")
+}
+
 // Segments splits a 100-wide bar by state: failing first.
 func (h healthCounts) Segments() []barSeg {
 	t := float64(h.Total())
@@ -1044,16 +1049,17 @@ type cardAction struct {
 
 // attentionCard is one thing in the fleet that needs a person.
 type attentionCard struct {
-	Severity string // critical, warning, action, info
-	Icon     string
-	Title    string
-	Detail   string
-	Cluster  string
-	Where    string // the workload cluster or management cluster it affects
-	Since    time.Time
-	Impacts  []string // downstream objects failing because of it
-	Actions  []cardAction
-	rank     int
+	Severity     string // critical, warning, action, info
+	Icon         string
+	Title        string
+	ResourceKind string
+	Detail       string
+	Cluster      string
+	Where        string // the workload cluster or management cluster it affects
+	Since        time.Time
+	Impacts      []string // downstream objects failing because of it
+	Actions      []cardAction
+	rank         int
 }
 
 func severityRank(s string) int {
@@ -1238,6 +1244,22 @@ func (s *Server) failureCards(ctx context.Context, f *fleet) []attentionCard {
 				}
 			}
 		}
+		// Compress each chain before grouping. A dependsOn cycle has no
+		// natural root, so choose one member and keep diagnosis available.
+		resolved := map[string]bool{}
+		for _, fo := range all {
+			var path []*failing
+			at := fo
+			for !resolved[at.key] && at.root != at.key {
+				resolved[at.key] = true
+				path = append(path, at)
+				at = byKey[at.root]
+			}
+			root := at.root
+			for _, member := range path {
+				member.root = root
+			}
+		}
 		index := map[string]int{}
 		for _, fo := range all {
 			if fo.root != fo.key {
@@ -1247,7 +1269,7 @@ func (s *Server) failureCards(ctx context.Context, f *fleet) []attentionCard {
 			path := "/objects/" + fo.kind.ID + "/" + fo.row.Namespace + "/" + fo.row.Name
 			card := attentionCard{
 				Severity: "critical", Icon: "x", Cluster: src.Info.Name, Where: whereOf(f, src.Info.Name, fo.row),
-				Title:   fo.kind.GVK.Kind + " " + fo.row.Namespace + "/" + fo.row.Name,
+				Title: fo.row.Namespace + "/" + fo.row.Name, ResourceKind: fo.kind.GVK.Kind,
 				Detail:  cmp.Or(fo.row.Status.Message, fo.row.Status.Reason),
 				Since:   fo.row.Updated,
 				Actions: []cardAction{{Label: "Diagnose", URL: path + qs, Target: "#drawer", Primary: true}},
@@ -1261,9 +1283,6 @@ func (s *Server) failureCards(ctx context.Context, f *fleet) []attentionCard {
 		for _, fo := range all {
 			if fo.root == fo.key {
 				continue
-			}
-			for byKey[fo.root].root != fo.root { // follow to the top
-				fo.root = byKey[fo.root].root
 			}
 			if i, ok := index[fo.root]; ok {
 				cards[i].Impacts = append(cards[i].Impacts, fo.kind.GVK.Kind+" "+fo.row.Namespace+"/"+fo.row.Name)

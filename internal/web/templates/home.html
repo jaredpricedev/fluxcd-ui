@@ -1,16 +1,16 @@
 {{define "page-shell-open" -}}
 {{- template "page-head" .}}
 <body class="min-h-full bg-slate-50 text-slate-900 antialiased dark:bg-slate-950 dark:text-slate-100" hx-ext="sse" sse-connect="/events" data-cluster="{{.Cluster}}">
-  <div class="pointer-events-none fixed inset-x-0 top-0 -z-10 h-80 bg-gradient-to-b from-indigo-100/60 via-slate-50/0 to-transparent dark:from-indigo-500/10"></div>
-  <header class="sticky top-0 z-20 bg-white/80 backdrop-blur-md dark:bg-slate-950/80">
+  <header class="app-header">
     {{- template "topbar" .}}
   </header>
 {{- end}}
 
 {{define "home-page" -}}
 {{- template "page-shell-open" .}}
-  <main class="mx-auto max-w-screen-2xl px-4 py-6 sm:px-6">
-    <div id="home-body" hx-get="/fragments/home" hx-trigger="sse:changed throttle:3s, sse:events throttle:5s, every 30s, visible:refresh" data-poll-visible hx-swap="innerHTML" hx-disinherit="*">
+  <main id="main" tabindex="-1" class="mx-auto max-w-screen-2xl px-4 py-6 sm:px-6">
+    <p id="home-error" role="alert" class="mb-4 rounded-lg bg-red-50 p-3 text-sm text-red-700 dark:bg-red-950 dark:text-red-200" hidden>Refresh failed. Showing the last available fleet data.</p>
+    <div id="home-body" hx-get="/fragments/home" hx-trigger="sse:changed throttle:3s, sse:events throttle:5s, every 30s, visible:refresh" hx-sync="this:drop" data-poll-visible hx-swap="innerHTML" hx-disinherit="*">
       {{- template "home-body" .}}
     </div>
   </main>
@@ -19,194 +19,157 @@
 
 {{define "home-body" -}}
 {{- $f := .Fleet}}
-<section class="flex flex-wrap items-end justify-between gap-4">
+<section class="overview-title">
   <div>
-    <p class="eyebrow">Fleet overview</p>
-    <h1 class="mt-1 text-2xl font-semibold tracking-tight">{{greeting .Generated}}{{if .Needs}} — <span class="{{if .Critical}}text-red-600 dark:text-red-400{{else}}text-indigo-600 dark:text-indigo-400{{end}}">{{.Needs}} thing{{if gt .Needs 1}}s{{end}} need{{if eq .Needs 1}}s{{end}} you</span>{{else}} — <span class="text-emerald-600 dark:text-emerald-400">the fleet is healthy</span>{{end}}</h1>
-    <p class="mt-1 text-sm text-slate-500 dark:text-slate-400">
-      {{len $f.Clusters}} management cluster{{if ne (len $f.Clusters) 1}}s{{end}} running Flux ·
-      {{$f.Workloads}} workload cluster{{if ne $f.Workloads 1}}s{{end}} ·
-      {{$f.AppCount}} apps · {{$f.Objects}} Flux objects
-    </p>
+    <h1>Fleet overview</h1>
+    <p>{{len $f.Clusters}} management cluster{{if ne (len $f.Clusters) 1}}s{{end}} <span>·</span> {{$f.Workloads}} workload cluster{{if ne $f.Workloads 1}}s{{end}} <span>·</span> {{$f.Objects}} Flux objects</p>
   </div>
-  <div class="flex items-center gap-2">
-    <a href="/apps" class="btn">{{template "icon" "apps"}}All apps</a>
-    <a href="/promotions" class="btn btn-primary">{{template "icon" "releases"}}Releases</a>
+  <div class="flex items-center gap-2.5">
+    <button id="refresh-home" type="button" data-refresh-home class="btn" title="Last updated {{timestamp .Generated}}">{{template "icon" "refresh"}}Refresh</button>
+    <a href="/promotions" class="btn btn-primary">{{template "icon" "rocket"}}View releases</a>
   </div>
 </section>
 
-<!-- KPIs -->
-<section class="mt-5 grid grid-cols-2 gap-3 lg:grid-cols-5" aria-label="Key indicators">
-  <a href="/resources?status=failing" class="kpi group col-span-2 flex-row items-center lg:col-span-1">
-    <div class="flex flex-col justify-between gap-3 self-stretch">
-      <span class="eyebrow">Fleet health</span>
-      <div>
-        <div class="kpi-value">{{$f.Health.ReadyPct}}<span class="text-lg text-slate-400">%</span></div>
-        <p class="mt-1.5 text-xs text-slate-500">
-          {{- if $f.Health.Failed}}<span class="font-semibold text-red-600 dark:text-red-400">{{$f.Health.Failed}} failing</span>{{else}}<span class="text-emerald-600 dark:text-emerald-400">nothing failing</span>{{end}}
-          {{- if $f.Health.Progressing}} · {{$f.Health.Progressing}} progressing{{end}}
-          {{- if $f.Health.Suspended}} · {{$f.Health.Suspended}} suspended{{end}}
-        </p>
-      </div>
-    </div>
-    <svg viewBox="0 0 36 36" class="ml-auto size-20 -rotate-90" aria-hidden="true">
-      <circle cx="18" cy="18" r="15.9155" fill="none" stroke-width="3.2" class="stroke-slate-100 dark:stroke-slate-800"/>
-      <circle cx="18" cy="18" r="15.9155" fill="none" stroke-width="3.2" stroke-linecap="round" stroke-dasharray="{{pctDash $f.Health.ReadyPct}}" class="ring-progress {{if $f.Health.Failed}}stroke-amber-500{{else}}stroke-emerald-500{{end}}"/>
+<section class="metrics" aria-label="Key indicators">
+  <a href="{{if .FailureCluster}}/resources?cluster={{.FailureCluster}}&amp;status=failing{{else}}#fleet-map{{end}}" class="card metric">
+    <span class="metric-title"><span class="bg-emerald-500/10 text-emerald-600 dark:text-emerald-400">{{template "icon" "pulse"}}</span>Fleet health</span>
+    <strong>{{if $f.Health.Total}}{{$f.Health.ReadyPct}}%{{else}}—{{end}}</strong>
+    {{- if $f.Health.Total}}
+    <svg viewBox="0 0 40 40" class="metric-ring" role="img" aria-label="{{$f.Health.Ready}} of {{$f.Health.Total}} reporting objects ready">
+      {{- range $f.Health.Segments}}
+      <circle cx="20" cy="20" r="16" pathLength="100" fill="none" stroke-width="5" stroke-dasharray="{{.W}} 100" stroke-dashoffset="-{{.X}}" class="{{.Stroke}}"/>
+      {{- end}}
     </svg>
+    <p>{{if $f.Health.Failed}}<span class="text-red-600 dark:text-red-400">{{$f.Health.Failed}} failing</span>{{else}}{{$f.Health.Ready}} ready{{end}}{{if $f.Health.Progressing}} · {{$f.Health.Progressing}} progressing{{end}}{{if $f.Health.Suspended}} · {{$f.Health.Suspended}} suspended{{end}}</p>
+    {{- else}}<p>No health data</p>{{end}}
   </a>
-
-  <a href="/apps" class="kpi">
-    <span class="eyebrow">Apps</span>
-    <div>
-      <div class="kpi-value">{{$f.AppCount}}</div>
-      <p class="mt-1.5 text-xs text-slate-500">{{$f.Remote}} on workload clusters · {{$f.Local}} on mgmt</p>
-    </div>
-    {{- if $f.DriftCount}}<span class="chip absolute top-3 right-3 bg-violet-50 text-violet-700 ring-violet-200 dark:bg-violet-500/10 dark:text-violet-300 dark:ring-violet-500/30">{{$f.DriftCount}} drifting</span>{{end}}
+  <a href="/apps?layer=apps" class="card metric">
+    <span class="metric-title"><span class="bg-blue-500/10 text-blue-600 dark:text-blue-400">{{template "icon" "apps"}}</span>Applications</span>
+    <strong>{{$f.AppCount}}</strong>
+    <p>{{if $f.DriftCount}}<span class="text-violet-700 dark:text-violet-300">{{$f.DriftCount}} drifting</span> across clusters{{else if $f.AppCount}}Versions aligned{{else}}No applications{{end}}</p>
   </a>
-
-  <a href="/promotions" class="kpi">
-    <span class="eyebrow">Releases in flight</span>
-    <div>
-      <div class="kpi-value">{{.InFlight}}<span class="text-lg text-slate-400"> / {{.Lanes}}</span></div>
-      <p class="mt-1.5 text-xs text-slate-500">{{if .OpenReqs}}<span class="font-semibold text-amber-700 dark:text-amber-300">{{.OpenReqs}} awaiting approval</span>{{if .MyApprovals}} · {{.MyApprovals}} for you{{end}}{{else}}no approvals pending{{end}}</p>
-    </div>
-    {{- if .MyApprovals}}<span class="absolute top-3 right-3 flex size-2.5"><span class="absolute inline-flex size-full animate-ping rounded-full bg-amber-400 opacity-70"></span><span class="relative inline-flex size-2.5 rounded-full bg-amber-500"></span></span>{{end}}
+  <a href="/promotions" class="card metric">
+    <span class="metric-title"><span class="bg-violet-500/10 text-violet-600 dark:text-violet-400">{{template "icon" "rocket"}}</span>Releases in flight</span>
+    <strong>{{.InFlight}} <small>/ {{.Lanes}}</small></strong>
+    <p>{{if .OpenReqs}}{{.OpenReqs}} awaiting approval{{if .MyApprovals}} · {{.MyApprovals}} for you{{end}}{{else}}No approvals pending{{end}}</p>
   </a>
-
-  <a href="/insights" class="kpi">
-    <div class="flex items-start justify-between">
-      <span class="eyebrow">Deploys · 7 days</span>
-      <div class="flex h-8 items-end gap-0.5" aria-hidden="true">
-        {{- range .Spark}}
-        <svg viewBox="0 0 6 32" preserveAspectRatio="none" class="h-8 w-1.5" ><title>{{weekday .Day}}: {{.Total}}</title>
-          <rect x="0" y="{{.Y}}" width="6" height="{{.H}}" rx="1.5" class="{{if .Failed}}fill-red-400{{else if .Total}}fill-indigo-500{{else}}fill-slate-200 dark:fill-slate-700{{end}}"/>
-        </svg>
-        {{- end}}
-      </div>
-    </div>
-    <div>
-      <div class="kpi-value">{{.Deploys}}</div>
-      <p class="mt-1.5 text-xs text-slate-500">{{if .LeadTime}}lead time {{.LeadTime}}{{end}}{{if and .LeadTime .FailRate}} · {{end}}{{with .FailRate}}{{.}} failed{{end}}{{with .DORATier}} <span class="text-slate-400">({{.}})</span>{{end}}{{if not (or .LeadTime .FailRate)}}no deployments recorded{{end}}</p>
-    </div>
-  </a>
-
-  <a href="/promotions#freeze" class="kpi">
-    <span class="eyebrow">Change freeze</span>
-    <div>
-      {{- if .Freezes}}
-      <div class="kpi-value text-sky-600 dark:text-sky-300">❄ {{.Freezes}}</div>
-      <p class="mt-1.5 text-xs text-slate-500">cluster{{if gt .Freezes 1}}s{{end}} frozen now</p>
-      {{- else}}
-      <div class="kpi-value text-slate-400">None</div>
-      <p class="mt-1.5 truncate text-xs text-slate-500">{{with .NextWindow}}next: <span class="font-medium text-slate-700 dark:text-slate-300">{{.Window.Name}}</span> {{.Start.Local.Format "Mon Jan 2 15:04"}}{{else}}no windows scheduled{{end}}</p>
+  <a href="/insights?window=7d{{with .DORATier}}&amp;tier={{.}}{{end}}" class="card metric" title="Across all tiers{{with .DORATier}} · {{.}}{{end}}{{with .LeadTime}} · Lead time {{.}}{{end}}{{with .FailRate}} · {{.}} failed{{end}}">
+    <span class="metric-title"><span class="bg-orange-500/10 text-orange-600 dark:text-orange-400">{{template "icon" "insights"}}</span>Deployments</span>
+    <strong>{{if .Spark}}{{.Deploys}}{{else}}—{{end}}</strong>
+    <div class="metric-spark">
+      {{- range .Spark}}
+      <svg viewBox="0 0 6 32" preserveAspectRatio="none"><title>{{weekday .Day}} · {{.Total}} deployments · {{.Failed}} failed</title>
+        <rect x="0" y="{{.Y}}" width="6" height="{{.H}}" rx="1.5" class="{{if .Failed}}fill-red-400{{else if .Total}}fill-indigo-500{{else}}fill-slate-300 dark:fill-slate-700{{end}}"/>
+      </svg>
       {{- end}}
     </div>
+    <p>{{if .HistoryError}}History unavailable{{else if not .Spark}}History disabled{{else}}Last 7 days · {{.Failed}} failed{{end}}</p>
   </a>
 </section>
 
-<div class="mt-6 grid gap-6 xl:grid-cols-[minmax(0,1fr)_420px]">
-  <div class="min-w-0 space-y-6">
-    {{- template "fleet-map" $f}}
-    {{- template "release-flow" .}}
-  </div>
-  <aside class="min-w-0 space-y-6">
-    {{- template "attention-inbox" .}}
-    {{- template "activity-feed" .Activity}}
-  </aside>
+<div class="overview-grid">
+  {{template "fleet-map" $f}}
+  {{template "attention-inbox" .}}
+  {{template "release-flow" .}}
+  {{template "activity-feed" .Activity}}
+</div>
+<div class="mt-4 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
+  <span>Updated <time datetime="{{datetime .Generated}}" title="{{timestamp .Generated}}">{{ago .Generated}}</time> ago</span>
+  <a href="/promotions#freeze" class="inline-flex items-center gap-2 hover:underline">{{template "icon" "snow"}}{{.Freezes}} frozen cluster{{if ne .Freezes 1}}s{{end}}{{with .NextWindow}} · Next freeze {{.Window.Name}} on {{.Start.Format "Mon Jan 2 15:04 MST"}}{{end}}</a>
 </div>
 {{- end}}
 
 {{define "fleet-map" -}}
-<section class="card" aria-labelledby="fleet-map-title">
+<section class="card scroll-mt-20 overflow-hidden" id="fleet-map" aria-labelledby="fleet-map-title">
   <div class="card-head">
-    <div>
-      <h2 id="fleet-map-title" class="text-sm font-semibold">Fleet map</h2>
-      <p class="text-xs text-slate-500">Flux runs in each management cluster and deploys to its workload clusters through <span class="font-mono">spec.kubeConfig</span>.</p>
-    </div>
-    <div class="flex items-center gap-3 text-[11px] text-slate-500">
-      <span class="flex items-center gap-1"><span class="size-2 rounded-full bg-emerald-500"></span>Ready</span>
-      <span class="flex items-center gap-1"><span class="size-2 rounded-full bg-sky-500"></span>Progressing</span>
-      <span class="flex items-center gap-1"><span class="size-2 rounded-full bg-amber-400"></span>Suspended</span>
-      <span class="flex items-center gap-1"><span class="size-2 rounded-full bg-red-500"></span>Failing</span>
+    <h2 id="fleet-map-title">Fleet map</h2>
+    <div class="view-toggle" role="group" aria-label="Fleet view">
+      <button type="button" data-map-mode="map" aria-pressed="true">{{template "icon" "network"}}Map</button>
+      <button type="button" data-map-mode="list" aria-pressed="false">{{template "icon" "resources"}}List</button>
     </div>
   </div>
-  <div class="divide-y divide-slate-100 dark:divide-slate-800/80">
+  <div class="map-canvas">
+    <div class="map-labels"><span>Management</span><span>Workload clusters</span></div>
     {{- range .Clusters}}
     {{- $c := .}}
-    <div class="grid gap-4 p-4 lg:grid-cols-[15rem_minmax(0,1fr)]">
-      <!-- management cluster -->
-      <div class="relative">
-        <a href="/resources?cluster={{.Info.Name}}" class="group block rounded-xl border border-slate-200 bg-gradient-to-br from-white to-slate-50 p-3 transition hover:border-indigo-300 hover:shadow-sm dark:border-slate-700 dark:from-slate-900 dark:to-slate-900/40 dark:hover:border-indigo-500/50">
-          <div class="flex items-center gap-2">
-            <span class="grid size-8 place-items-center rounded-lg bg-gradient-to-br {{tierRing .Info.Tier}} text-white shadow-sm [&_svg]:size-4">{{template "icon" "hub"}}</span>
-            <div class="min-w-0">
-              <div class="flex items-center gap-1.5">
-                <span class="truncate font-semibold">{{.Info.Name}}</span>
-                <span class="rounded px-1 text-[10px] font-semibold uppercase ring-1 ring-inset {{tierClass .Info.Tier}}">{{.Info.Tier}}</span>
-              </div>
-              <p class="truncate text-[11px] text-slate-500">{{or .Info.DisplayName "management cluster"}}</p>
-            </div>
+    <div class="map-row">
+      <a href="/resources?cluster={{.Info.Name}}" class="map-node manager" title="{{.Info.DisplayName}} · {{.Sources}} sources{{with .FluxVersion}} · Flux {{.}}{{end}}">
+        <div class="flex items-center gap-2.5">
+          <svg viewBox="0 0 36 36" class="size-9 shrink-0" aria-hidden="true">
+            <path fill="#3874ed" d="M16 1.6q2-1 4 0l12 6q2 1 2 3v14q0 2-2 3l-12 7q-2 1-4 0l-12-7q-2-1-2-3v-14q0-2 2-3z"/>
+            <g fill="none" stroke="white" stroke-width="2" stroke-linecap="round">
+              <circle cx="18" cy="18" r="8.4"/><path d="M18 6v12l9.4-7.5M18 18l11.7 2.7M18 18l5.2 10.8M18 18l-5.2 10.8M18 18 6.3 20.7M18 18l-9.4-7.5"/>
+            </g>
+            <circle cx="18" cy="18" r="2.7" fill="white"/>
+          </svg>
+          <div class="min-w-0 flex-1">
+            <p class="node-title">{{.Info.Name}}</p>
+            <p class="node-meta">{{.Objects}} objects{{with .Controllers}} · {{$c.CtrlReady}}/{{len .}} controllers{{end}}</p>
           </div>
-          <div class="mt-3">{{template "health-bar" .Health}}</div>
-          <dl class="mt-2.5 grid grid-cols-3 gap-1 text-center">
-            <div><dt class="text-[10px] text-slate-400 uppercase">Objects</dt><dd class="text-sm font-semibold tabular-nums">{{.Objects}}</dd></div>
-            <div><dt class="text-[10px] text-slate-400 uppercase">Sources</dt><dd class="text-sm font-semibold tabular-nums">{{.Sources}}</dd></div>
-            <div><dt class="text-[10px] text-slate-400 uppercase">Failing</dt><dd class="text-sm font-semibold tabular-nums {{if .Health.Failed}}text-red-600 dark:text-red-400{{else}}text-slate-400{{end}}">{{.Health.Failed}}</dd></div>
-          </dl>
-          <div class="mt-2.5 flex flex-wrap items-center gap-1.5 text-[11px]">
-            {{- if not .Reachable}}<span class="chip bg-red-50 text-red-700 ring-red-200 dark:bg-red-500/10 dark:text-red-300 dark:ring-red-500/30">● unreachable</span>
-            {{- else}}<span class="chip bg-emerald-50 text-emerald-700 ring-emerald-200 dark:bg-emerald-500/10 dark:text-emerald-300 dark:ring-emerald-500/30">● connected</span>{{end}}
-            {{- with .FluxVersion}}<span class="chip chip-slate font-mono">flux {{.}}</span>{{end}}
-            {{- with .Controllers}}<span class="chip chip-slate">{{$c.CtrlReady}}/{{len .}} controllers</span>{{end}}
-            {{- if .Info.Freeze.Active}}<span class="chip bg-sky-50 text-sky-700 ring-sky-200 dark:bg-sky-500/10 dark:text-sky-300 dark:ring-sky-500/30" title="{{.Info.Freeze.Reason}}">❄ frozen</span>{{end}}
-          </div>
-        </a>
-        <!-- connector to the workload row -->
-        <span class="absolute top-1/2 -right-4 hidden h-px w-4 bg-slate-300 lg:block dark:bg-slate-700" aria-hidden="true"></span>
-      </div>
-
-      <!-- targets -->
-      <div class="relative grid content-start gap-3 sm:grid-cols-2 2xl:grid-cols-3 lg:border-l lg:border-dashed lg:border-slate-300 lg:pl-4 dark:lg:border-slate-700">
+          {{- if not .Reachable}}<span class="node-status text-red-600 dark:text-red-400">Offline</span>
+          {{- else if .Health.Failed}}<span class="node-status text-red-600 dark:text-red-400">{{.Health.Failed}} failing</span>
+          {{- else if .Info.Freeze.Active}}<span class="node-status text-sky-600 dark:text-sky-400">{{template "icon" "snow"}}Frozen</span>
+          {{- else if .Health.Progressing}}<span class="node-status text-sky-600 dark:text-sky-400">Progressing</span>
+          {{- else if .Health.Suspended}}<span class="node-status text-amber-700 dark:text-amber-400">Suspended</span>
+          {{- else if .Health.Ready}}<span class="node-status text-emerald-700 dark:text-emerald-400">Ready</span>{{end}}
+        </div>
+        {{template "health-bar" .Health}}
+      </a>
+      <div class="map-targets">
         {{- range .Targets}}
-        {{- if or .Apps (not .Local)}}
-        <div class="group/t relative rounded-xl border p-3 transition hover:shadow-sm {{if .Local}}border-dashed border-slate-300 bg-slate-50/60 dark:border-slate-700 dark:bg-slate-900/40{{else if .Health.Failed}}border-red-200 bg-red-50/30 dark:border-red-500/30 dark:bg-red-500/5{{else}}border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900{{end}}">
-          <span class="absolute top-1/2 -left-4 hidden h-px w-4 bg-slate-300 lg:block dark:bg-slate-700" aria-hidden="true"></span>
-          <div class="flex items-start justify-between gap-2">
-            <div class="flex min-w-0 items-center gap-2">
-              <span class="grid size-6 place-items-center rounded-md {{if .Local}}bg-slate-200/70 text-slate-600 dark:bg-slate-800 dark:text-slate-300{{else}}bg-indigo-50 text-indigo-600 dark:bg-indigo-500/15 dark:text-indigo-300{{end}} [&_svg]:size-3.5">{{if .Local}}{{template "icon" "server"}}{{else}}{{template "icon" "cloud"}}{{end}}</span>
-              <div class="min-w-0">
-                <p class="truncate text-sm font-semibold">{{if .Local}}In-cluster{{else}}{{.Name}}{{end}}</p>
-                <p class="truncate text-[11px] text-slate-500">{{if .Local}}apps on {{.Name}} itself{{else}}{{with .Region}}{{.}} · {{end}}<span class="font-mono" title="spec.kubeConfig.secretRef">{{.Key}}</span>{{end}}</p>
-              </div>
+        {{- if not .Local}}
+        <div class="target-branch">
+          <a href="/apps?target={{.Name}}" class="map-node workload" title="{{.Key}} · {{.Health.Ready}} ready · {{.Health.Failed}} failing · {{.Health.Suspended}} suspended">
+            <span class="cloud-icon">{{template "icon" "cloud"}}</span>
+            <div class="min-w-0 flex-1">
+              <p class="node-title">{{.Name}}</p>
+              <p class="node-meta">{{or .Region .Key}}</p>
             </div>
-            <div class="flex shrink-0 items-center gap-1">
-              {{- with .Connected}}<a href="/resources?cluster={{.}}" class="chip chip-slate hover:text-indigo-600" title="Also connected to fluxcd-ui">↗ open</a>{{end}}
-              <span class="text-xs font-semibold tabular-nums text-slate-500" title="{{.AppCount}} apps · {{len .Apps}} deployments">{{.AppCount}}</span>
-            </div>
-          </div>
-          <div class="mt-2.5">{{template "health-bar" .Health}}</div>
-          {{- if .Apps}}
-          <ul class="mt-2.5 space-y-1">
-            {{- range .Chips 4}}
-            <li>
-              <a href="{{.URL}}" class="flex w-full items-center gap-2 rounded-md px-1.5 py-0.5 text-left text-xs hover:bg-slate-100 dark:hover:bg-slate-800">
-                <span class="size-1.5 shrink-0 rounded-full {{dotClass .State}}"></span>
-                <span class="min-w-0 flex-1 truncate">{{.App}}{{if gt .Deps 1}}<span class="text-slate-400"> · {{.Deps}} releases</span>{{end}}</span>
-                <span class="shrink-0 font-mono text-[11px] text-slate-500">{{.Version}}</span>
-              </a>
-            </li>
-            {{- end}}
-          </ul>
-          {{- if gt (.More 4) 0}}<a href="/apps?target={{.Name}}" class="mt-1 inline-block px-1.5 text-[11px] font-medium text-indigo-600 hover:underline dark:text-indigo-400">+{{.More 4}} more →</a>{{end}}
-          {{- else}}
-          <p class="mt-2.5 text-xs text-slate-400">Declared, nothing deployed yet.</p>
-          {{- end}}
+            <span class="flex shrink-0 items-center gap-1.5 text-xs"><span class="size-2 rounded-full {{dotClass .Health.Worst}}"></span>{{.AppCount}} app{{if ne .AppCount 1}}s{{end}}</span>
+          </a>
         </div>
         {{- end}}
-        {{- else}}
-        <p class="text-sm text-slate-500">No Kustomizations or HelmReleases.</p>
+        {{- end}}
+        {{- if not .WorkloadCount}}
+        <div class="target-branch"><a class="map-node workload" href="/apps?target={{.Info.Name}}">{{template "icon" "server"}}In-cluster only</a></div>
         {{- end}}
       </div>
+    </div>
+    {{- else}}<p class="py-6 text-center text-sm">No clusters configured</p>{{end}}
+  </div>
+  <div class="map-key">
+    <span><i class="bg-emerald-500"></i>Ready</span>
+    <span><i class="bg-sky-500"></i>Progressing</span>
+    <span><i class="bg-amber-400"></i>Suspended</span>
+    <span><i class="bg-red-500"></i>Failing</span>
+  </div>
+  <div class="map-list" hidden>
+    {{- range .Clusters}}
+    <div class="border-b border-slate-200 p-4 last:border-none dark:border-slate-800">
+      <div class="flex flex-wrap items-center gap-2 text-xs">
+        <a href="/resources?cluster={{.Info.Name}}" class="text-sm font-semibold hover:underline">{{or .Info.DisplayName .Info.Name}}</a>
+        <span class="chip chip-slate">{{.Info.Tier}}</span>
+        <span>{{.Sources}} sources</span>
+        {{with .FluxVersion}}<span class="chip chip-slate">Flux {{.}}</span>{{end}}
+        {{if not .Reachable}}<span class="text-red-600">Unreachable</span>{{end}}
+        {{if .Info.Freeze.Active}}<a href="/promotions#freeze" class="text-sky-600 hover:underline">Frozen</a>{{end}}
+        {{if .Health.Failed}}<a class="text-red-600 hover:underline" href="/resources?cluster={{.Info.Name}}&amp;status=failing">{{.Health.Failed}} failing →</a>{{end}}
+      </div>
+      {{- range .Targets}}{{if or .Apps (not .Local)}}
+      <div class="mt-3 flex flex-wrap items-start gap-2 text-xs">
+        <div class="w-36">
+          <a href="/apps?target={{.Name}}" class="font-medium break-all hover:underline">{{if .Local}}In-cluster{{else}}{{.Name}}{{end}} ({{.AppCount}})</a>
+          {{with .Connected}}<a href="/resources?cluster={{.}}" class="text-indigo-600">↗ open</a>{{end}}
+          <p class="node-meta" title="{{.Key}}">{{.Region}}</p>
+        </div>
+        <div class="flex min-w-40 flex-1 flex-wrap gap-1.5">
+          {{- range .Chips 4}}
+          <a class="chip chip-slate max-w-full hover:underline" href="{{.URL}}"><span class="size-1.5 shrink-0 rounded-full {{dotClass .State}}"></span><span class="truncate">{{.App}} {{.Version}}</span></a>
+          {{- else}}No apps deployed{{end}}
+          {{if gt (.More 4) 0}}<a href="/apps?target={{.Name}}" class="text-indigo-600 hover:underline dark:text-indigo-400">+{{.More 4}} more</a>{{end}}
+        </div>
+      </div>
+      {{- end}}{{end}}
     </div>
     {{- end}}
   </div>
@@ -214,39 +177,43 @@
 {{- end}}
 
 {{define "attention-inbox" -}}
-<section class="card overflow-hidden" aria-labelledby="attention-title">
+<section class="card inbox overflow-hidden" aria-labelledby="attention-title">
   <div class="card-head">
-    <div class="flex items-center gap-2">
-      {{- if .Attention}}<span class="relative flex size-2.5">{{if .Critical}}<span class="absolute inline-flex size-full animate-ping rounded-full bg-red-400 opacity-60"></span>{{end}}<span class="relative inline-flex size-2.5 rounded-full {{if .Critical}}bg-red-500{{else}}bg-indigo-500{{end}}"></span></span>{{end}}
-      <h2 id="attention-title" class="text-sm font-semibold">Needs attention</h2>
-      <span class="chip chip-slate tabular-nums">{{len .Attention}}</span>
-    </div>
-    <a href="/topology?failing=1" class="text-xs font-medium text-slate-500 hover:text-indigo-600 dark:hover:text-indigo-400">Blast radius →</a>
+    <h2 id="attention-title">Needs attention <span class="count">{{len .Attention}}</span></h2>
+    {{- if .Attention}}
+    <select id="severity" aria-label="Filter by severity" class="input max-w-32 px-2 py-1 text-xs">
+      <option value="">All types</option>
+      <option value="critical">Failing</option>
+      <option value="action">Your move</option>
+      <option value="warning">Blocked</option>
+      <option value="info">Info</option>
+    </select>
+    {{- end}}
   </div>
   {{- if .Attention}}
-  <ul class="max-h-[34rem] divide-y divide-slate-100 overflow-y-auto dark:divide-slate-800/80">
+  <ul id="inbox-list" class="divide-y divide-slate-100 overflow-y-auto dark:divide-slate-800">
     {{- range .Attention}}
-    <li class="flex gap-3 px-4 py-3" data-severity="{{.Severity}}">
-      <span class="mt-0.5 grid size-7 shrink-0 place-items-center rounded-lg ring-1 ring-inset {{sevClass .Severity}}">{{template "icon" .Icon}}</span>
+    <li class="flex gap-3 px-5 py-4" data-severity="{{.Severity}}">
+      <span class="grid size-8 shrink-0 place-items-center rounded-lg {{sevClass .Severity}}">{{template "icon" .Icon}}</span>
       <div class="min-w-0 flex-1">
-        <div class="flex items-start justify-between gap-2">
-          <p class="text-sm leading-snug font-medium break-words">{{.Title}}</p>
-          {{- if not .Since.IsZero}}<time datetime="{{timestamp .Since}}" class="shrink-0 text-[11px] text-slate-400 tabular-nums">{{ago .Since}}</time>{{end}}
+        <div class="flex items-baseline justify-between gap-2">
+          <h3 class="text-sm leading-snug font-semibold wrap-anywhere">{{.Title}}</h3>
+          {{- if not .Since.IsZero}}<time datetime="{{datetime .Since}}" title="{{timestamp .Since}}" class="shrink-0 text-xs text-slate-500 tabular-nums">{{ago .Since}}</time>{{end}}
         </div>
-        <p class="mt-0.5 text-[11px] text-slate-500"><span class="font-medium uppercase tracking-wide">{{sevLabel .Severity}}</span>{{with .Where}} · {{.}}{{end}}{{if and .Cluster (ne .Cluster .Where)}} <span class="text-slate-400">via {{.Cluster}}</span>{{end}}</p>
-        {{- with .Detail}}<p class="mt-1 line-clamp-2 text-xs text-slate-600 dark:text-slate-400" title="{{.}}">{{.}}</p>{{end}}
-        {{- with .Impacts}}
-        <p class="mt-1.5 text-[11px] text-slate-500">Also failing because of it: {{range $i, $x := .}}{{if $i}}, {{end}}<span class="font-mono text-slate-700 dark:text-slate-300">{{$x}}</span>{{end}}</p>
+        <p class="mt-1 text-xs wrap-anywhere text-slate-500 dark:text-slate-400"><span class="sr-only">{{sevLabel .Severity}}</span>{{with .ResourceKind}}{{.}} · {{end}}{{.Where}}{{if and .Cluster (ne .Cluster .Where)}} via {{.Cluster}}{{end}}</p>
+        {{- with .Detail}}<p class="mt-2 line-clamp-2 text-[13px] leading-5 wrap-anywhere text-slate-600 dark:text-slate-300" title="{{.}}">{{.}}</p>{{end}}
+        {{- if .Impacts}}
+        <a href="/topology?failing=1&amp;cluster={{.Cluster}}" title="{{join .Impacts ", "}}" class="mt-1 inline-block text-xs font-medium text-red-600 hover:underline dark:text-red-400">{{len .Impacts}} downstream failure{{if ne (len .Impacts) 1}}s{{end}} →</a>
         {{- end}}
         {{- with .Actions}}
-        <div class="mt-2 flex flex-wrap items-center gap-1.5">
+        <div class="mt-2.5 flex flex-wrap items-center gap-2">
           {{- range .}}
           {{- if .Post}}
-          <button type="button" data-action hx-post="{{.URL}}" hx-swap="none" class="btn{{if .Primary}} btn-primary{{end}}">{{.Label}}</button>
+          <button type="button" data-action hx-post="{{.URL}}" hx-swap="none" class="btn">{{.Label}}</button>
           {{- else if .Target}}
-          <button type="button" hx-get="{{.URL}}" hx-target="{{.Target}}" hx-swap="innerHTML" class="btn{{if .Primary}} btn-primary{{end}}">{{.Label}}</button>
+          <button type="button" hx-get="{{.URL}}" hx-target="{{.Target}}" hx-swap="innerHTML" class="btn {{if .Primary}}diagnose{{end}}">{{.Label}}{{if .Primary}}{{template "icon" "arrow"}}{{end}}</button>
           {{- else}}
-          <a href="{{.URL}}" class="btn btn-ghost">{{.Label}} →</a>
+          <a href="{{.URL}}" class="btn">{{.Label}} →</a>
           {{- end}}
           {{- end}}
         </div>
@@ -255,6 +222,7 @@
     </li>
     {{- end}}
   </ul>
+  <p id="empty-inbox" class="p-8 text-center text-sm text-slate-500" hidden>No items of this type.</p>
   {{- else}}
   <div class="flex flex-col items-center gap-2 px-6 py-10 text-center">
     <span class="grid size-10 place-items-center rounded-full bg-emerald-50 text-emerald-600 dark:bg-emerald-500/10 dark:text-emerald-400 [&_svg]:size-5">{{template "icon" "check"}}</span>
@@ -268,8 +236,8 @@
 {{define "activity-feed" -}}
 <section class="card" aria-labelledby="activity-title">
   <div class="card-head">
-    <h2 id="activity-title" class="text-sm font-semibold">Activity</h2>
-    <a href="/audit" class="text-xs font-medium text-slate-500 hover:text-indigo-600 dark:hover:text-indigo-400">Audit trail →</a>
+    <h2 id="activity-title">Recent activity</h2>
+    <a href="/audit?all=1" class="text-xs font-medium text-slate-500 hover:text-indigo-600 dark:hover:text-indigo-400">Audit trail →</a>
   </div>
   {{- if .}}
   <ol class="relative px-4 py-3">
@@ -284,7 +252,7 @@
           {{- else}}
           <p class="min-w-0 truncate text-[13px] font-medium">{{.Title}}</p>
           {{- end}}
-          <time datetime="{{timestamp .Time}}" class="shrink-0 text-[11px] text-slate-400 tabular-nums">{{ago .Time}}</time>
+          <time datetime="{{datetime .Time}}" class="shrink-0 text-[11px] text-slate-400 tabular-nums">{{ago .Time}}</time>
         </div>
         <p class="truncate text-[11px] text-slate-500">{{with .By}}<span class="font-medium text-slate-600 dark:text-slate-300">{{.}}</span> · {{end}}{{.Detail}}</p>
       </div>
@@ -301,7 +269,7 @@
 <section class="card" aria-labelledby="flow-title">
   <div class="card-head">
     <div>
-      <h2 id="flow-title" class="text-sm font-semibold">Release flow</h2>
+      <h2 id="flow-title">Release flow</h2>
       <p class="text-xs text-slate-500">Versions moving between environments right now.</p>
     </div>
     <a href="/promotions" class="text-xs font-medium text-indigo-600 hover:underline dark:text-indigo-400">All {{.Lanes}} releases →</a>
