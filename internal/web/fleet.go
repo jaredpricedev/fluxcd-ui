@@ -25,9 +25,20 @@ import (
 // itself. This file gathers every configured cluster's Flux objects into
 // that shape: management cluster → workload clusters → apps.
 
-// healthCounts tallies object states.
+// healthCounts tallies object states. Held counts sources suspended only
+// because a freeze gate holds them, on a Ready artifact: healthy, and
+// counted as such, not as suspended.
 type healthCounts struct {
-	Ready, Failed, Progressing, Suspended, Other int
+	Ready, Held, Failed, Progressing, Suspended, Other int
+}
+
+// addRow tallies a row: a source the gate holds (flux.Row.GateHeld) is Held.
+func (h *healthCounts) addRow(row flux.Row) {
+	if row.GateHeld {
+		h.Held++
+		return
+	}
+	h.add(row.Status.State)
 }
 
 func (h *healthCounts) add(st flux.State) {
@@ -47,6 +58,7 @@ func (h *healthCounts) add(st flux.State) {
 
 func (h *healthCounts) merge(o healthCounts) {
 	h.Ready += o.Ready
+	h.Held += o.Held
 	h.Failed += o.Failed
 	h.Progressing += o.Progressing
 	h.Suspended += o.Suspended
@@ -54,7 +66,7 @@ func (h *healthCounts) merge(o healthCounts) {
 }
 
 func (h healthCounts) Total() int {
-	return h.Ready + h.Failed + h.Progressing + h.Suspended + h.Other
+	return h.Ready + h.Held + h.Failed + h.Progressing + h.Suspended + h.Other
 }
 
 // Pct is the share of the total in one state, as a CSS width percentage.
@@ -94,7 +106,7 @@ func (h healthCounts) Segments() []barSeg {
 		{h.Progressing, "fill-sky-500"},
 		{h.Suspended, "fill-amber-400"},
 		{h.Other, "fill-slate-300 dark:fill-slate-600"},
-		{h.Ready, "fill-emerald-500"},
+		{h.Ready + h.Held, "fill-emerald-500"},
 	} {
 		if p.n == 0 {
 			continue
@@ -111,7 +123,7 @@ func (h healthCounts) ReadyPct() int {
 	if h.Total() == 0 {
 		return 100
 	}
-	return h.Ready * 100 / h.Total()
+	return (h.Ready + h.Held) * 100 / h.Total()
 }
 
 // Worst is the state that most needs a look.
@@ -123,7 +135,7 @@ func (h healthCounts) Worst() flux.State {
 		return flux.StateProgressing
 	case h.Suspended > 0:
 		return flux.StateSuspended
-	case h.Ready > 0:
+	case h.Ready > 0, h.Held > 0:
 		return flux.StateReady
 	}
 	return flux.StateUnknown
@@ -592,7 +604,7 @@ func (s *Server) buildFleetOpts(ctx context.Context, withControllers bool) *flee
 			for _, row := range rows {
 				fc.Objects++
 				if row.Status.State != flux.StateStatic && row.Status.State != flux.StateUnknown {
-					fc.Health.add(row.Status.State)
+					fc.Health.addRow(row)
 				}
 				switch k.ID {
 				case "kustomizations", "helmreleases":

@@ -190,6 +190,16 @@ func (h *History) FirstSeen(ctx context.Context, obj, version string) time.Time 
 	return doc[obj][version]
 }
 
+// Observed returns when each version of each object ("version@digest" when
+// the digest is known) was first seen, by object and version.
+func (h *History) Observed(ctx context.Context) map[string]map[string]time.Time {
+	var doc versionsDoc
+	if _, err := state.GetJSON(ctx, h.st, versionsKey, &doc); err != nil {
+		return nil
+	}
+	return doc
+}
+
 // labelOf is the label to record for a version: "" when it is the version.
 func labelOf(version, label string) string {
 	if label == version {

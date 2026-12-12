@@ -101,7 +101,7 @@ const (
 // GateHoldAnnotation marks an OCIRepository managed by a freeze-gate pipeline
 // stage. Separate from FreezeAnnotation so cluster freezes and gate holds never
 // interfere with each other.
-const GateHoldAnnotation = "fluxcd-ui.jaredpricedev.io/gate-hold"
+const GateHoldAnnotation = flux.GateHoldAnnotation
 
 // Gate hold state machine values stored in GateHoldAnnotation.
 const (
@@ -124,26 +124,31 @@ type GateHoldState struct {
 	StartedAt      time.Time `json:"startedAt,omitzero"`
 	Deadline       time.Time `json:"deadline,omitzero"`
 	By             string    `json:"by,omitempty"`
+	// ReleasePin: the release pinned spec.ref.digest to TargetDigest, so
+	// re-holding removes the pin. A rollback's pin, which stays until the
+	// next release, is not one.
+	ReleasePin bool `json:"releasePin,omitempty"`
 }
 
 // OCIRepoInfo is a snapshot of an OCIRepository used by freeze-gate pipelines.
 type OCIRepoInfo struct {
-	Namespace        string
-	Name             string
-	URL              string
-	Tag              string
-	Suspended        bool
-	Version          string
-	Digest           string
-	LastUpdateTime   time.Time
-	RevisionMeta     string // org.opencontainers.image.revision when present
-	CreatedMeta      string // org.opencontainers.image.created when present
-	GateHold         *GateHoldState
-	Annotations      map[string]string
-	Labels           map[string]string
-	SuspendOwner     string // non-empty if a controller's managedFields owns spec.suspend
+	Namespace      string
+	Name           string
+	URL            string
+	Tag            string
+	Suspended      bool
+	Version        string
+	Digest         string
+	LastUpdateTime time.Time
+	RevisionMeta   string // org.opencontainers.image.revision when present
+	CreatedMeta    string // org.opencontainers.image.created when present
+	GateHold       *GateHoldState
+	Annotations    map[string]string
+	Labels         map[string]string
+	SuspendOwner   string // non-empty if a controller's managedFields owns spec.suspend
 	// PinnedDigest is spec.ref.digest: a freeze-gate rollback pins the
-	// build that ran before a failed one, as its tag names the failed one.
+	// build that ran before a failed one, as its tag names the failed one,
+	// and a release pins the build it fetches until it holds again.
 	PinnedDigest string
 }
 
@@ -165,6 +170,22 @@ func ParseGateHold(annotations map[string]string) *GateHoldState {
 // spec.suspend in a single merge patch. Passing st == nil removes the
 // annotation.
 func (s *Store) SetGateHold(ctx context.Context, namespace, name string, st *GateHoldState, suspend bool) error {
+	return s.setGateHold(ctx, namespace, name, st, map[string]any{"suspend": suspend})
+}
+
+// SetGateHoldPinned is SetGateHold that also sets spec.ref.digest (see
+// PinOCIDigest; "" removes the pin) in the same patch: a release fetches
+// the pinned build from the moment the source resumes, and a re-hold
+// follows the tag again from the moment it suspends.
+func (s *Store) SetGateHoldPinned(ctx context.Context, namespace, name string, st *GateHoldState, suspend bool, digest string) error {
+	var d any
+	if digest != "" {
+		d = digest
+	}
+	return s.setGateHold(ctx, namespace, name, st, map[string]any{"suspend": suspend, "ref": map[string]any{"digest": d}})
+}
+
+func (s *Store) setGateHold(ctx context.Context, namespace, name string, st *GateHoldState, spec map[string]any) error {
 	var ann any
 	if st != nil {
 		raw, err := json.Marshal(st)
@@ -175,7 +196,7 @@ func (s *Store) SetGateHold(ctx context.Context, namespace, name string, st *Gat
 	}
 	patch, err := json.Marshal(map[string]any{
 		"metadata": map[string]any{"annotations": map[string]any{GateHoldAnnotation: ann}},
-		"spec":     map[string]any{"suspend": suspend},
+		"spec":     spec,
 	})
 	if err != nil {
 		return err

@@ -36,6 +36,9 @@ type kmbldrGate struct {
 	mu              sync.Mutex
 	regDigest       string
 	regCommit       string
+	// envRevisions stamps each build's revision with its environment's
+	// version as well as the commit ("2.0.0-dev1@sha1:<commit>").
+	envRevisions bool
 }
 
 func newKmbldrGate(t *testing.T, approval bool) *kmbldrGate {
@@ -93,8 +96,12 @@ func newKmbldrGate(t *testing.T, approval bool) *kmbldrGate {
 // the primary's new build at once; the backup has pulled it when pull is set.
 func (k *kmbldrGate) push(ctx context.Context, t *testing.T, commit string, pull bool) {
 	t.Helper()
+	regRev, backupRev := commit, commit
+	if k.envRevisions {
+		regRev, backupRev = "2.0.0-dev1@sha1:"+commit, "2.0.0-dev2@sha1:"+commit
+	}
 	k.mu.Lock()
-	k.regDigest, k.regCommit = "sha256:dev1-"+commit, commit
+	k.regDigest, k.regCommit = "sha256:dev1-"+commit, regRev
 	k.mu.Unlock()
 	k.svc.InvalidateHeadCache()
 	if !pull {
@@ -104,7 +111,7 @@ func (k *kmbldrGate) push(ctx context.Context, t *testing.T, commit string, pull
 	_ = k.backup.client.Get(ctx, client.ObjectKey{Namespace: "flux-system", Name: "payments-2.0.0-dev2"}, oci)
 	oci.Status.Artifact = &fluxmeta.Artifact{
 		Revision: "2.0.0-dev2@sha256:dev2-" + commit, LastUpdateTime: metav1.NewTime(*k.now),
-		Metadata: map[string]string{"org.opencontainers.image.revision": commit},
+		Metadata: map[string]string{"org.opencontainers.image.revision": backupRev},
 	}
 	if err := k.backup.client.Update(ctx, oci); err != nil {
 		t.Fatal(err)
@@ -192,6 +199,28 @@ func TestFreezeGateDialogJudgesLikeTheController(t *testing.T) {
 	}
 }
 
+// A build system that stamps the environment's version into
+// org.opencontainers.image.revision gives the two builds of one commit
+// different revisions; the gate correlates the commit alone.
+func TestFreezeGateCorrelatesCommitNotVersion(t *testing.T) {
+	ctx := t.Context()
+	k := newKmbldrGate(t, false)
+	k.envRevisions = true
+
+	*k.now = k.now.Add(time.Minute)
+	k.push(ctx, t, "c2", true)
+	if _, g := k.gate(ctx, t); g.Unproven != "" || !strings.Contains(g.Proof, "same commit") {
+		t.Fatalf("one commit, two versions: unproven=%q proof=%q", g.Unproven, g.Proof)
+	}
+
+	// A different commit still waits for the backup.
+	*k.now = k.now.Add(time.Minute)
+	k.push(ctx, t, "c3", false)
+	if _, g := k.gate(ctx, t); !strings.Contains(g.Unproven, "waiting for backup: primary commit 2.0.0-dev1@c3 differs from backup commit 2.0.0-dev2@c2") {
+		t.Fatalf("different commits: unproven=%q proof=%q", g.Unproven, g.Proof)
+	}
+}
+
 // Asking the dialog writes nothing: what the controller records (when it
 // first saw a build) stays the controller's.
 func TestFreezeGateDialogRecordsNothing(t *testing.T) {
@@ -246,6 +275,132 @@ func TestFreezeGateApprovedReleaseWaitsForProof(t *testing.T) {
 	info, _ := k.primary.store.OCIRepo(ctx, "flux-system", "payments-2.0.0-dev1")
 	if got.Status != release.RequestExecuted || info.GateHold == nil || info.GateHold.State != store.GateStateReleasing {
 		t.Fatalf("proven and soaked, approved release not made: status %s result %q hold %+v", got.Status, got.Result, info.GateHold)
+	}
+}
+
+// A request made while nothing waits for the primary (its tag holds the
+// build it runs) releases nothing once approved, nor with break-glass: it
+// would only fetch the same build again and verify a build that never
+// changed.
+func TestFreezeGateApprovedRequestWithNothingToRelease(t *testing.T) {
+	ctx := t.Context()
+	k := newKmbldrGate(t, true)
+	plan, g := k.gate(ctx, t)
+	if !g.NothingToRelease() || !g.Ready() {
+		t.Fatalf("up to date and soaked: nothing to release %v, ready %v", g.NothingToRelease(), g.Ready())
+	}
+	req, _, err := k.svc.Request(ctx, plan, release.ModeFreezeGate, g, authz.Identity{User: "dev"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const why = "nothing to release: primary already runs the build its tag holds"
+	if wait, blocked := k.svc.ApprovalOutlook(ctx, req); wait != "" || blocked != why {
+		t.Fatalf("outlook: wait %q blocked %q", wait, blocked)
+	}
+	got, msg, err := k.svc.Approve(ctx, req.ID, authz.Identity{User: "lead"}, "ok")
+	if err != nil || got.Status != release.RequestExecuted || got.Result != why || !strings.Contains(msg, why) {
+		t.Fatalf("approved: status %s result %q msg %q err %v", got.Status, got.Result, msg, err)
+	}
+	if info, _ := k.primary.store.OCIRepo(ctx, "flux-system", "payments-2.0.0-dev1"); !info.Suspended || info.GateHold == nil || info.GateHold.State != store.GateStateHeld {
+		t.Fatalf("released with nothing to release: %+v", info.GateHold)
+	}
+	if rs, _ := k.svc.Rollouts.List(ctx); len(rs) != 0 {
+		t.Fatalf("a verification of nothing started: %+v", rs)
+	}
+}
+
+// A release verifies the primary's own build, under the primary's own tag,
+// whatever the backup runs. When it fetches nothing (here, nothing was
+// waiting) its verification ends with the fetch, without failing or
+// blocking a build that never changed.
+func TestFreezeGateReleaseVerifiesThePrimarysBuild(t *testing.T) {
+	ctx := t.Context()
+	k := newKmbldrGate(t, false)
+	plan, _ := k.gate(ctx, t)
+	if plan.PendingDigest != "" || plan.FromVersion != "2.0.0-dev2" {
+		t.Fatalf("plan: pending %q from %q", plan.PendingDigest, plan.FromVersion)
+	}
+	if _, err := k.svc.Exec.Execute(ctx, plan, release.ModeFreezeGate, "ada", false); err != nil {
+		t.Fatal(err)
+	}
+	d := k.svc.Promoted(ctx, plan, release.ModeFreezeGate, release.TriggerManual, "ada")
+	rs, _ := k.svc.Rollouts.List(ctx)
+	if d.Version != "2.0.0-dev1" || d.Digest != "" || len(rs) != 1 || rs[0].Version != "2.0.0-dev1" || rs[0].Digest != "" || rs[0].Shown() != "2.0.0-dev1" {
+		t.Fatalf("deployment %s %q, rollouts %+v: want the primary's 2.0.0-dev1", d.Version, d.Digest, rs)
+	}
+
+	*k.now = k.now.Add(3 * time.Minute) // past the fetch timeout
+	k.svc.Reconcile(ctx)
+	rs, _ = k.svc.Rollouts.List(ctx)
+	if len(rs) != 1 || rs[0].Phase != release.PhaseSuperseded || !strings.Contains(rs[0].Message, "fetch timed out: primary pulled no new build") {
+		t.Fatalf("rollout after the fetch timed out: %+v", rs)
+	}
+	if blocked, _ := k.svc.Rollouts.Blocked(ctx); len(blocked) != 0 {
+		t.Fatalf("blocked: %+v", blocked)
+	}
+	*k.now = k.now.Add(15 * time.Minute) // past the verification timeout
+	k.svc.Reconcile(ctx)
+	if blocked, _ := k.svc.Rollouts.Blocked(ctx); len(blocked) != 0 {
+		t.Fatalf("blocked later: %+v", blocked)
+	}
+	if info, _ := k.primary.store.OCIRepo(ctx, "flux-system", "payments-2.0.0-dev1"); !info.Suspended || info.GateHold.State != store.GateStateHeld {
+		t.Fatalf("not re-held: %+v", info.GateHold)
+	}
+}
+
+// A release pins the build the backup proved: a tag overwritten during the
+// fetch window cannot slip an unproven build through. The re-hold removes
+// the pin, so the source follows its tag again.
+func TestFreezeGateReleasePinsProvenDigest(t *testing.T) {
+	ctx := t.Context()
+	k := newKmbldrGate(t, false)
+	*k.now = k.now.Add(time.Minute)
+	k.push(ctx, t, "c2", true)
+	*k.now = k.now.Add(31 * time.Minute)
+	plan, g := k.gate(ctx, t)
+	if !g.Ready() || plan.PendingDigest != "sha256:dev1-c2" {
+		t.Fatalf("not ready to release c2: pending %q blocker %q", plan.PendingDigest, g.Blocker(plan.FromVersion, plan.FromLabel, plan.FromCluster))
+	}
+	if _, err := k.svc.Exec.Execute(ctx, plan, release.ModeFreezeGate, "ada", false); err != nil {
+		t.Fatal(err)
+	}
+	k.svc.Promoted(ctx, plan, release.ModeFreezeGate, release.TriggerManual, "ada")
+	primaryOCI := func() *sourcev1.OCIRepository {
+		t.Helper()
+		o := &sourcev1.OCIRepository{}
+		if err := k.primary.client.Get(ctx, client.ObjectKey{Namespace: "flux-system", Name: "payments-2.0.0-dev1"}, o); err != nil {
+			t.Fatal(err)
+		}
+		return o
+	}
+	if o := primaryOCI(); o.Spec.Suspend || o.Spec.Reference.Digest != "sha256:dev1-c2" || o.Spec.Reference.Tag != "2.0.0-dev1" {
+		t.Fatalf("releasing: suspended %v ref %+v; want c2 pinned under its tag, resumed", o.Spec.Suspend, o.Spec.Reference)
+	}
+
+	// kmbldr overwrites the tag with c3 during the fetch window;
+	// source-controller pulls the pinned c2 all the same.
+	k.push(ctx, t, "c3", false)
+	o := primaryOCI()
+	o.Status.Artifact = &fluxmeta.Artifact{Revision: "sha256:dev1-c2", Digest: "sha256:dev1-c2", LastUpdateTime: metav1.NewTime(*k.now),
+		Metadata: map[string]string{"org.opencontainers.image.revision": "c2"}}
+	if err := k.primary.client.Update(ctx, o); err != nil {
+		t.Fatal(err)
+	}
+	k.svc.Reconcile(ctx)
+	o = primaryOCI()
+	if !o.Spec.Suspend || o.Spec.Reference.Digest != "" || o.Spec.Reference.Tag != "2.0.0-dev1" {
+		t.Fatalf("re-held: suspended %v ref %+v; want held, following the tag", o.Spec.Suspend, o.Spec.Reference)
+	}
+	for _, e := range k.svc.Audit.List("primary", 10) {
+		if e.Action == "gate-drift" {
+			t.Fatalf("drift with the build pinned: %+v", e)
+		}
+	}
+	if rs, _ := k.svc.Rollouts.List(ctx); len(rs) != 1 || rs[0].Digest != "sha256:dev1-c2" {
+		t.Fatalf("rollouts: %+v; want one verifying c2", rs)
+	}
+	if ds, _ := k.svc.History.List(ctx); len(ds) != 1 || ds[0].Digest != "sha256:dev1-c2" || ds[0].Version != "2.0.0-dev1" {
+		t.Fatalf("deployments: %+v; want 2.0.0-dev1 at c2", ds)
 	}
 }
 

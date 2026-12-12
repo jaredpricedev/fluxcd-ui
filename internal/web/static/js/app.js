@@ -263,6 +263,14 @@
     selectedRows.clear();
     checked.forEach(el => selectedRows.add(el.value));
     count.textContent = String(checked.length);
+    // Resuming a source a freeze gate holds would defeat the gate: the
+    // server refuses it, so the bar does not offer it.
+    const resume = bar.querySelector('[data-bulk-action="resume"]');
+    if (resume) {
+      const held = Array.from(checked).some((el) => el.hasAttribute('data-gate-hold'));
+      resume.disabled = held;
+      resume.title = held ? 'A selected source is held by a freeze gate: use Release gate on Releases' : '';
+    }
     if (checked.length > 0) {
       bar.classList.remove('hidden');
       bar.classList.add('flex');
@@ -962,12 +970,27 @@
     }
   });
 
+  // The release timeline marks the app its inspector shows.
+  const syncTimeline = () => {
+    const lane = document.getElementById('release-inspector')?.dataset.lane;
+    document.querySelectorAll('[data-tl-app]').forEach((el) => el.toggleAttribute('data-selected', el.dataset.tlApp === lane));
+  };
+  syncTimeline();
+  document.addEventListener('htmx:oobAfterSwap', syncTimeline);
+  // The timeline's refresh brings the inspector with it: keep it on the
+  // app someone picked.
+  document.addEventListener('htmx:configRequest', (e) => {
+    const lane = document.getElementById('release-inspector')?.dataset.lane;
+    if (e.detail.elt.id === 'promotions-live' && lane) e.detail.parameters.lane = lane;
+  });
+
   document.addEventListener('htmx:afterSwap', e => {
     if (e.detail.target?.id?.startsWith('rows-') && selectedRows.size) {
       document.querySelectorAll('[data-bulk-item]').forEach(el => { el.checked = selectedRows.has(el.value); });
     }
     renderWatchlist();
     syncBulkBar();
+    syncTimeline();
   });
 
   // Toasts disappear on their own; errors stay longer.

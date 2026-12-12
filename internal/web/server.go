@@ -182,6 +182,7 @@ func New(backend Backend, broker *store.Broker, opts Options, log *slog.Logger) 
 	s.mux.HandleFunc("GET /topology", s.handleTopology)
 	s.mux.HandleFunc("GET /promotions", s.handlePromotions)
 	s.mux.HandleFunc("GET /fragments/promotions", s.handlePromotionsFragment)
+	s.mux.HandleFunc("GET /fragments/releases/inspect", s.handleReleaseInspector)
 	s.mux.HandleFunc("POST /demo/push", s.handleDemoPush)
 	s.mux.HandleFunc("GET /promotions/preview", s.handlePromotePreview)
 	s.mux.HandleFunc("POST /promotions/execute", s.handlePromoteExecute)
@@ -516,6 +517,12 @@ func (s *Server) handleObject(w http.ResponseWriter, r *http.Request) {
 		if db, ok := be.(diagnosticBackend); ok {
 			d.Diagnosis = db.Diagnose(r.Context(), k, d.Namespace, d.Name)
 		}
+		if detail.GateHold != "" {
+			// Offer Resume on a hold no freeze-gate stage governs any more.
+			if _, ok := s.gatePipeline(r.Context(), k, store.ObjectRef{Kind: k.GVK.Kind, Namespace: d.Namespace, Name: d.Name}, clusterName); !ok {
+				detail.GateHold = ""
+			}
+		}
 		d.Detail = detail
 		d.Events = be.Events(r.Context(), be.Related(r.Context(), k, d.Namespace, d.Name)...)
 		d.Browse = s.opts.ArtifactBrowser && detail.HasArtifact
@@ -592,7 +599,10 @@ func (s *Server) handleAction(w http.ResponseWriter, r *http.Request) {
 	switch action {
 	case "suspend", "resume":
 		suspend := action == "suspend"
-		if err = s.authorize(ctx, id, authz.VerbSuspend, ref); err == nil {
+		if err = s.authorize(ctx, id, authz.VerbSuspend, ref); err == nil && !suspend {
+			err = s.gateHeld(ctx, be, k, ref, info.Name)
+		}
+		if err == nil {
 			err = be.SetSuspended(ctx, k, ref.Namespace, ref.Name, suspend)
 		}
 		if suspend {
@@ -643,7 +653,7 @@ func (s *Server) handleAction(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		log.Warn("action failed", "err", err)
 		st := audit.StatusError
-		if errors.As(err, &deniedError{}) {
+		if errors.As(err, &deniedError{}) || errors.As(err, &gateHeldError{}) {
 			st = audit.StatusDenied
 		}
 		s.recordAudit(r, info.Name, action, ref.String(), "", st, err)
@@ -665,6 +675,53 @@ func (e deniedError) Error() string {
 	return fmt.Sprintf("%s is not allowed to %s %s (needs the %q verb on %s)", cmp.Or(e.user, "anonymous"), e.verb, e.ref, e.verb, e.ref.GroupResource())
 }
 
+// gateHeldError refuses to resume a source a freeze gate holds (or is
+// releasing for one fetch): the gate would hold it again, after letting
+// through a build its backup may not have proven.
+type gateHeldError struct{ pipeline string }
+
+func (e gateHeldError) Error() string {
+	if e.pipeline == "" {
+		return "held by a freeze gate: use Release gate on Releases"
+	}
+	return "held by the freeze gate of pipeline " + e.pipeline + ": use Release gate on Releases"
+}
+
+// gateHeld returns a gateHeldError when a freeze gate holds the object in
+// clusterName (or is releasing it for one fetch).
+func (s *Server) gateHeld(ctx context.Context, be Backend, k flux.Kind, ref store.ObjectRef, clusterName string) error {
+	if k.ID != "ocirepositories" {
+		return nil
+	}
+	d, err := be.Get(ctx, k, ref.Namespace, ref.Name)
+	if err != nil {
+		return err
+	}
+	if d.GateHold == "" {
+		return nil
+	}
+	pipeline, ok := s.gatePipeline(ctx, k, ref, clusterName)
+	if !ok {
+		return nil
+	}
+	return gateHeldError{pipeline: cmp.Or(d.GatePipeline, pipeline)}
+}
+
+// gatePipeline names the pipeline whose freeze-gate stage governs the
+// object in clusterName. A hold no such stage governs any more (its
+// pipeline was removed, or no longer matches it) is left behind: nothing
+// releases or re-holds it, so resuming it by hand is how it is freed.
+func (s *Server) gatePipeline(ctx context.Context, k flux.Kind, ref store.ObjectRef, clusterName string) (string, bool) {
+	if s.opts.Release == nil {
+		return "", false
+	}
+	sr, ok := s.opts.Release.StageOf(ctx, k.ID, k.GVK.Kind, ref.Namespace, ref.Name, clusterName)
+	if !ok || sr.Stage().Mode != release.ModeFreezeGate {
+		return "", false
+	}
+	return sr.Pipeline.Name, true
+}
+
 // authorize checks, bypassing any cache, that id may apply verb to ref.
 func (s *Server) authorize(ctx context.Context, id authz.Identity, verb string, ref store.ObjectRef) error {
 	ok, err := s.authz.Allowed(ctx, id, verb, ref, true)
@@ -683,7 +740,7 @@ func actionErrorStatus(err error) int {
 		return http.StatusForbidden
 	case apierrors.IsNotFound(err):
 		return http.StatusNotFound
-	case errors.Is(err, store.ErrSuspended), errors.Is(err, store.ErrNotReconciled), apierrors.IsConflict(err):
+	case errors.As(err, &gateHeldError{}), errors.Is(err, store.ErrSuspended), errors.Is(err, store.ErrNotReconciled), apierrors.IsConflict(err):
 		return http.StatusConflict
 	default:
 		return http.StatusInternalServerError

@@ -1,10 +1,12 @@
 package web
 
 import (
+	"cmp"
 	"fmt"
 	"html/template"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -222,6 +224,15 @@ func baseFuncs() template.FuncMap {
 		"nextIndex": func(i int) int { return i + 1 },
 		"add":       func(a, b int) int { return a + b },
 		"dur":       release.FormatDuration,
+		"tlTone":    func(t string) string { return tlToneClasses[t] },
+		"tlFill":    func(t string) string { return cmp.Or(tlFillClasses[t], "fill-current/10") },
+		"tlText":    func(t string) string { return cmp.Or(tlTextClasses[t], "text-slate-600 dark:text-slate-300") },
+		"tlLabelOf": tlLabel,
+		"pct":       func(f float64) string { return strconv.FormatFloat(f, 'f', 3, 64) },
+		"sub100":    func(f float64) float64 { return max(0, 100-f) },
+		"stepClass": func(st string) string { return whyStepClasses[st] },
+		"stepIcon":  func(st string) string { return whyStepIcons[st] },
+		"clockUTC":  func(t time.Time) string { return t.UTC().Format("15:04") },
 		"join":      strings.Join,
 		"requestStatusClass": func(st release.RequestStatus) string {
 			switch st {

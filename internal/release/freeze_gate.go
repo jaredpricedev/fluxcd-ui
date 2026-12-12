@@ -131,7 +131,7 @@ spec:
 		FromCluster:      from,
 		ToCluster:        to,
 		ToTier:           toCl.Config.Tier,
-		ToFrozen:         s.Clusters.FreezeOf(to).Covers(ns) && !cluster.FreezeExempt(toInfo.Annotations),
+		ToFrozen:         s.freezeOf(ctx, to).Covers(ns) && !cluster.FreezeExempt(toInfo.Annotations),
 		OCIURL:           toInfo.URL,
 		FromVersion:      fromVer,
 		FromDigest:       fromDig,
@@ -236,6 +236,14 @@ func (s *Service) loadGateRecords(ctx context.Context) map[string]gateRecord {
 		doc = map[string]gateRecord{}
 	}
 	return doc
+}
+
+// GatePending is the build the controller last saw waiting in the registry
+// for the held OCIRepository objKey ("kindID/ns/name") in clusterName, and
+// when it first saw it: the gate dates a build with no build time by that.
+func (s *Service) GatePending(ctx context.Context, objKey, clusterName string) (digest string, since time.Time) {
+	rec := s.loadGateRecords(ctx)[stageKey(objKey, clusterName)]
+	return rec.ObservedPrimaryDigest, rec.ObservedPrimaryAt
 }
 
 func (s *Service) updateGateRecord(ctx context.Context, key string, fn func(*gateRecord)) {
@@ -422,7 +430,14 @@ func (s *Service) finishGateRelease(ctx context.Context, toCl *cluster.Cluster, 
 			SourceObject:  cmp.Or(hold.SourceObject, srcObj),
 			By:            cmp.Or(hold.By, pipelineBy(pipeline)),
 		}
-		if err := toCl.Store.SetGateHold(ctx, toInfo.Namespace, toInfo.Name, next, true); err != nil {
+		var err error
+		if hold.ReleasePin {
+			// The release pinned the build it fetched: follow the tag again.
+			err = toCl.Store.SetGateHoldPinned(ctx, toInfo.Namespace, toInfo.Name, next, true, "")
+		} else {
+			err = toCl.Store.SetGateHold(ctx, toInfo.Namespace, toInfo.Name, next, true)
+		}
+		if err != nil {
 			s.Log.Warn("re-holding OCIRepository after release", "cluster", toCl.Config.Name, "object", objKey, "err", err)
 			return err
 		}
@@ -440,17 +455,11 @@ func (s *Service) finishGateRelease(ctx context.Context, toCl *cluster.Cluster, 
 			r.LastReleasedPrimaryDigest = toInfo.Digest
 			r.LastReleasedAt = now
 		})
-		// Update active rollout to verify the actual pulled digest.
-		if all, err := s.Rollouts.List(ctx); err == nil {
-			for _, ro := range all {
-				if ro.Active() && ro.Object() == objKey && ro.Cluster == toCl.Config.Name && ro.Mode == ModeFreezeGate {
-					_ = s.Rollouts.Update(ctx, ro.ID, func(x *Rollout) {
-						x.Digest = toInfo.Digest
-						x.Label = artifactLabel(cmp.Or(toInfo.Version, x.Version), toInfo.Digest)
-					})
-					break
-				}
-			}
+		// The rollout verifies, and the deployment names, the build pulled.
+		if ro, ok := s.activeGateRollout(ctx, objKey, toCl.Config.Name); ok {
+			label := artifactLabel(cmp.Or(toInfo.Version, ro.Version), toInfo.Digest)
+			s.updateRollout(ctx, ro.ID, func(x *Rollout) { x.Digest, x.Label = toInfo.Digest, label })
+			_ = s.History.Update(ctx, ro.ID, func(d *Deployment) { d.Digest, d.Label = toInfo.Digest, labelOf(d.Version, label) })
 		}
 		if hold.TargetDigest != "" && toInfo.Digest != hold.TargetDigest {
 			driftMsg := fmt.Sprintf("Expected %s when releasing %s in %s, but source-controller pulled %s (tag was overwritten during the fetch window).",
@@ -473,9 +482,31 @@ func (s *Service) finishGateRelease(ctx context.Context, toCl *cluster.Cluster, 
 	if !deadline.IsZero() && now.After(deadline) {
 		_ = rehold("Fetch timed out without a new digest; re-held OCIRepository")
 		s.backoff(sk+"@fetch-timeout", "fetch timed out")
+		// The primary still runs the build it ran: there is nothing to
+		// verify, and nothing failed that should be blocked. A rollback's
+		// verification goes on: it has a build to restore.
+		if ro, ok := s.activeGateRollout(ctx, objKey, toCl.Config.Name); ok && ro.RollbackOf == "" {
+			s.finish(ctx, ro, PhaseSuperseded, ResultSucceeded,
+				fmt.Sprintf("fetch timed out: %s pulled no new build, so there was nothing to verify", toCl.Config.Name))
+		}
 		return "fetch timed out; re-held"
 	}
 	return "releasing: waiting for source-controller to pull new build"
+}
+
+// activeGateRollout is the freeze-gate rollout verifying a release (or
+// rollback) of the OCIRepository objKey in cluster.
+func (s *Service) activeGateRollout(ctx context.Context, objKey, cluster string) (Rollout, bool) {
+	all, err := s.Rollouts.List(ctx)
+	if err != nil {
+		return Rollout{}, false
+	}
+	for _, ro := range all {
+		if ro.Active() && ro.Object() == objKey && ro.Cluster == cluster && ro.Mode == ModeFreezeGate {
+			return ro, true
+		}
+	}
+	return Rollout{}, false
 }
 
 // gateBuildTime dates a waiting primary build: by its created annotation,
@@ -546,8 +577,11 @@ func (s *Service) evalGatePending(ctx context.Context, toCl *cluster.Cluster, to
 		}
 		// Exact commit correlation when org.opencontainers.image.revision is
 		// present on both: the same commit is proof, whatever the times say.
+		// Only the commit counts: a revision that also names the
+		// environment's version ("2.0.0-dev1@sha1:abc") differs between the
+		// two builds of one commit.
 		if srcInfo.RevisionMeta != "" && head.Revision != "" {
-			if srcInfo.RevisionMeta != head.Revision {
+			if !flux.SameCommit(srcInfo.RevisionMeta, head.Revision) {
 				return wait(fmt.Sprintf("waiting for backup: primary commit %s differs from backup commit %s", flux.ShortRevision(head.Revision), flux.ShortRevision(srcInfo.RevisionMeta)))
 			}
 			return gateEval{pending: true, pendingDigest: head.Digest, pendingCommit: head.Revision, usedHead: true,

@@ -152,7 +152,7 @@
   <main id="main" tabindex="-1" class="mx-auto max-w-screen-2xl space-y-6 px-4 py-6 sm:px-6">
     <section class="flex flex-wrap items-end justify-between gap-4">
       <div>
-        <h1 class="text-2xl font-semibold tracking-tight">Releases</h1>
+        <h1 class="text-2xl font-semibold tracking-tight">Release timeline</h1>
         <p class="mt-1 text-sm text-slate-500 dark:text-slate-400">Track promotions, review requests and manage change freezes.</p>
       </div>
       <div class="flex flex-wrap items-center gap-2 text-xs">
@@ -179,8 +179,11 @@
     </section>
     {{- end}}
 
-    <div id="promotions-live" class="space-y-6" hx-get="/fragments/promotions" hx-trigger="sse:changed throttle:2s, every 15s, visible:refresh" data-poll-visible hx-swap="innerHTML" hx-disinherit="*">
-      {{- template "promotions-live" .}}
+    <div class="grid items-start gap-4 xl:grid-cols-[minmax(0,1fr)_23rem]">
+      <div id="promotions-live" class="min-w-0 space-y-4" hx-get="/fragments/promotions?{{.TL.Query ""}}" hx-trigger="sse:changed throttle:2s, every 15s, visible:refresh" data-poll-visible hx-swap="innerHTML" hx-disinherit="*">
+        {{- template "promotions-live" .}}
+      </div>
+      {{- with .Inspector}}{{template "release-inspector" .}}{{end}}
     </div>
 
     <div id="freeze" class="min-w-0 scroll-mt-28 space-y-4">
@@ -207,57 +210,25 @@
 {{- end}}
 
 {{define "promotions-live" -}}
-    <section class="grid grid-cols-2 gap-3 md:grid-cols-4" aria-label="Release summary">
-      <div class="card p-4"><p class="eyebrow">In flight</p><p class="mt-2 text-2xl font-semibold tabular-nums">{{.InFlight}}<span class="text-base text-slate-400"> / {{.LaneCount}}</span></p></div>
-      <a href="#promotion-requests" class="card p-4 hover:border-slate-300"><p class="eyebrow">Awaiting approval</p><p class="mt-2 text-2xl font-semibold tabular-nums {{if .OpenRequests}}text-amber-600 dark:text-amber-300{{end}}">{{.OpenRequests}}</p></a>
-      <a href="#rollouts" class="card p-4 hover:border-slate-300"><p class="eyebrow">Blocked versions</p><p class="mt-2 text-2xl font-semibold tabular-nums {{if .Release.Blocked}}text-red-600 dark:text-red-400{{end}}">{{len .Release.Blocked}}</p></a>
-      <a href="#freeze" class="card p-4 hover:border-slate-300"><p class="eyebrow">Frozen clusters</p><p class="mt-2 text-2xl font-semibold tabular-nums {{if .Frozen}}text-sky-600 dark:text-sky-300{{end}}">{{if .Frozen}}❄ {{.Frozen}}{{else}}0{{end}}</p></a>
+    <section class="flex flex-wrap items-center gap-2 text-xs" aria-label="Release summary">
+      <span class="chip chip-slate px-2.5 py-1">In flight <span class="font-semibold tabular-nums">{{.InFlight}} / {{.LaneCount}}</span></span>
+      <a href="#promotion-requests" class="chip px-2.5 py-1 {{if .OpenRequests}}bg-amber-50 text-amber-800 ring-amber-300 dark:bg-amber-500/10 dark:text-amber-200 dark:ring-amber-500/30{{else}}chip-slate{{end}}">Awaiting approval <span class="font-semibold tabular-nums">{{.OpenRequests}}</span></a>
+      <a href="#rollouts" class="chip px-2.5 py-1 {{if .Release.Blocked}}bg-red-50 text-red-700 ring-red-300 dark:bg-red-500/10 dark:text-red-300 dark:ring-red-500/30{{else}}chip-slate{{end}}">Blocked versions <span class="font-semibold tabular-nums">{{len .Release.Blocked}}</span></a>
+      <a href="#freeze" class="chip px-2.5 py-1 {{if .Frozen}}bg-cyan-50 text-cyan-800 ring-cyan-300 dark:bg-cyan-500/10 dark:text-cyan-200 dark:ring-cyan-500/30{{else}}chip-slate{{end}}">{{if .Frozen}}❄ {{end}}Frozen clusters <span class="font-semibold tabular-nums">{{.Frozen}}</span></a>
     </section>
+
+    {{- template "release-timeline" .TL}}
 
     {{- template "promotion-requests" .Requests}}
 
-    {{- range .Groups}}
-    <section class="card overflow-hidden" aria-label="{{if .Pipeline}}Pipeline {{.Name}}{{else}}Objects outside pipelines{{end}}">
-      <div class="card-head">
-        {{- if .Pipeline}}
-        <div class="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
-          <span class="text-sm font-semibold text-violet-700 dark:text-violet-300">Pipeline {{.Name}}</span>
-          {{- with .Pipeline.Match.Kinds}}<span class="text-slate-400">{{join . ", "}}</span>{{end}}
-          {{- with .Pipeline.Match.Namespaces}}<span class="text-slate-400">ns {{join . ", "}}</span>{{end}}
-          {{- with .Pipeline.Match.Names}}<span class="text-slate-400">names {{join . ", "}}</span>{{end}}
-          <span class="text-slate-300 dark:text-slate-600">|</span>
-          {{- range $i, $st := .Pipeline.Stages}}
-          {{- if $i}}<span class="text-slate-400" aria-hidden="true">→</span>{{end}}
-          <span class="inline-flex items-center gap-1 rounded-md bg-slate-50 px-2 py-0.5 ring-1 ring-slate-200 ring-inset dark:bg-slate-800 dark:ring-slate-700">
-            <span class="font-mono font-medium">{{$st.Cluster}}</span>
-            {{- if $i}}
-            {{- if $st.AutoPromote}}<span class="rounded bg-emerald-100 px-1 text-[10px] font-medium text-emerald-800 dark:bg-emerald-500/20 dark:text-emerald-300" title="Promoted automatically once the previous stage passes">auto</span>{{end}}
-            {{- if gt $st.Soak.Duration 0}}<span class="text-[10px] text-slate-500" title="Healthy this long in the previous stage first">soak {{dur $st.Soak.Duration}}</span>{{end}}
-            {{- if $st.Approval.Required}}<span class="rounded bg-amber-100 px-1 text-[10px] font-medium text-amber-800 dark:bg-amber-500/20 dark:text-amber-300" title="Promotions are requested and approved">{{$st.Approval.MinApprovals}} approval{{if gt $st.Approval.MinApprovals 1}}s{{end}}</span>{{end}}
-            {{- with $st.Mode}}<span class="text-[10px] text-slate-500">{{.}}</span>{{end}}
-            {{- end}}
-          </span>
-          {{- end}}
-        </div>
-        {{- else}}
-        <div>
-          <h2 class="text-sm font-semibold">Outside pipelines</h2>
-          <p class="text-xs text-slate-500">Promoted by hand between clusters, in cluster order.</p>
-        </div>
-        {{- end}}
-        <span class="chip chip-slate">{{len .Lanes}} object{{if ne (len .Lanes) 1}}s{{end}}</span>
-      </div>
-      <div class="divide-y divide-slate-100 dark:divide-slate-800/80">
-        {{- range .Lanes}}{{template "lane-full" .}}{{end}}
-      </div>
-    </section>
-    {{- else}}
-    <section class="card px-6 py-12 text-center text-sm text-slate-500">No OCIRepositories or HelmReleases found across configured clusters.</section>
-    {{- end}}
+    {{- template "release-events" .TL}}
 
     <div class="min-w-0">
       {{- template "release-rollouts" .Release}}
     </div>
+{{- /* Refreshed with the timeline, so the two always agree. */}}
+{{- with .Inspector}}{{if .OOB}}
+{{template "release-inspector" .}}{{end}}{{end}}
 {{- end}}
 
 {{define "promotion-requests" -}}
@@ -425,7 +396,7 @@
                           class="inline-flex items-center gap-1 rounded-lg border border-indigo-300 bg-indigo-50 px-2.5 py-1 text-xs font-medium text-indigo-700 hover:bg-indigo-100 dark:border-indigo-500/30 dark:bg-indigo-500/15 dark:text-indigo-300 dark:hover:bg-indigo-500/25">
                     {{- if $cell.GateHeld}}Release gate ({{$cell.PromoteFrom}} → {{$cell.Cluster}}) →{{else}}Promote {{$cell.PromoteLabel}} from {{$cell.PromoteFrom}} →{{end}}
                   </button>
-                  {{- else if and $cell.GateHeld $.CanPromote}}
+                  {{- else if and $cell.GateHeld $.CanPromote (not $cell.GateUpToDate)}}
                   <button type="button"
                           hx-get="/promotions/preview?kind={{$row.KindID}}&ns={{$row.Namespace}}&name={{$row.Name}}&from={{$cell.PromoteFrom}}&to={{$cell.Cluster}}"
                           hx-target="#modal" hx-swap="innerHTML"

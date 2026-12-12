@@ -53,7 +53,7 @@
 {{- end}}
 
 {{define "health-bar" -}}
-<svg viewBox="0 0 100 4" preserveAspectRatio="none" class="h-1.5 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800" role="img" aria-label="{{.Ready}} ready, {{.Failed}} failing, {{.Progressing}} progressing, {{.Suspended}} suspended">
+<svg viewBox="0 0 100 4" preserveAspectRatio="none" class="h-1.5 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800" role="img" aria-label="{{.Ready}} ready, {{.Failed}} failing, {{.Progressing}} progressing, {{.Suspended}} suspended{{with .Held}}, {{.}} held by gate{{end}}">
   {{- range .Segments}}<rect x="{{.X}}" y="0" width="{{.W}}" height="4" class="{{.Class}}"/>{{end}}
 </svg>
 {{- end}}

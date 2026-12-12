@@ -80,6 +80,10 @@ type laneTransition struct {
 	Approval       bool
 	Gate           bool
 	SoakDur        time.Duration
+	// Healthy is how long the version has been healthy where it soaks,
+	// unclamped (HealthyKnown says whether it could be told).
+	Healthy      time.Duration
+	HealthyKnown bool
 	// Ready reports that the version passed its soak: a promotion now is
 	// not refused for it.
 	Ready bool
@@ -397,6 +401,7 @@ func (s *Server) transition(r *http.Request, rel *release.Service, row promote.M
 				srcVer = upstream.Version
 			}
 			if healthy, ok := rel.SoakProgress(r.Context(), row.KindID, row.Namespace, srcName, c.PromoteFrom, srcVer, ""); ok {
+				t.Healthy, t.HealthyKnown = healthy, true
 				clamped := min(healthy, t.SoakDur)
 				t.SoakPct = int(clamped * 100 / t.SoakDur)
 				t.SoakText = formatSoakProgress(clamped, t.SoakDur)
@@ -418,6 +423,7 @@ func (s *Server) transition(r *http.Request, rel *release.Service, row promote.M
 		soakMet := true
 		if rel != nil && t.SoakDur > 0 && c.PromoteFrom != "" {
 			if healthy, ok := rel.SoakProgress(r.Context(), row.KindID, row.Namespace, row.Name, c.PromoteFrom, c.PromoteVer, c.PromoteDig); ok {
+				t.Healthy, t.HealthyKnown = healthy, true
 				clamped := min(healthy, t.SoakDur)
 				t.SoakPct = int(clamped * 100 / t.SoakDur)
 				t.SoakText = formatSoakProgress(clamped, t.SoakDur)
@@ -454,7 +460,7 @@ func (s *Server) transition(r *http.Request, rel *release.Service, row promote.M
 		t.Kind, t.Label, t.Detail = "verifying", "Verifying", c.RolloutNote
 	case c.GateHeld:
 		t.Kind, t.Label = "idle-gate", "Gate closed"
-		if c.Commit != "" && upstream != nil && upstream.Commit == c.Commit {
+		if c.Commit != "" && upstream != nil && flux.SameCommit(upstream.Commit, c.Commit) {
 			t.Detail = "in sync · commit " + flux.ShortRevision(c.Commit)
 		} else {
 			t.Detail = "in sync · no newer build in registry"

@@ -61,6 +61,9 @@ func NewService(p *Policy, mgr *cluster.Manager, exec *Executor, st state.Store,
 	}
 }
 
+// Now is the service's clock.
+func (s *Service) Now() time.Time { return s.now() }
+
 // SetClock replaces the clock, for tests.
 func (s *Service) SetClock(now func() time.Time) {
 	s.now = now
@@ -121,7 +124,8 @@ type Gate struct {
 	// primary yet ("" once it does); Proof says how it proves it.
 	Unproven string
 	Proof    string
-	// UpToDate: the primary already runs the build its tag holds.
+	// UpToDate: the registry says the primary already runs the build its
+	// tag holds.
 	UpToDate bool
 	// soakNeed is a freeze-gate release's soak: the stage's soak, or the
 	// backup's verification time when longer.
@@ -154,6 +158,12 @@ func (g Gate) Soak() time.Duration {
 	}
 	return g.Stage.Stage().Soak.Duration
 }
+
+// NothingToRelease reports a freeze-gate release with nothing waiting: the
+// primary already runs what its tag holds, so a release would only fetch it
+// again and verify a build that never changed. It is refused however it is
+// asked for: no request, no break-glass.
+func (g Gate) NothingToRelease() bool { return g.FreezeGate && g.UpToDate }
 
 // SoakMet reports whether the version soaked long enough in the source.
 func (g Gate) SoakMet() bool { return g.HealthyFor >= g.Soak() }
@@ -488,8 +498,9 @@ func (s *Service) tryExecute(ctx context.Context, req Request, bg *breakGlass) (
 		_ = s.Requests.SetWaiting(ctx, req.ID, j.planErr.Error())
 		return req, "Approved; waiting: " + j.planErr.Error(), nil
 	case j.done:
-		req, err = s.Requests.Finish(ctx, req.ID, req.To+" already runs "+req.Shown(), false)
-		return req, "Approved; " + req.To + " already runs " + req.Shown() + ".", err
+		why := cmp.Or(j.doneWhy, req.To+" already runs "+req.Shown())
+		req, err = s.Requests.Finish(ctx, req.ID, why, false)
+		return req, "Approved; " + why + ".", err
 	case j.moved != "":
 		why := j.moved
 		req, err = s.Requests.Supersede(ctx, req.ID, why)
@@ -560,7 +571,7 @@ func (s *Service) tryExecute(ctx context.Context, req Request, bg *breakGlass) (
 	s.audit(by, nil, req.To, "promote", req.Target(), "Approved request "+req.ID+": "+detail, audit.StatusOK, nil)
 	s.emit(Event{
 		Type: EventPromotion, Severity: severity,
-		Title: fmt.Sprintf("Promoted %s %s to %s", req.Name, req.Shown(), req.To), Text: "Approved request " + req.ID + ": "+detail,
+		Title: fmt.Sprintf("Promoted %s %s to %s", req.Name, req.Shown(), req.To), Text: "Approved request " + req.ID + ": " + detail,
 		Cluster: req.To, Tier: req.ToTier, Kind: req.Kind, Namespace: req.Namespace, Name: req.Name, Version: req.Version, By: by,
 	})
 	s.Promoted(ctx, plan, req.Mode, TriggerApproval, by)
@@ -580,8 +591,10 @@ func (s *Service) tryExecute(ctx context.Context, req Request, bg *breakGlass) (
 type judgement struct {
 	plan    *promote.Plan
 	planErr error
-	// done: the target already runs the build.
-	done bool
+	// done: the target already runs the build; doneWhy says so when the
+	// request's own label would misname it.
+	done    bool
+	doneWhy string
 	// moved: the primary's tag now holds another build (movedTo) than the
 	// one requested, so the request would be superseded.
 	moved, movedTo string
@@ -628,11 +641,15 @@ func (s *Service) judge(ctx context.Context, req Request) judgement {
 		j.done = true
 		return j
 	}
+	g := s.Gate(ctx, plan)
+	if g.NothingToRelease() {
+		j.done, j.doneWhy = true, nothingToRelease(req.To)
+		return j
+	}
 	if plan.ToFrozen {
 		j.frozen = true
 		return j
 	}
-	g := s.Gate(ctx, plan)
 	// A freeze-gate release waits, approved or not, until the backup proves
 	// the build and has soaked it: as the controller would release it.
 	// Soak is judged while the source still runs the artifact: once it moved
@@ -648,6 +665,11 @@ func (s *Service) judge(ctx context.Context, req Request) judgement {
 	return j
 }
 
+// nothingToRelease says why a freeze-gate release into to is not made.
+func nothingToRelease(to string) string {
+	return "nothing to release: " + to + " already runs the build its tag holds"
+}
+
 // ApprovalOutlook says what approving the open request req would do now,
 // changing nothing. Both are empty when its promotion would be made at
 // once. wait is what it would wait for (the backup's proof, a soak), which
@@ -659,7 +681,7 @@ func (s *Service) ApprovalOutlook(ctx context.Context, req Request) (wait, block
 	case j.planErr != nil:
 		return "", "cannot plan it: " + j.planErr.Error()
 	case j.done:
-		return "", req.To + " already runs " + req.Shown()
+		return "", cmp.Or(j.doneWhy, req.To+" already runs "+req.Shown())
 	case j.moved != "":
 		return "", fmt.Sprintf("superseded, since the %s tag now holds another build (%s, not the %s requested)",
 			req.Version, flux.ShortRevision(j.movedTo), flux.ShortRevision(req.TargetDigest))
@@ -693,6 +715,17 @@ func (s *Service) record(ctx context.Context, plan *promote.Plan, mode, trigger,
 		Version: plan.FromVersion, Digest: plan.FromDigest, PreviousVersion: plan.ToVersion,
 		Label: labelOf(plan.FromVersion, plan.FromLabel), PreviousLabel: labelOf(plan.ToVersion, plan.ToLabel),
 		Mode: cmp.Or(mode, ModeClusterPatch), Trigger: trigger, By: by,
+	}
+	if d.Mode == ModeFreezeGate {
+		// A freeze-gate release fetches whatever the primary's own tag
+		// holds: that build is the deployment, not the backup's (which the
+		// plan names when no build was known to be waiting). Its digest is
+		// the one waiting in the registry, else the one fetched, which
+		// finishGateRelease fills in.
+		d.Digest = plan.PendingDigest
+		if d.Digest == "" {
+			d.Version, d.Label = cmp.Or(plan.ToVersion, d.Version), ""
+		}
 	}
 	if ref, ok := s.StageOf(ctx, plan.KindID, plan.Kind, plan.Namespace, plan.Name, plan.ToCluster); ok {
 		d.Pipeline = ref.Pipeline.Name

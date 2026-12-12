@@ -57,6 +57,13 @@ type Row struct {
 	// AppliedBy is "namespace/name" of the Kustomization that applied the
 	// object, from the labels kustomize-controller sets on what it applies.
 	AppliedBy string
+	// GateHold is the state of a freeze-gate hold on an OCIRepository
+	// (GateHoldAnnotation), "held" or "releasing", and GatePipeline the
+	// pipeline holding it: resuming it by hand would defeat the gate.
+	GateHold, GatePipeline string
+	// GateHeld: only the gate suspends it, on an artifact that was Ready,
+	// so fleet health counts it as healthy, not as suspended.
+	GateHeld bool
 }
 
 // Detail is one object in the detail drawer.

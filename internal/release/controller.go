@@ -65,13 +65,23 @@ var defaultVerify = Verify{
 	Rollback:     new(false),
 }
 
+// EffectiveHealthyFor is how long a promotion must stay healthy to pass.
+func (v Verify) EffectiveHealthyFor() time.Duration {
+	return cmp.Or(v.HealthyFor.Duration, defaultVerify.HealthyFor.Duration)
+}
+
+// EffectiveTimeout is how long a promotion has to become healthy.
+func (v Verify) EffectiveTimeout() time.Duration {
+	return cmp.Or(v.Timeout.Duration, defaultVerify.Timeout.Duration)
+}
+
 // pipelineBy is who the controller acts as for a pipeline.
 func pipelineBy(name string) string { return "pipeline:" + name }
 
 const (
-	stageStatusKey        = "release/stage-status"
-	stageStatusRefresh    = 5 * time.Second
-	leaderStaleThreshold  = 45 * time.Second
+	stageStatusKey       = "release/stage-status"
+	stageStatusRefresh   = 5 * time.Second
+	leaderStaleThreshold = 45 * time.Second
 )
 
 // StageStatus is what the controller last decided about promoting an
@@ -94,6 +104,7 @@ type controllerState struct {
 	headCache     map[string]cachedHead
 	manifestCache map[string]promote.OCIManifestMeta
 	lastTick      time.Time
+	firstTick     time.Time // when this replica began running the controller
 }
 
 func stageKey(obj, clusterName string) string { return obj + "|" + clusterName }
@@ -227,6 +238,11 @@ func (s *Service) pruneControllerState(activeStages, activeObjects, activeCandid
 // promotes versions that passed a stage into the next one where the
 // pipeline promotes automatically. Only one replica (the leader) runs it.
 func (s *Service) Reconcile(ctx context.Context) {
+	s.ctl.mu.Lock()
+	if s.ctl.firstTick.IsZero() {
+		s.ctl.firstTick = s.now()
+	}
+	s.ctl.mu.Unlock()
 	s.Tick(ctx)
 	s.applyFreezeWindows(ctx)
 	// From here on each Kustomization and HelmRelease list, and each
@@ -247,6 +263,15 @@ func (s *Service) Reconcile(ctx context.Context) {
 	s.ctl.mu.Lock()
 	s.ctl.lastTick = s.now()
 	s.ctl.mu.Unlock()
+}
+
+// WatchingSince is when this replica began running the controller (zero
+// when it is not the leader). What it first saw soon after had no earlier
+// observer here unless its records were kept in the cluster.
+func (s *Service) WatchingSince() time.Time {
+	s.ctl.mu.Lock()
+	defer s.ctl.mu.Unlock()
+	return s.ctl.firstTick
 }
 
 // LastReconcile is when this replica last ran the controller (zero when it
@@ -285,18 +310,11 @@ func (s *Service) startRollout(ctx context.Context, d Deployment, plan *promote.
 		})
 		return
 	}
-	rolloutDigest := d.Digest
-	if d.Mode == ModeFreezeGate {
-		// In per-cluster kmbldr builds, backup's digest differs from primary's;
-		// verify primary against primary's pending digest (or the newly fetched
-		// digest updated by finishGateRelease).
-		rolloutDigest = plan.PendingDigest
-	}
 	r := Rollout{
 		ID: d.ID, Started: d.Time,
 		KindID: d.KindID, Kind: d.Kind, Namespace: d.Namespace, Name: d.Name,
 		Cluster: d.Cluster, Tier: d.Tier, Pipeline: d.Pipeline,
-		Version: d.Version, Digest: rolloutDigest, PreviousVersion: plan.ToVersion, PreviousDigest: plan.ToDigest,
+		Version: d.Version, Digest: d.Digest, PreviousVersion: plan.ToVersion, PreviousDigest: plan.ToDigest,
 		Label: d.Label, PreviousLabel: labelOf(plan.ToVersion, plan.ToLabel),
 		Mode: d.Mode, Trigger: d.Trigger, By: d.By,
 		Timeout:      cmp.Or(v.Timeout.Duration, defaultVerify.Timeout.Duration),
@@ -306,8 +324,8 @@ func (s *Service) startRollout(ctx context.Context, d Deployment, plan *promote.
 		// (its tag names the failed build), so it needs that digest.
 		Rollback: inPipeline && v.RollbackEnabled() && rollbackOf == "" && plan.ToVersion != "" &&
 			(d.Mode != ModeFreezeGate || plan.ToDigest != ""),
-		RollbackOf:   rollbackOf,
-		Message:      "waiting for " + d.Cluster + " to apply " + d.Shown(),
+		RollbackOf: rollbackOf,
+		Message:    "waiting for " + d.Cluster + " to apply " + d.Shown(),
 	}
 	if err := s.Rollouts.Add(ctx, r); err != nil {
 		s.Log.Warn("recording rollout", "object", r.Object(), "cluster", r.Cluster, "err", err)

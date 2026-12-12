@@ -61,7 +61,7 @@
       hx-get="/objects/{{.Kind}}/{{.Namespace}}/{{.Name}}{{$.ClusterQS}}" hx-target="#drawer" hx-swap="innerHTML">
     {{- if $.Actions}}
     <td class="w-8 pl-4 py-2" data-no-row-open>
-      <input type="checkbox" data-bulk-item value="{{.Kind}}/{{.Namespace}}/{{.Name}}" aria-label="Select {{.Namespace}}/{{.Name}}"
+      <input type="checkbox" data-bulk-item value="{{.Kind}}/{{.Namespace}}/{{.Name}}" aria-label="Select {{.Namespace}}/{{.Name}}"{{if .GateHold}} data-gate-hold="{{.GatePipeline}}"{{end}}
              class="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 dark:border-slate-700 dark:bg-slate-800">
     </td>
     {{- end}}

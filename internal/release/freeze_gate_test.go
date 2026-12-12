@@ -689,7 +689,8 @@ func TestPolicyWarnsWhenBuildSkewReachesSoak(t *testing.T) {
 // A5: with verify.rollback on, a build that fails verification behind a
 // freeze-gate is rolled back. Its tag names the failed build now, so the
 // build before is pinned by digest, fetched once and held again; the next
-// release removes the pin and follows the tag.
+// release replaces the pin with its own, which its re-hold removes, so the
+// source follows the tag again.
 func TestFreezeGateRollbackPinsPreviousBuild(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
@@ -801,13 +802,16 @@ func TestFreezeGateRollbackPinsPreviousBuild(t *testing.T) {
 	// v2 passes the backup and is released, fetched and re-held; the
 	// primary's Kustomization then fails on it.
 	passAndRelease("sha256:primary-v2", "v2", "commit-2")
-	if o := primaryOCI(); o.Spec.Reference.Digest != "" {
-		t.Fatalf("a plain release pinned %q", o.Spec.Reference.Digest)
+	if o := primaryOCI(); o.Spec.Reference.Digest != "sha256:primary-v2" {
+		t.Fatalf("a release pinned %q, want the proven sha256:primary-v2", o.Spec.Reference.Digest)
 	}
 	setArtifact(primary.client, "app-primary", "1.0.0@sha256:primary-v2", "commit-2")
 	svc.Reconcile(ctx)
 	if h := hold(); h == nil || h.State != store.GateStateHeld {
 		t.Fatalf("not re-held after fetching v2: %+v", h)
+	}
+	if o := primaryOCI(); o.Spec.Reference.Digest != "" {
+		t.Fatalf("re-held with the release pin %q", o.Spec.Reference.Digest)
 	}
 	apply(primary.client, "app-primary", "1.0.0@sha256:primary-v2", metav1.ConditionFalse, "health check failed: deployment/app not ready")
 	svc.Reconcile(ctx)
@@ -850,10 +854,16 @@ func TestFreezeGateRollbackPinsPreviousBuild(t *testing.T) {
 		t.Fatalf("pin removed before the next release: %+v", o.Spec.Reference)
 	}
 
-	// The next build passes the backup: its release removes the pin.
+	// The next build passes the backup: its release pins it in place of
+	// the rollback's pin, and its re-hold follows the tag again.
 	passAndRelease("sha256:primary-v3", "v3", "commit-3")
-	if o := primaryOCI(); o.Spec.Reference.Digest != "" || o.Spec.Reference.Tag != "1.0.0" {
-		t.Fatalf("release kept the pin: %+v", o.Spec.Reference)
+	if o := primaryOCI(); o.Spec.Reference.Digest != "sha256:primary-v3" || o.Spec.Reference.Tag != "1.0.0" {
+		t.Fatalf("release did not replace the rollback pin: %+v", o.Spec.Reference)
+	}
+	setArtifact(primary.client, "app-primary", "1.0.0@sha256:primary-v3", "commit-3")
+	svc.Reconcile(ctx)
+	if o := primaryOCI(); o.Spec.Reference.Digest != "" || o.Spec.Reference.Tag != "1.0.0" || !o.Spec.Suspend {
+		t.Fatalf("re-held after v3: ref %+v suspended %v; want the tag followed again, held", o.Spec.Reference, o.Spec.Suspend)
 	}
 }
 
